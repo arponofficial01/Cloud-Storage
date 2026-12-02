@@ -1509,13 +1509,17 @@ export function StorageProvider({ children }) {
 
   // Shared batch cloud persistence + local bridge warm-cache helper (used by uploadFiles & unzipFile)
   const syncFileBatchToCloud = (recordsToSync, onChunkProgress = null, onFileSettled = null) => {
-    const initialSyncBatch = recordsToSync.map(r => (r.size || 0) > IDB_BLOB_LIMIT ? { ...r, blob: null } : r);
-    const bulkSyncPromise = syncFilesBulkToSupabase(initialSyncBatch).then(ok => {
-      if (!ok) return;
-      const syncedIds = new Set(initialSyncBatch.map(r => r.id));
-      filesRef.current = filesRef.current.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f);
-      setFiles(prev => prev.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f));
-    });
+    const initialSyncBatch = recordsToSync
+      .filter(r => r && ((r.size || 0) === 0 || Boolean(r.telegramFileId || r.storagePath)))
+      .map(r => (r.size || 0) > IDB_BLOB_LIMIT ? { ...r, blob: null } : r);
+    const bulkSyncPromise = initialSyncBatch.length > 0
+      ? syncFilesBulkToSupabase(initialSyncBatch).then(ok => {
+          if (!ok) return;
+          const syncedIds = new Set(initialSyncBatch.map(r => r.id));
+          filesRef.current = filesRef.current.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f);
+          setFiles(prev => prev.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f));
+        })
+      : Promise.resolve();
 
     if (bridgeConnectedRef.current) {
       for (const r of recordsToSync) {
@@ -1535,6 +1539,8 @@ export function StorageProvider({ children }) {
 
     let nextUploadIdx = 0;
     let completedFiles = 0;
+    let syncedCount = 0;
+    let failedCount = 0;
     let syncedBytes = 0;
     const totalBatchBytes = recordsToSync.reduce((acc, r) => acc + (r.size || 0), 0);
     const MAX_CONCURRENT_FILE_UPLOADS = 4;
@@ -1603,14 +1609,19 @@ export function StorageProvider({ children }) {
         const r = recordsToSync[rIdx];
         await trackCloudUpload(
           (async () => {
+            let uploadedOk = (r.size || 0) === 0 || Boolean(r.telegramFileId || r.storagePath);
             try {
-              if (recentlyDeletedIdsRef.current.has(r.id)) return;
+              if (recentlyDeletedIdsRef.current.has(r.id)) {
+                uploadedOk = true;
+                return;
+              }
               await bulkSyncPromise;
               if (r.blob && isTelegramCloudEnabled()) {
                 const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
                   if (onChunkProgress) onChunkProgress(r, rIdx, prog);
                 });
                 if (tgResult && tgResult.fileId) {
+                  uploadedOk = true;
                   queueFinalPatch(r, {
                     storageProvider: 'telegram',
                     telegramFileId: tgResult.fileId,
@@ -1622,16 +1633,21 @@ export function StorageProvider({ children }) {
               } else if (r.blob) {
                 const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
                 if (storagePath) {
+                  uploadedOk = true;
                   queueFinalPatch(r, { storagePath });
                 }
               }
             } finally {
+              if (uploadedOk) syncedCount += 1;
+              else failedCount += 1;
               completedFiles += 1;
               syncedBytes += (r.size || 0);
               if (onFileSettled) {
                 onFileSettled({
                   completedFiles,
                   totalFiles: recordsToSync.length,
+                  syncedCount,
+                  failedCount,
                   syncedBytes,
                   totalBatchBytes,
                   fileName: r.name
@@ -1643,7 +1659,12 @@ export function StorageProvider({ children }) {
         );
       }
     });
-    return workerPromises.concat([Promise.allSettled(workerPromises).then(flushPendingPatches)]);
+    return workerPromises.concat([
+      Promise.allSettled(workerPromises).then(async () => {
+        await flushPendingPatches();
+        return { syncedCount, failedCount };
+      })
+    ]);
   };
 
   // File Upload Handler — Zero-RAM Blob Streaming + Batch Non-Blocking Upload Engine
@@ -1836,9 +1857,19 @@ export function StorageProvider({ children }) {
     addToast(`Syncing ${addedRecords.length} file(s) to Cloud Vault...`, 'info');
     logActivity('UPLOAD', `Uploaded ${addedRecords.length} file(s)`, 'success');
 
-    Promise.allSettled(cloudSyncPromises).then(() => {
+    Promise.allSettled(cloudSyncPromises).then((settledResults) => {
       setUploadProgress(prev => ({ ...prev, active: false, percentage: 100 }));
-      addToast(`Synced ${addedRecords.length} file(s) to Cloud Vault!`, 'success');
+      const summary = settledResults[settledResults.length - 1]?.value || {};
+      const failedCount = summary.failedCount || 0;
+      const syncedCount = summary.syncedCount ?? addedRecords.length;
+      if (failedCount > 0) {
+        addToast(
+          `Synced ${syncedCount} file(s); ${failedCount} file(s) stayed local only (cloud upload failed or timed out).`,
+          'error'
+        );
+      } else {
+        addToast(`Synced ${addedRecords.length} file(s) to Cloud Vault!`, 'success');
+      }
     });
   };
 

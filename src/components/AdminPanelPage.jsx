@@ -65,12 +65,16 @@ export function AdminPanelPage() {
   useEffect(() => {
     sessionStorage.removeItem(ADMIN_SESSION_STORAGE);
     setAdminUnlocked(false);
+    setVerifiedAdminCreds(null);
+    setDirectorySource('local');
+    setNeedsAdminBackendSetup(false);
   }, [user?.id]);
   const [adminEmailInput, setAdminEmailInput] = useState('');
   const [adminPassInput, setAdminPassInput] = useState('');
   const [showAdminPass, setShowAdminPass] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
+  const [verifiedAdminCreds, setVerifiedAdminCreds] = useState(null);
 
   // Admin Credentials Updater Modal inside Console
   const [isCredsModalOpen, setIsCredsModalOpen] = useState(false);
@@ -82,6 +86,9 @@ export function AdminPanelPage() {
   const [planFilter, setPlanFilter] = useState('all');
   const [accountsMap, setAccountsMap] = useState({});
   const [remoteFiles, setRemoteFiles] = useState([]);
+  const [remoteFolders, setRemoteFolders] = useState([]);
+  const [directorySource, setDirectorySource] = useState('local');
+  const [needsAdminBackendSetup, setNeedsAdminBackendSetup] = useState(false);
   const [bkashList, setBkashList] = useState(() => {
     try {
       const raw = localStorage.getItem(BKASH_TX_LOG_KEY);
@@ -97,58 +104,168 @@ export function AdminPanelPage() {
   const [newUserPlan, setNewUserPlan] = useState(STORAGE_PLANS.FREE.displayName);
   const [refreshing, setRefreshing] = useState(false);
 
-  const loadAllAccounts = async () => {
+  const mergeRemoteBkashRows = (remoteTxRows) => {
+    if (!Array.isArray(remoteTxRows)) return;
+    let localTx = [];
+    try {
+      const rawTx = localStorage.getItem(BKASH_TX_LOG_KEY);
+      localTx = rawTx ? JSON.parse(rawTx) : [];
+    } catch {}
+
+    const txMap = new Map();
+    localTx.forEach(tx => {
+      if (tx && tx.id) txMap.set(tx.id, tx);
+    });
+    remoteTxRows.forEach(row => {
+      try {
+        const parsedTx = typeof row.details === 'string' ? JSON.parse(row.details) : (row.details || {});
+        const txObj = {
+          ...parsedTx,
+          id: row.id,
+          userId: parsedTx.userId || row.user_id,
+          status: row.status || parsedTx.status || 'pending',
+          timestamp: parsedTx.timestamp || row.timestamp
+        };
+        txMap.set(txObj.id, txObj);
+      } catch {}
+    });
+
+    const combinedTx = Array.from(txMap.values()).sort(
+      (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
+    );
+    setBkashList(combinedTx);
+    try {
+      localStorage.setItem(BKASH_TX_LOG_KEY, JSON.stringify(combinedTx.slice(0, 100)));
+    } catch {}
+  };
+
+  const applyRemoteUsersToMerged = (merged, rows) => {
+    rows.forEach(p => {
+      const em = (p.email || `${p.username || p.id}@storagebank.vault`).toLowerCase();
+      const isAdminEmail = em === DEFAULT_ADMIN_GMAIL.toLowerCase();
+      const existing = merged[em] || {};
+      merged[em] = {
+        ...existing,
+        id: p.id || existing.id,
+        email: em,
+        username: p.username || existing.username || em.split('@')[0],
+        avatar: p.avatar || existing.avatar || '',
+        plan: p.plan || existing.plan || STORAGE_PLANS.FREE.displayName,
+        pin: p.pin !== undefined ? p.pin : (existing.pin ?? null),
+        status: p.status || existing.status || 'active',
+        role: isAdminEmail ? 'Owner / Admin' : (p.role || 'User'),
+        createdAt: p.createdAt || p.created_at || existing.createdAt || new Date().toISOString(),
+        lastSignInAt: p.lastSignInAt || existing.lastSignInAt || null,
+        emailConfirmed: p.emailConfirmed !== undefined ? p.emailConfirmed : (existing.emailConfirmed ?? true)
+      };
+    });
+  };
+
+  const loadAllAccounts = async (credsOverride = null) => {
+    const activeCreds = credsOverride || verifiedAdminCreds;
     setRefreshing(true);
     try {
       const raw = localStorage.getItem(LOCAL_USERS_DB_KEY);
       const parsed = raw ? JSON.parse(raw) : {};
       const merged = { ...parsed };
 
-      // Always ensure the currently signed-in account is present and up-to-date
+      // Ensure currently signed-in account is represented without wiping remote role metadata
       if (user && user.email) {
-        merged[user.email.toLowerCase()] = {
-          ...(merged[user.email.toLowerCase()] || {}),
+        const curEm = user.email.toLowerCase();
+        merged[curEm] = {
+          ...(merged[curEm] || {}),
           ...user,
-          role: 'Owner / Admin',
-          status: merged[user.email.toLowerCase()]?.status || 'active',
+          role: curEm === DEFAULT_ADMIN_GMAIL.toLowerCase() ? 'Owner / Admin' : (merged[curEm]?.role || 'User'),
+          status: merged[curEm]?.status || user.status || 'active',
           lastActive: new Date().toISOString()
         };
       }
 
-      // If live Supabase is reachable, merge remote profiles, files, and cross-device bKash TrxID requests
-      if (isLiveSupabase) {
+      let resolvedSource = 'local';
+
+      // 1. Primary path when unlocked: server-side Vercel /api/admin-users (Service Role reads ALL auth.users)
+      if (activeCreds?.email && activeCreds?.password) {
+        try {
+          const apiRes = await Promise.race([
+            fetch('/api/admin-users', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                email: activeCreds.email,
+                password: activeCreds.password,
+                action: 'list'
+              })
+            }),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 6000))
+          ]);
+          if (apiRes.ok) {
+            const apiJson = await apiRes.json().catch(() => ({}));
+            if (apiJson.mode === 'service_role' && Array.isArray(apiJson.users)) {
+              applyRemoteUsersToMerged(merged, apiJson.users);
+              if (Array.isArray(apiJson.files)) setRemoteFiles(apiJson.files);
+              if (Array.isArray(apiJson.folders)) setRemoteFolders(apiJson.folders);
+              if (Array.isArray(apiJson.bkashRows)) mergeRemoteBkashRows(apiJson.bkashRows);
+              resolvedSource = 'service_role';
+              setNeedsAdminBackendSetup(false);
+            }
+          }
+        } catch {}
+      }
+
+      // 2. Secondary path when unlocked: Supabase SECURITY DEFINER RPC (reads ALL auth.users + profiles)
+      if (resolvedSource === 'local' && isLiveSupabase && activeCreds?.email && activeCreds?.passHash) {
+        try {
+          const { data: rpcData, error: rpcErr } = await Promise.race([
+            supabase.rpc('admin_list_all_users', {
+              p_admin_email: activeCreds.email,
+              p_admin_pass_hash: activeCreds.passHash
+            }),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 5000))
+          ]);
+          if (!rpcErr && rpcData && Array.isArray(rpcData.users)) {
+            applyRemoteUsersToMerged(merged, rpcData.users);
+            if (Array.isArray(rpcData.files)) setRemoteFiles(rpcData.files);
+            if (Array.isArray(rpcData.folders)) setRemoteFolders(rpcData.folders);
+            if (Array.isArray(rpcData.bkash)) mergeRemoteBkashRows(rpcData.bkash);
+            resolvedSource = 'rpc';
+            setNeedsAdminBackendSetup(false);
+          }
+        } catch {}
+      }
+
+      // 3. Fallback path: direct Supabase tables under current session RLS
+      if (resolvedSource === 'local' && isLiveSupabase) {
         try {
           const { data: profs } = await Promise.race([
-            supabase.from('profiles').select('*').limit(100),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2500))
+            supabase.from('profiles').select('*').limit(500),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000))
           ]);
           if (Array.isArray(profs)) {
-            profs.forEach(p => {
-              const em = (p.email || `${p.username || p.id}@storagebank.vault`).toLowerCase();
-              merged[em] = {
-                ...(merged[em] || {}),
-                id: p.id,
-                email: em,
-                username: p.username || merged[em]?.username || em.split('@')[0],
-                avatar: p.avatar || merged[em]?.avatar || '',
-                plan: p.plan || merged[em]?.plan || STORAGE_PLANS.FREE.displayName,
-                pin: p.pin !== undefined ? p.pin : (merged[em]?.pin || null),
-                status: p.status || 'active',
-                role: p.id === user?.id ? 'Owner / Admin' : (merged[em]?.role || 'User'),
-                createdAt: p.created_at || merged[em]?.createdAt || new Date().toISOString()
-              };
-            });
+            applyRemoteUsersToMerged(merged, profs);
+            if (profs.length > 0) resolvedSource = 'profiles';
+          }
+          if (activeCreds && (!Array.isArray(profs) || profs.length <= 1)) {
+            setNeedsAdminBackendSetup(true);
+          } else {
+            setNeedsAdminBackendSetup(false);
           }
 
           const { data: allSupaFiles } = await Promise.race([
-            supabase.from('vault_files').select('id, user_id, name, category, size, in_trash').limit(1000),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2500))
+            supabase.from('vault_files').select('id, user_id, name, category, size, in_trash').limit(2000),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000))
           ]);
           if (Array.isArray(allSupaFiles) && allSupaFiles.length > 0) {
             setRemoteFiles(allSupaFiles);
           }
 
-          // Pull cross-device bKash TrxID upgrade requests from Supabase activity_logs
+          const { data: allSupaFolders } = await Promise.race([
+            supabase.from('vault_folders').select('id, user_id, in_trash').limit(1000),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2500))
+          ]);
+          if (Array.isArray(allSupaFolders) && allSupaFolders.length > 0) {
+            setRemoteFolders(allSupaFolders);
+          }
+
           const { data: remoteTxRows } = await Promise.race([
             supabase
               .from('activity_logs')
@@ -158,43 +275,11 @@ export function AdminPanelPage() {
               .limit(100),
             new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2500))
           ]);
-
-          if (Array.isArray(remoteTxRows)) {
-            let localTx = [];
-            try {
-              const rawTx = localStorage.getItem(BKASH_TX_LOG_KEY);
-              localTx = rawTx ? JSON.parse(rawTx) : [];
-            } catch {}
-
-            const txMap = new Map();
-            localTx.forEach(tx => {
-              if (tx && tx.id) txMap.set(tx.id, tx);
-            });
-            remoteTxRows.forEach(row => {
-              try {
-                const parsedTx = typeof row.details === 'string' ? JSON.parse(row.details) : {};
-                const txObj = {
-                  ...parsedTx,
-                  id: row.id,
-                  userId: parsedTx.userId || row.user_id,
-                  status: row.status || parsedTx.status || 'pending',
-                  timestamp: parsedTx.timestamp || row.timestamp
-                };
-                txMap.set(txObj.id, txObj);
-              } catch {}
-            });
-
-            const combinedTx = Array.from(txMap.values()).sort(
-              (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
-            );
-            setBkashList(combinedTx);
-            try {
-              localStorage.setItem(BKASH_TX_LOG_KEY, JSON.stringify(combinedTx.slice(0, 100)));
-            } catch {}
-          }
+          mergeRemoteBkashRows(remoteTxRows);
         } catch { }
       }
 
+      setDirectorySource(resolvedSource);
       localStorage.setItem(LOCAL_USERS_DB_KEY, JSON.stringify(merged));
       setAccountsMap(merged);
     } catch { }
@@ -232,6 +317,26 @@ export function AdminPanelPage() {
     return Array.from(map.values());
   }, [files, remoteFiles, user?.id]);
 
+  // Combine IndexedDB folders + remote folders without double counting
+  const allKnownFolders = useMemo(() => {
+    const map = new Map();
+    (remoteFolders || []).forEach(rd => {
+      map.set(rd.id, {
+        id: rd.id,
+        userId: rd.user_id,
+        inTrash: !!rd.in_trash
+      });
+    });
+    (folders || []).forEach(ld => {
+      map.set(ld.id, {
+        id: ld.id,
+        userId: ld.userId || user?.id,
+        inTrash: !!ld.inTrash
+      });
+    });
+    return Array.from(map.values());
+  }, [folders, remoteFolders, user?.id]);
+
   // Build enriched user directory list with real per-user storage statistics
   const enrichedUsers = useMemo(() => {
     const list = Object.values(accountsMap);
@@ -245,7 +350,7 @@ export function AdminPanelPage() {
       });
       const activeUserFiles = userFiles.filter(f => !f.inTrash);
       const trashUserFiles = userFiles.filter(f => f.inTrash);
-      const userFolders = (folders || []).filter(fd => {
+      const userFolders = allKnownFolders.filter(fd => {
         if (isCurrentUser) {
           return !fd.userId || fd.userId === acc.id || fd.userId === user?.id || fd.userId === 'local';
         }
@@ -267,7 +372,7 @@ export function AdminPanelPage() {
       return {
         ...acc,
         isCurrentUser,
-        role: isCurrentUser ? 'Owner / Admin' : (acc.role || 'User'),
+        role: acc.email?.toLowerCase() === DEFAULT_ADMIN_GMAIL.toLowerCase() ? 'Owner / Admin' : (acc.role || 'User'),
         status: acc.status || 'active',
         planDisplay: planInfo.displayName,
         planKey: planInfo.key,
@@ -282,7 +387,7 @@ export function AdminPanelPage() {
         largestFiles: [...activeUserFiles].sort((a, b) => (b.size || 0) - (a.size || 0)).slice(0, 5)
       };
     });
-  }, [accountsMap, allKnownFiles, folders, user?.id, user?.email]);
+  }, [accountsMap, allKnownFiles, allKnownFolders, user?.id, user?.email]);
 
   const filteredUsers = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
@@ -367,6 +472,7 @@ export function AdminPanelPage() {
     const isAuthorizedEmail = allowedEmails.has(enteredEmail);
 
     let verified = false;
+    const enteredHash = await sha256AdminPassword(enteredPass);
     if (isAuthorizedEmail) {
       // 1. Try server-side Admin Auth endpoint first (production Vercel)
       try {
@@ -383,7 +489,6 @@ export function AdminPanelPage() {
 
       // 2. Local / salted SHA-256 verification fallback (local Vite dev or custom stored hash)
       if (!verified) {
-        const enteredHash = await sha256AdminPassword(enteredPass);
         if (
           enteredHash === storedCreds.passwordHash ||
           enteredHash === DEFAULT_ADMIN_PASS_HASH ||
@@ -412,9 +517,12 @@ export function AdminPanelPage() {
     if (verified) {
       recordAuthAttempt(true, 'Admin Console Gmail Login');
       sessionStorage.setItem(ADMIN_SESSION_STORAGE, 'true');
+      const nextCreds = { email: enteredEmail, password: enteredPass, passHash: enteredHash };
+      setVerifiedAdminCreds(nextCreds);
       setAdminUnlocked(true);
       setAdminPassInput('');
       setAuthError('');
+      loadAllAccounts(nextCreds);
       if (addToast) addToast(`Authenticated as Administrator (${enteredEmail})`, 'success');
     } else {
       const nextLock = recordAuthAttempt(false, 'Admin Console Gmail Login');
@@ -429,6 +537,7 @@ export function AdminPanelPage() {
   const handleLockAdminSession = () => {
     sessionStorage.removeItem(ADMIN_SESSION_STORAGE);
     setAdminUnlocked(false);
+    setVerifiedAdminCreds(null);
     setAdminPassInput('');
     if (addToast) addToast('Signed out of Admin Console', 'info');
   };
@@ -449,7 +558,40 @@ export function AdminPanelPage() {
   };
 
   const syncProfileUpdateToCloud = async (targetUser, fields) => {
+    if (verifiedAdminCreds?.email && verifiedAdminCreds?.password) {
+      try {
+        const res = await fetch('/api/admin-users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: verifiedAdminCreds.email,
+            password: verifiedAdminCreds.password,
+            action: 'update_profile',
+            userId: targetUser?.id || null,
+            targetEmail: targetUser?.email || null,
+            patch: fields
+          })
+        });
+        const j = await res.json().catch(() => ({}));
+        if (res.ok && j.ok && j.mode !== 'fallback') return;
+      } catch {}
+    }
+
     if (!isLiveSupabase) return;
+
+    if (verifiedAdminCreds?.email && verifiedAdminCreds?.passHash) {
+      try {
+        const { data, error } = await supabase.rpc('admin_update_user_profile', {
+          p_admin_email: verifiedAdminCreds.email,
+          p_admin_pass_hash: verifiedAdminCreds.passHash,
+          p_user_id: targetUser?.id || '',
+          p_email: targetUser?.email || '',
+          p_patch: fields
+        });
+        if (!error && data) return;
+      } catch {}
+    }
+
     const payload = { ...fields, updated_at: new Date().toISOString() };
     try {
       if (targetUser?.id && targetUser.id !== 'local') {
@@ -486,7 +628,30 @@ export function AdminPanelPage() {
       setAccountsMap(updatedMap);
     }
 
-    if (isLiveSupabase) {
+    let handledViaServer = false;
+    if (verifiedAdminCreds?.email && verifiedAdminCreds?.password) {
+      try {
+        const res = await fetch('/api/admin-users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: verifiedAdminCreds.email,
+            password: verifiedAdminCreds.password,
+            action: 'update_bkash',
+            txId: tx.id,
+            status: 'approved',
+            details: JSON.stringify(updatedTx),
+            userId: tx.userId,
+            targetEmail: emKey,
+            plan: tx.plan
+          })
+        });
+        const j = await res.json().catch(() => ({}));
+        if (res.ok && j.ok && j.mode !== 'fallback') handledViaServer = true;
+      } catch {}
+    }
+
+    if (!handledViaServer && isLiveSupabase) {
       try {
         await supabase
           .from('activity_logs')
@@ -497,7 +662,7 @@ export function AdminPanelPage() {
 
     if (user?.email?.toLowerCase() === emKey) {
       await updateUserProfile({ plan: tx.plan });
-    } else {
+    } else if (!handledViaServer) {
       await syncProfileUpdateToCloud({ id: tx.userId, email: emKey }, { plan: tx.plan });
     }
 
@@ -514,7 +679,27 @@ export function AdminPanelPage() {
     setBkashList(updatedTxList);
     localStorage.setItem(BKASH_TX_LOG_KEY, JSON.stringify(updatedTxList));
 
-    if (isLiveSupabase) {
+    let handledViaServer = false;
+    if (verifiedAdminCreds?.email && verifiedAdminCreds?.password) {
+      try {
+        const res = await fetch('/api/admin-users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: verifiedAdminCreds.email,
+            password: verifiedAdminCreds.password,
+            action: 'update_bkash',
+            txId: tx.id,
+            status: 'rejected',
+            details: JSON.stringify(updatedTx)
+          })
+        });
+        const j = await res.json().catch(() => ({}));
+        if (res.ok && j.ok && j.mode !== 'fallback') handledViaServer = true;
+      } catch {}
+    }
+
+    if (!handledViaServer && isLiveSupabase) {
       try {
         await supabase
           .from('activity_logs')
@@ -634,6 +819,21 @@ export function AdminPanelPage() {
     const updatedMap = { ...accountsMap, [em]: created };
     localStorage.setItem(LOCAL_USERS_DB_KEY, JSON.stringify(updatedMap));
     setAccountsMap(updatedMap);
+
+    if (verifiedAdminCreds?.email && verifiedAdminCreds?.password) {
+      try {
+        await fetch('/api/admin-users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: verifiedAdminCreds.email,
+            password: verifiedAdminCreds.password,
+            action: 'create_user',
+            userRecord: created
+          })
+        });
+      } catch {}
+    }
 
     if (isLiveSupabase) {
       try {
@@ -843,6 +1043,23 @@ export function AdminPanelPage() {
               }}>
                 System Governance
               </span>
+              <span style={{
+                fontSize: '0.64rem',
+                fontWeight: 600,
+                padding: '2px 7px',
+                borderRadius: '4px',
+                background: (directorySource === 'service_role' || directorySource === 'rpc') ? 'rgba(16, 185, 129, 0.12)' : 'var(--bg-input)',
+                border: `1px solid ${(directorySource === 'service_role' || directorySource === 'rpc') ? 'rgba(16, 185, 129, 0.28)' : 'var(--border-subtle)'}`,
+                color: (directorySource === 'service_role' || directorySource === 'rpc') ? 'var(--accent-emerald)' : 'var(--text-muted)'
+              }}>
+                {directorySource === 'service_role'
+                  ? 'Full Auth Directory'
+                  : directorySource === 'rpc'
+                    ? 'Full SQL Directory'
+                    : directorySource === 'profiles'
+                      ? 'Supabase RLS'
+                      : 'Local Cache'}
+              </span>
             </div>
             <p style={{ fontSize: '0.76rem', color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
               Monitor registered users, storage consumption, quota allocations, and security events
@@ -854,7 +1071,7 @@ export function AdminPanelPage() {
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={loadAllAccounts}
+            onClick={() => loadAllAccounts()}
             style={{ height: '32px', padding: '0 11px', fontSize: '0.76rem', borderRadius: '6px', gap: '6px' }}
           >
             <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
@@ -1021,6 +1238,21 @@ export function AdminPanelPage() {
             </button>
           </div>
         </form>
+      )}
+
+      {/* ── Cloud Directory Setup Notice (Only shown when Supabase cross-account access isn't enabled yet) ── */}
+      {needsAdminBackendSetup && (
+        <div style={{
+          background: 'rgba(245, 158, 11, 0.08)',
+          border: '1px solid rgba(245, 158, 11, 0.28)',
+          borderRadius: '9px',
+          padding: '11px 15px',
+          fontSize: '0.75rem',
+          color: 'var(--text-secondary)',
+          lineHeight: 1.5
+        }}>
+          <strong style={{ color: 'var(--accent-amber)' }}>Cross-Account Directory Notice:</strong> Supabase RLS restricts browser clients to the currently signed-in profile. To list every Gmail + password user across all devices automatically, either add <code style={{ color: 'var(--text-primary)' }}>SUPABASE_SERVICE_ROLE_KEY</code> in your Vercel Environment Variables or run the updated <code style={{ color: 'var(--text-primary)' }}>supabase_setup.sql</code> in Supabase SQL Editor.
+        </div>
       )}
 
       {/* ── 4 Executive Summary Cards ── */}
@@ -1250,9 +1482,9 @@ export function AdminPanelPage() {
                             {initials}
                           </div>
                           <div style={{ minWidth: 0 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                               <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{u.username}</span>
-                              {u.isCurrentUser && (
+                              {u.role === 'Owner / Admin' && (
                                 <span style={{
                                   fontSize: '0.62rem',
                                   fontWeight: 600,
@@ -1263,6 +1495,18 @@ export function AdminPanelPage() {
                                   color: 'var(--text-secondary)'
                                 }}>
                                   Admin
+                                </span>
+                              )}
+                              {u.emailConfirmed === false && (
+                                <span style={{
+                                  fontSize: '0.62rem',
+                                  fontWeight: 600,
+                                  padding: '1px 5px',
+                                  borderRadius: '4px',
+                                  background: 'rgba(245, 158, 11, 0.14)',
+                                  color: 'var(--accent-amber)'
+                                }}>
+                                  Unverified
                                 </span>
                               )}
                               {u.status === 'suspended' && (
@@ -1278,7 +1522,12 @@ export function AdminPanelPage() {
                                 </span>
                               )}
                             </div>
-                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{u.email}</div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                              {u.email}
+                              {u.lastSignInAt && (
+                                <span> &bull; Last sign-in {new Date(u.lastSignInAt).toLocaleDateString()}</span>
+                              )}
+                            </div>
                           </div>
                         </div>
                       </td>
@@ -1669,6 +1918,20 @@ export function AdminPanelPage() {
             </div>
 
             <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '0.78rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', fontSize: '0.71rem', color: 'var(--text-muted)' }}>
+                <span>
+                  Verification:{' '}
+                  <strong style={{ color: inspectTarget.emailConfirmed === false ? 'var(--accent-amber)' : 'var(--accent-emerald)' }}>
+                    {inspectTarget.emailConfirmed === false ? 'Pending Confirmation' : 'Email Verified'}
+                  </strong>
+                </span>
+                <span>
+                  Last Sign-In:{' '}
+                  <strong style={{ color: 'var(--text-secondary)' }}>
+                    {inspectTarget.lastSignInAt ? new Date(inspectTarget.lastSignInAt).toLocaleString() : 'Active / Unknown'}
+                  </strong>
+                </span>
+              </div>
               <div style={{
                 display: 'grid',
                 gridTemplateColumns: '1fr 1fr',

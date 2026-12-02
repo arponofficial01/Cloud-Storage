@@ -153,6 +153,23 @@ export function AuthProvider({ children }) {
     } catch { return null; }
   };
 
+  const ensureCloudProfileRow = async (u, existingProf = null) => {
+    if (!u?.id || u.isLocal || !isLiveSupabase) return;
+    if (existingProf?.id && existingProf?.email && existingProf?.username) return;
+    try {
+      await supabase.from('profiles').upsert({
+        id: u.id,
+        email: (u.email || '').trim().toLowerCase(),
+        username: u.username,
+        avatar: u.avatar,
+        plan: u.plan,
+        theme: u.theme,
+        status: existingProf?.status || u.status || 'active',
+        updated_at: existingProf?.updated_at || new Date().toISOString()
+      }, { onConflict: 'id' });
+    } catch {}
+  };
+
   // Helper to purge ONLY old/deleted Supabase project tokens — NEVER delete the live project token!
   const clearDeadSupabaseTokens = () => {
     try {
@@ -194,6 +211,7 @@ export function AuthProvider({ children }) {
           saveLocalAccount(u);
           safeSetLocalStorage(LOCAL_USER_KEY, JSON.stringify(u));
           applyTheme(u.theme);
+          ensureCloudProfileRow(u, prof);
         }
       } catch {
         // Offline or no active cloud token — keep local session intact
@@ -395,6 +413,7 @@ export function AuthProvider({ children }) {
           saveLocalAccount(u);
           safeSetLocalStorage(LOCAL_USER_KEY, JSON.stringify(u));
           applyTheme(u.theme);
+          await ensureCloudProfileRow(u, prof);
           return { success: true, user: u };
         }
       } catch {
