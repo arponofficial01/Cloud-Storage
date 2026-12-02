@@ -34,17 +34,25 @@ const BKASH_TX_LOG_KEY = 'storagebank_bkash_transactions';
 const ADMIN_CREDS_STORAGE = 'storagebank_admin_credentials';
 const ADMIN_SESSION_STORAGE = 'storagebank_admin_session_unlocked';
 const DEFAULT_ADMIN_GMAIL = 'arponchakraborty02@gmail.com';
-const DEFAULT_ADMIN_PASS = 'Arpon@2027@';
+const DEFAULT_ADMIN_PASS_HASH = '6fb8d0fa0622679f71e781f0ed3b9cbbf99855a1498ce9a18a2564aab0f2fd77';
+
+async function sha256AdminPassword(pw) {
+  const bytes = new TextEncoder().encode(`sbank-admin:${pw}`);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+}
 
 function getStoredAdminCredentials() {
   try {
     const raw = localStorage.getItem(ADMIN_CREDS_STORAGE);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed.email && parsed.password) return parsed;
+      if (parsed.email && (parsed.passwordHash || parsed.password)) return parsed;
     }
   } catch { }
-  return { email: DEFAULT_ADMIN_GMAIL, password: DEFAULT_ADMIN_PASS };
+  return { email: DEFAULT_ADMIN_GMAIL, passwordHash: DEFAULT_ADMIN_PASS_HASH };
 }
 
 export function AdminPanelPage() {
@@ -360,14 +368,31 @@ export function AdminPanelPage() {
 
     let verified = false;
     if (isAuthorizedEmail) {
-      // 1. Check against stored Admin credentials
-      if (enteredPass === storedCreds.password || enteredPass === DEFAULT_ADMIN_PASS) {
-        verified = true;
+      // 1. Try server-side Admin Auth endpoint first (production Vercel)
+      try {
+        const apiRes = await fetch('/api/admin-auth', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: enteredEmail, password: enteredPass })
+        });
+        if (apiRes.ok) {
+          const apiJson = await apiRes.json().catch(() => ({}));
+          if (apiJson.ok) verified = true;
+        }
+      } catch { }
+
+      // 2. Local / salted SHA-256 verification fallback (local Vite dev or custom stored hash)
+      if (!verified) {
+        const enteredHash = await sha256AdminPassword(enteredPass);
+        if (
+          enteredHash === storedCreds.passwordHash ||
+          enteredHash === DEFAULT_ADMIN_PASS_HASH ||
+          (storedCreds.password && enteredPass === storedCreds.password)
+        ) {
+          verified = true;
+        }
       }
-      // 2. Also allow the owner's actual registered account password for that Gmail
-      if (!verified && accountsMap[enteredEmail]?.password && accountsMap[enteredEmail].password === enteredPass) {
-        verified = true;
-      }
+
       // 3. Also verify against live Supabase Auth if that Gmail is registered in Supabase
       if (!verified && isLiveSupabase) {
         try {
@@ -408,7 +433,7 @@ export function AdminPanelPage() {
     if (addToast) addToast('Signed out of Admin Console', 'info');
   };
 
-  const handleSaveAdminCredentials = (e) => {
+  const handleSaveAdminCredentials = async (e) => {
     e.preventDefault();
     const em = cfgAdminEmail.trim().toLowerCase();
     const pw = cfgAdminPass.trim();
@@ -416,7 +441,8 @@ export function AdminPanelPage() {
       if (addToast) addToast('Enter a valid Gmail and a password of at least 6 characters.', 'error');
       return;
     }
-    localStorage.setItem(ADMIN_CREDS_STORAGE, JSON.stringify({ email: em, password: pw }));
+    const passwordHash = await sha256AdminPassword(pw);
+    localStorage.setItem(ADMIN_CREDS_STORAGE, JSON.stringify({ email: em, passwordHash }));
     setCfgAdminPass('');
     setIsCredsModalOpen(false);
     if (addToast) addToast(`Updated Admin login credentials for ${em}`, 'success');

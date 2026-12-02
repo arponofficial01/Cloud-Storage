@@ -1,8 +1,6 @@
 // Vercel Serverless Function: CORS-Free Telegram Cloud Binary Stream Proxy
 // Endpoint: /api/telegram-file?fileId=<telegram_file_id>&name=<filename>
 
-const DEFAULT_BOT_TOKEN = '9290698563:AAGlJ58lmtHHWY-lbigU3jlHIcGNYyPUP-g';
-
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -13,7 +11,11 @@ export default async function handler(req, res) {
   }
 
   const { fileId, filePath: directPath } = req.query || {};
-  const botToken = process.env.VITE_TELEGRAM_BOT_TOKEN || DEFAULT_BOT_TOKEN;
+  const botToken = process.env.TELEGRAM_BOT_TOKEN || process.env.VITE_TELEGRAM_BOT_TOKEN || '';
+
+  if (!botToken) {
+    return res.status(503).json({ error: 'Server Telegram storage credentials not configured' });
+  }
 
   if (!fileId && !directPath) {
     return res.status(400).json({ error: 'Missing fileId or filePath query parameter' });

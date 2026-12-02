@@ -525,6 +525,8 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
   const [sheetPreviewRows, setSheetPreviewRows] = useState(null);
   const [pptMeta, setPptMeta] = useState(null);
   const [zipCountLabel, setZipCountLabel] = useState(null);
+  const fileRef = React.useRef(file);
+  fileRef.current = file;
 
   useEffect(() => {
     let cancelled = false;
@@ -565,16 +567,17 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
     }
 
     const loadCardDocPreview = async () => {
-      let blob = file.blob;
-      const canHydrateFromCloud = (file.size || 0) <= 6 * 1024 * 1024 && (file.telegramFileId || file.parts || file.storagePath);
+      const currentFile = fileRef.current;
+      let blob = currentFile.blob;
+      const canHydrateFromCloud = (currentFile.size || 0) <= 6 * 1024 * 1024 && (currentFile.telegramFileId || currentFile.parts || currentFile.storagePath);
       if (!(blob instanceof Blob) && typeof ensureFileBlob === 'function' && canHydrateFromCloud && (isPdf || isDoc || isSheet || isPptx || isText || isCode || isZipArchive)) {
-        blob = await ensureFileBlob(file);
+        blob = await ensureFileBlob(currentFile);
       }
       if (cancelled) return;
 
       if (!(blob instanceof Blob)) {
-        if (typeof file.content === 'string') {
-          const snip = file.content.slice(0, 180);
+        if (typeof currentFile.content === 'string') {
+          const snip = currentFile.content.slice(0, 180);
           setDocSnippet(snip);
           cardPreviewCache.set(cacheKey, { docSnippet: snip });
         }

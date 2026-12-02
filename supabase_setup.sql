@@ -71,40 +71,63 @@ create index if not exists idx_vault_folders_user on public.vault_folders(user_i
 create index if not exists idx_activity_logs_user on public.activity_logs(user_id);
 create index if not exists idx_activity_logs_timestamp on public.activity_logs(timestamp desc);
 
--- 6. GRANT SCHEMA & TABLE PERMISSIONS TO ANON & AUTHENTICATED ROLES
-grant usage on schema public to anon, authenticated;
-grant all on table public.profiles, public.vault_files, public.vault_folders, public.activity_logs to anon, authenticated;
+-- 6. GRANT SCHEMA & TABLE PERMISSIONS TO AUTHENTICATED ROLES (Revoke broad anon writes)
+grant usage on schema public to authenticated;
+revoke all on table public.profiles, public.vault_files, public.vault_folders, public.activity_logs from anon;
+grant all on table public.profiles, public.vault_files, public.vault_folders, public.activity_logs to authenticated;
 
--- 7. ENABLE ROW LEVEL SECURITY (RLS)
+-- 7. ADMIN HELPER & SCOPED ROW LEVEL SECURITY (RLS)
+create or replace function public.is_storagebank_admin()
+returns boolean as $$
+begin
+  return lower(coalesce(auth.jwt() ->> 'email', '')) = 'arponchakraborty02@gmail.com';
+end;
+$$ language plpgsql stable security definer;
+
 alter table public.profiles enable row level security;
 alter table public.vault_files enable row level security;
 alter table public.vault_folders enable row level security;
 alter table public.activity_logs enable row level security;
 
--- 7. RLS POLICIES (Allow authenticated & anon app operations)
 drop policy if exists "Enable access to profiles" on public.profiles;
-create policy "Enable access to profiles"
-  on public.profiles for all
-  using (true)
-  with check (true);
+drop policy if exists "Users manage own profile or admin" on public.profiles;
+drop policy if exists "Users insert own profile" on public.profiles;
+drop policy if exists "Users update own profile or admin" on public.profiles;
+drop policy if exists "Admin delete profiles" on public.profiles;
+create policy "Users view own profile or admin"
+  on public.profiles for select
+  using (auth.uid()::text = id or public.is_storagebank_admin());
+create policy "Users insert own profile"
+  on public.profiles for insert
+  with check (auth.uid()::text = id or public.is_storagebank_admin());
+create policy "Users update own profile or admin"
+  on public.profiles for update
+  using (auth.uid()::text = id or public.is_storagebank_admin())
+  with check (auth.uid()::text = id or public.is_storagebank_admin());
+create policy "Admin delete profiles"
+  on public.profiles for delete
+  using (public.is_storagebank_admin());
 
 drop policy if exists "Enable access to vault_files" on public.vault_files;
-create policy "Enable access to vault_files"
+drop policy if exists "Users manage own vault_files or admin" on public.vault_files;
+create policy "Users manage own vault_files or admin"
   on public.vault_files for all
-  using (true)
-  with check (true);
+  using (auth.uid()::text = user_id or public.is_storagebank_admin())
+  with check (auth.uid()::text = user_id or public.is_storagebank_admin());
 
 drop policy if exists "Enable access to vault_folders" on public.vault_folders;
-create policy "Enable access to vault_folders"
+drop policy if exists "Users manage own vault_folders or admin" on public.vault_folders;
+create policy "Users manage own vault_folders or admin"
   on public.vault_folders for all
-  using (true)
-  with check (true);
+  using (auth.uid()::text = user_id or public.is_storagebank_admin())
+  with check (auth.uid()::text = user_id or public.is_storagebank_admin());
 
 drop policy if exists "Enable access to activity_logs" on public.activity_logs;
-create policy "Enable access to activity_logs"
+drop policy if exists "Users manage own activity_logs or admin" on public.activity_logs;
+create policy "Users manage own activity_logs or admin"
   on public.activity_logs for all
-  using (true)
-  with check (true);
+  using (auth.uid()::text = user_id or public.is_storagebank_admin())
+  with check (auth.uid()::text = user_id or public.is_storagebank_admin());
 
 -- 8. AUTO-CREATE PROFILE TRIGGER FOR NEW SIGNUPS
 create or replace function public.handle_new_user()
@@ -149,24 +172,24 @@ insert into storage.buckets (id, name, public)
 values ('vault-files', 'vault-files', false)
 on conflict (id) do nothing;
 
--- Storage Bucket Policies
+-- Storage Bucket Policies (Authenticated users)
 drop policy if exists "Vault files insert policy" on storage.objects;
 create policy "Vault files insert policy"
   on storage.objects for insert
-  with check (bucket_id = 'vault-files');
+  with check (bucket_id = 'vault-files' and auth.role() = 'authenticated');
 
 drop policy if exists "Vault files select policy" on storage.objects;
 create policy "Vault files select policy"
   on storage.objects for select
-  using (bucket_id = 'vault-files');
+  using (bucket_id = 'vault-files' and auth.role() = 'authenticated');
 
 drop policy if exists "Vault files update policy" on storage.objects;
 create policy "Vault files update policy"
   on storage.objects for update
-  using (bucket_id = 'vault-files');
+  using (bucket_id = 'vault-files' and auth.role() = 'authenticated');
 
 drop policy if exists "Vault files delete policy" on storage.objects;
 create policy "Vault files delete policy"
   on storage.objects for delete
-  using (bucket_id = 'vault-files');
+  using (bucket_id = 'vault-files' and auth.role() = 'authenticated');
 

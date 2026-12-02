@@ -542,6 +542,9 @@ export function StorageProvider({ children }) {
     }
   };
 
+  const reloadVaultRef = React.useRef(reloadVault);
+  reloadVaultRef.current = reloadVault;
+
   useEffect(() => {
     try {
       sessionStorage.removeItem('storagebank_admin_session_unlocked');
@@ -552,7 +555,7 @@ export function StorageProvider({ children }) {
     setSelectedItems([]);
     setActivePreview(null);
 
-    if (!user) {
+    if (!user?.id) {
       // User signed out — clear all state immediately
       setFiles([]);
       setFolders([]);
@@ -561,13 +564,13 @@ export function StorageProvider({ children }) {
       return;
     }
 
-    reloadVault();
+    reloadVaultRef.current();
 
     // Debounce: avoid hammering IDB on rapid realtime bursts
     let debounceTimer = null;
     const debouncedReload = () => {
       clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => reloadVault(), 300);
+      debounceTimer = setTimeout(() => reloadVaultRef.current(), 300);
     };
 
     const unsubscribe = subscribeToSupabaseRealtime(user.id, (payload) => {
@@ -1821,6 +1824,7 @@ export function StorageProvider({ children }) {
   );
 }
 
+// oxlint-disable-next-line react/only-export-components
 export function useStorage() {
   const context = useContext(StorageContext);
   if (!context) throw new Error('useStorage must be used within StorageProvider');

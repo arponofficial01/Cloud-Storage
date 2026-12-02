@@ -10,9 +10,32 @@ const path = require('path');
 const os = require('os');
 const fs = require('fs');
 
+// Load local .env automatically so Telegram/Cloud credentials never need hardcoding in source files
+(function loadLocalEnv() {
+  try {
+    const envPath = path.join(__dirname, '.env');
+    if (!fs.existsSync(envPath)) return;
+    const raw = fs.readFileSync(envPath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (key && !process.env[key]) {
+        process.env[key] = val;
+      }
+    }
+  } catch {}
+})();
+
 const PORT = 8080;
-const BOT_TOKEN = process.env.VITE_TELEGRAM_BOT_TOKEN || '9290698563:AAGlJ58lmtHHWY-lbigU3jlHIcGNYyPUP-g';
-const CHAT_ID = process.env.VITE_TELEGRAM_CHAT_ID || '-1003907976847';
+const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || process.env.VITE_TELEGRAM_BOT_TOKEN || '';
+const CHAT_ID = process.env.TELEGRAM_CHAT_ID || process.env.VITE_TELEGRAM_CHAT_ID || '';
 
 let vaultState = {
   driveName: 'StorageBank Cloud',
@@ -696,7 +719,37 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (method === 'POST' && cleanUrl === '/api/telegram-upload') {
+      if (!BOT_TOKEN || !CHAT_ID) {
+        req.resume();
+        res.writeHead(503);
+        return res.end(JSON.stringify({ ok: false, error: 'Telegram credentials missing in .env' }));
+      }
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', async () => {
+        try {
+          const buf = Buffer.concat(chunks);
+          const rawName = req.headers['x-file-name'] ? decodeURIComponent(String(req.headers['x-file-name'])) : 'vault_file.bin';
+          const caption = req.headers['x-caption']
+            ? decodeURIComponent(String(req.headers['x-caption']))
+            : `StorageBank Cloud Vault\nFile: ${rawName}`;
+          const upRes = await uploadSingleChunkToTelegram(rawName, buf, caption);
+          res.writeHead(200);
+          return res.end(JSON.stringify({ ok: true, ...upRes }));
+        } catch (err) {
+          res.writeHead(500);
+          return res.end(JSON.stringify({ ok: false, error: err?.message || 'Upload error' }));
+        }
+      });
+      return;
+    }
+
     if (method === 'GET' && cleanUrl === '/api/telegram-file') {
+      if (!BOT_TOKEN) {
+        res.writeHead(503);
+        return res.end(JSON.stringify({ ok: false, error: 'Telegram credentials missing in .env' }));
+      }
       const params = new URLSearchParams(rawUrl.split('?')[1] || '');
       const fileId = params.get('fileId');
       const fileName = params.get('name') || '';
@@ -1016,7 +1069,7 @@ const server = http.createServer(async (req, res) => {
       pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...fileRecord } });
 
       // Queue binary upload to Telegram Cloud with concurrency throttling & 429 retry (never blocks Explorer!)
-      if (buffer.length > 0) {
+      if (buffer.length > 0 && BOT_TOKEN && CHAT_ID) {
         enqueueTelegramUpload(async () => {
           try {
             const tgInfo = await uploadBufferToTelegramCloud(baseName, buffer);

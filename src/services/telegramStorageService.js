@@ -1,14 +1,12 @@
 // Universal Telegram Cloud Storage Engine for StorageBank
-// Built-in 100% Free, Unlimited Permanent Cloud Storage for ALL Users
-
-const DEFAULT_BOT_TOKEN = '9290698563:AAGlJ58lmtHHWY-lbigU3jlHIcGNYyPUP-g';
-const DEFAULT_CHAT_ID = '-1003907976847';
+// Uses secure server-side upload/download proxies (/api/telegram-upload, /api/telegram-file) first,
+// keeping Bot Token & Chat ID off the client in production.
 
 const TELEGRAM_CONFIG_KEY = 'storagebank_telegram_config';
 
 /**
- * Universal configuration provider:
- * Returns the universal bot & channel ID so every user has automatic cloud storage.
+ * Configuration provider (returns optional client overrides from localStorage or local .env).
+ * In production Vercel deployments, credentials live purely server-side in env vars.
  */
 export const getTelegramConfig = () => {
   try {
@@ -28,8 +26,8 @@ export const getTelegramConfig = () => {
     }
   } catch {}
 
-  const envToken = import.meta.env.VITE_TELEGRAM_BOT_TOKEN || DEFAULT_BOT_TOKEN;
-  const envChatId = import.meta.env.VITE_TELEGRAM_CHAT_ID || DEFAULT_CHAT_ID;
+  const envToken = import.meta.env.VITE_TELEGRAM_BOT_TOKEN || '';
+  const envChatId = import.meta.env.VITE_TELEGRAM_CHAT_ID || '';
 
   return {
     botToken: envToken.trim(),
@@ -37,24 +35,24 @@ export const getTelegramConfig = () => {
     botUsername: 'mystorage27_bot',
     chatTitle: 'My Cloud Vault',
     isConfigured: true,
-    isEnv: true
+    isEnv: Boolean(envToken && envChatId)
   };
 };
 
 /**
- * Always enabled universally for all users
+ * Always enabled universally via server-side proxy or configured credentials
  */
 export const isTelegramCloudEnabled = () => {
   return true;
 };
 
 /**
- * Saves and validates Telegram Cloud settings
+ * Saves and validates optional custom Telegram Cloud settings
  */
 export const saveTelegramConfig = (botToken, chatId, extra = {}) => {
   const config = {
-    botToken: (botToken || DEFAULT_BOT_TOKEN).trim(),
-    chatId: (chatId || DEFAULT_CHAT_ID).trim(),
+    botToken: (botToken || '').trim(),
+    chatId: (chatId || '').trim(),
     botUsername: extra.botUsername || 'mystorage27_bot',
     chatTitle: extra.chatTitle || 'My Cloud Vault',
     updatedAt: new Date().toISOString()
@@ -107,21 +105,113 @@ const fetchWithRetry = async (url, options = {}, retries = 3) => {
   return await fetch(url, options);
 };
 
+async function uploadSliceViaProxy(sliceBlob, sliceName, caption) {
+  const headers = {
+    'Content-Type': 'application/octet-stream',
+    'X-File-Name': encodeURIComponent(sliceName),
+    'X-Caption': encodeURIComponent(caption || '')
+  };
+
+  // 1. Production Vercel serverless proxy
+  try {
+    const res = await fetch('/api/telegram-upload', {
+      method: 'POST',
+      headers,
+      body: sliceBlob
+    });
+    if (res.ok) {
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const data = await res.json();
+        if (data?.ok && data?.fileId) return data;
+      }
+    }
+  } catch {}
+
+  // 2. Local Cloud Drive Bridge upload proxy
+  try {
+    const res = await fetch('http://127.0.0.1:8080/api/telegram-upload', {
+      method: 'POST',
+      headers,
+      body: sliceBlob
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.ok && data?.fileId) return data;
+    }
+  } catch {}
+
+  return null;
+}
+
 /**
- * Uploads a file (or Blob) of ANY size to the universal Telegram Cloud Vault.
- * - Files under 19 MB: Uploaded directly in 1 instant HTTP request.
- * - Files over 19 MB: Sliced into 19 MB chunks (`File.prototype.slice`) with multi-part assembly.
- * Bypasses all single-file size limits (no 2 GB limit, works for 5 GB, 10 GB+).
+ * Uploads a file (or Blob) of ANY size to Cloud Vault.
+ * - Uses secure server-side proxy (/api/telegram-upload -> 3.5 MB chunks) when no client token is needed.
+ * - Falls back to direct Bot API upload (19 MB chunks) if user/local env specifies custom credentials.
  */
 export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = null) => {
   const config = getTelegramConfig();
   const { botToken, chatId } = config;
+  const hasDirectCreds = Boolean(botToken && chatId);
 
   const fileSize = fileOrBlob.size;
-  // 19 MB chunks: safely within Telegram getFile 20 MB download limit
-  const CHUNK_SIZE = 19 * 1024 * 1024;
+  const PROXY_CHUNK_SIZE = 3.5 * 1024 * 1024;
+  const DIRECT_CHUNK_SIZE = 19 * 1024 * 1024;
 
-  if (fileSize <= CHUNK_SIZE) {
+  // Prefer proxy whenever file <= 3.5 MB OR no client botToken is exposed
+  if (fileSize <= PROXY_CHUNK_SIZE || !hasDirectCreds) {
+    const totalChunks = Math.max(1, Math.ceil(fileSize / PROXY_CHUNK_SIZE));
+    if (totalChunks === 1) {
+      const caption = `StorageBank Cloud Vault\nFile: ${fileName}\nSize: ${(fileSize / (1024 * 1024)).toFixed(2)} MB`;
+      const proxied = await uploadSliceViaProxy(fileOrBlob, fileName, caption);
+      if (proxied?.fileId) {
+        return {
+          fileId: proxied.fileId,
+          fileUniqueId: proxied.fileUniqueId || null,
+          messageId: proxied.messageId,
+          storageProvider: 'telegram',
+          size: fileSize,
+          isChunked: false
+        };
+      }
+      if (!hasDirectCreds) {
+        throw new Error('Cloud storage proxy unavailable.');
+      }
+    } else if (!hasDirectCreds) {
+      const parts = [];
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * PROXY_CHUNK_SIZE;
+        const end = Math.min(fileSize, start + PROXY_CHUNK_SIZE);
+        const chunkBlob = fileOrBlob.slice(start, end);
+        const partName = `${fileName}.part_${String(i + 1).padStart(3, '0')}_of_${String(totalChunks).padStart(3, '0')}`;
+        const caption = `StorageBank Multi-Part (${i + 1}/${totalChunks}): ${fileName}`;
+        const proxied = await uploadSliceViaProxy(chunkBlob, partName, caption);
+        if (!proxied?.fileId) {
+          throw new Error(`Failed to upload chunk ${i + 1} of ${totalChunks} via cloud proxy.`);
+        }
+        parts.push({
+          partIndex: i,
+          fileId: proxied.fileId,
+          messageId: proxied.messageId,
+          size: end - start
+        });
+        if (onProgress) {
+          onProgress({ percentage: Math.round(((i + 1) / totalChunks) * 100), chunk: i + 1, totalChunks });
+        }
+        if (i < totalChunks - 1) await new Promise(r => setTimeout(r, 250));
+      }
+      return {
+        fileId: parts[0].fileId,
+        parts,
+        storageProvider: 'telegram',
+        size: fileSize,
+        isChunked: true
+      };
+    }
+  }
+
+  // Direct Bot API fallback (when local/user credentials are configured and file exceeds 3.5 MB)
+  if (fileSize <= DIRECT_CHUNK_SIZE) {
     const formData = new FormData();
     formData.append('chat_id', chatId);
     formData.append('document', fileOrBlob, fileName);
@@ -147,13 +237,13 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
       isChunked: false
     };
   } else {
-    // ── High-Capacity Multi-Part Slicing Engine (Bypasses 2 GB Limit) ──
-    const totalChunks = Math.ceil(fileSize / CHUNK_SIZE);
+    // Multi-Part Slicing Engine
+    const totalChunks = Math.ceil(fileSize / DIRECT_CHUNK_SIZE);
     const parts = [];
 
     for (let i = 0; i < totalChunks; i++) {
-      const start = i * CHUNK_SIZE;
-      const end = Math.min(fileSize, start + CHUNK_SIZE);
+      const start = i * DIRECT_CHUNK_SIZE;
+      const end = Math.min(fileSize, start + DIRECT_CHUNK_SIZE);
       const chunkBlob = fileOrBlob.slice(start, end);
       const partName = `${fileName}.part_${String(i + 1).padStart(3, '0')}_of_${String(totalChunks).padStart(3, '0')}`;
 
@@ -188,7 +278,6 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
         });
       }
 
-      // Small pacing pause (350ms) to ensure smooth transmission without triggering flood limits
       if (i < totalChunks - 1) {
         await new Promise(r => setTimeout(r, 350));
       }

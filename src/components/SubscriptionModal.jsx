@@ -163,7 +163,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
               <span>Back to Plans</span>
             </button>
 
-            {/* bKash Header Banner */}
+            {/* bKash Header Banner (Matte Obsidian + Subtle Rose Accent) */}
             <div style={{
               display: 'flex',
               alignItems: 'center',
@@ -171,8 +171,8 @@ export function SubscriptionModal({ isOpen, onClose }) {
               gap: '12px',
               padding: '14px 16px',
               borderRadius: '10px',
-              background: 'rgba(226, 19, 110, 0.1)',
-              border: '1px solid rgba(226, 19, 110, 0.3)',
+              background: 'var(--bg-surface)',
+              border: '1px solid rgba(225, 29, 72, 0.28)',
               marginBottom: '16px'
             }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
@@ -180,13 +180,14 @@ export function SubscriptionModal({ isOpen, onClose }) {
                   width: '42px',
                   height: '42px',
                   borderRadius: '9px',
-                  background: '#e2136e',
-                  color: '#ffffff',
+                  background: 'rgba(225, 29, 72, 0.12)',
+                  border: '1px solid rgba(225, 29, 72, 0.3)',
+                  color: 'var(--accent-rose)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
                   fontWeight: 800,
-                  fontSize: '0.82rem',
+                  fontSize: '0.78rem',
                   flexShrink: 0
                 }}>
                   bKash
@@ -202,12 +203,12 @@ export function SubscriptionModal({ isOpen, onClose }) {
               </div>
               <span style={{
                 fontSize: '0.88rem',
-                fontWeight: 800,
-                color: '#f472b6',
-                background: 'var(--bg-surface)',
+                fontWeight: 700,
+                color: 'var(--accent-rose)',
+                background: 'var(--bg-input)',
                 padding: '4px 10px',
                 borderRadius: '6px',
-                border: '1px solid rgba(226, 19, 110, 0.3)'
+                border: '1px solid rgba(225, 29, 72, 0.28)'
               }}>
                 ৳{checkoutPlan.priceBDT}
               </span>
@@ -242,7 +243,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <Smartphone size={16} color="#e2136e" />
+                      <Smartphone size={16} color="var(--accent-rose)" />
                       <span style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--text-primary)', letterSpacing: '0.03em', fontFamily: 'monospace' }}>
                         {BKASH_MERCHANT_NUMBER}
                       </span>
@@ -250,8 +251,9 @@ export function SubscriptionModal({ isOpen, onClose }) {
                         fontSize: '0.66rem',
                         padding: '2px 6px',
                         borderRadius: '4px',
-                        background: 'rgba(226, 19, 110, 0.12)',
-                        color: '#f472b6',
+                        background: 'rgba(225, 29, 72, 0.1)',
+                        color: 'var(--accent-rose)',
+                        border: '1px solid rgba(225, 29, 72, 0.25)',
                         fontWeight: 600
                       }}>
                         Personal / Payment
@@ -327,9 +329,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
                     borderRadius: '7px',
                     marginTop: '4px',
                     justifyContent: 'center',
-                    gap: '6px',
-                    background: '#e2136e',
-                    borderColor: 'rgba(255,255,255,0.18)'
+                    gap: '6px'
                   }}
                 >
                   {isProcessing ? (
@@ -396,7 +396,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '10px', fontSize: '0.74rem', color: 'var(--text-muted)', flexWrap: 'wrap', gap: '8px' }}>
                 <span>Active Tier: <strong style={{ color: 'var(--text-primary)' }}>{currentPlanObj.displayName}</strong></span>
-                <span>bKash Merchant / Payment: <strong style={{ color: '#f472b6', fontFamily: 'monospace' }}>{BKASH_MERCHANT_NUMBER}</strong></span>
+                <span>bKash Merchant / Payment: <strong style={{ color: 'var(--text-primary)', fontFamily: 'monospace' }}>{BKASH_MERCHANT_NUMBER}</strong></span>
                 <span>Files Stored: <strong style={{ color: 'var(--text-primary)' }}>{storageStats?.totalFiles || 0}</strong></span>
               </div>
             </div>
@@ -442,7 +442,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
                       <div style={{ fontSize: '1.3rem', fontWeight: 800, color: 'var(--text-primary)', marginBottom: '2px' }}>
                         {plan.quotaGB >= 1024 ? `${plan.quotaGB / 1024} TB` : `${plan.quotaGB} GB`}
                       </div>
-                      <div style={{ fontSize: '0.82rem', fontWeight: 700, color: isFree ? 'var(--accent-emerald)' : '#f472b6', marginBottom: '14px' }}>
+                      <div style={{ fontSize: '0.82rem', fontWeight: 700, color: isFree ? 'var(--accent-emerald)' : 'var(--accent-secondary)', marginBottom: '14px' }}>
                         {plan.price}
                       </div>
 
@@ -501,9 +501,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
                           padding: '8px',
                           justifyContent: 'center',
                           fontWeight: 600,
-                          gap: '6px',
-                          background: '#e2136e',
-                          borderColor: 'rgba(255,255,255,0.16)'
+                          gap: '6px'
                         }}
                       >
                         <Smartphone size={13} />
@@ -530,7 +528,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
                 <ShieldCheck size={14} color="var(--accent-emerald)" />
                 <span>Free Tier (512 GB) is active by default. Pro (৳199/mo) &amp; Ultra (৳499/mo) activate via bKash verification.</span>
               </div>
-              <span style={{ color: '#f472b6', fontWeight: 600 }}>bKash: {BKASH_MERCHANT_NUMBER}</span>
+              <span style={{ color: 'var(--text-secondary)', fontWeight: 600, fontFamily: 'monospace' }}>bKash: {BKASH_MERCHANT_NUMBER}</span>
             </div>
           </div>
         )}
