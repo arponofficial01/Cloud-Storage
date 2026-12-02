@@ -44,8 +44,8 @@ const VAULT_CACHE_FILE = path.join(STORAGEBANK_DATA_DIR, 'vault-cache.json');
 let vaultState = {
   driveName: 'StorageBank Cloud',
   driveLetter: 'Z:',
-  planName: 'Free Tier (512 GB)',
-  quotaBytes: 512 * 1024 * 1024 * 1024,
+  planName: 'Free Tier (1 TB)',
+  quotaBytes: 1024 * 1024 * 1024 * 1024,
   usedBytes: 0,
   folders: [],
   files: [],

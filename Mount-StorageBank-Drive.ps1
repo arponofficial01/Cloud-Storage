@@ -1,11 +1,11 @@
-# StorageBank - Windows "This PC > Devices and drives" Cloud Drive Mounter
+﻿# StorageBank - Windows "This PC > Devices and drives" Cloud Drive Mounter
 # Integrates directly under "Devices and drives" alongside TeraBox with custom Name, Logo & Web Storage Quota
 
 $ErrorActionPreference = "SilentlyContinue"
 $Letter = "Z:"
 $LetterClean = "Z"
 $DriveName = "StorageBank Cloud ($Letter)"
-$StorageStatus = "512 GB free of 512 GB"
+$StorageStatus = "1 TB free of 1 TB"
 $UncTarget = "\\127.0.0.1@8080\DavWWWRoot\vault"
 $Clsid = "{B9E83A14-46C1-4D56-8A33-87E7BC85285A}"
 

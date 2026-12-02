@@ -7,6 +7,13 @@ const AuthContext = createContext(null);
 const LOCAL_USER_KEY = 'storagebank_local_user';
 const LOCAL_USERS_DB_KEY = 'storagebank_registered_accounts';
 
+function normalizePlanLabel(planVal) {
+  if (!planVal) return 'Free Tier (1 TB)';
+  const p = String(planVal);
+  if (p.toLowerCase().includes('512 gb')) return 'Free Tier (1 TB)';
+  return p;
+}
+
 // Safely write to localStorage without ever crashing on QuotaExceededError
 function safeSetLocalStorage(key, valueStr) {
   try {
@@ -108,7 +115,7 @@ export function AuthProvider({ children }) {
       email:           supaUser.email,
       username:        pick(meta.username, prof?.username, supaUser.email?.split('@')[0] || 'Vault Owner'),
       avatar:          pick(meta.avatar_url, prof?.avatar, `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(supaUser.id)}`),
-      plan:            pick(meta.plan, prof?.plan, 'Free Tier (512 GB)'),
+      plan:            normalizePlanLabel(pick(meta.plan, prof?.plan, 'Free Tier (1 TB)')),
       theme:           pick(meta.theme, prof?.theme, 'dark'),
       pin:             resolvedPin,
       status:          prof?.status || 'active',
@@ -127,7 +134,7 @@ export function AuthProvider({ children }) {
       username: safeName,
       password: password || '',
       avatar: `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(safeName)}`,
-      plan: 'Free Tier (512 GB)',
+      plan: 'Free Tier (1 TB)',
       theme: 'dark',
       pin: null,
       isLocal: false
@@ -312,7 +319,7 @@ export function AuthProvider({ children }) {
           ...prev,
           username: nextProf.username || prev.username,
           avatar: nextProf.avatar || prev.avatar,
-          plan: nextProf.plan || prev.plan,
+          plan: normalizePlanLabel(nextProf.plan || prev.plan),
           theme: nextTheme,
           pin: resolvedPin,
           status: nextProf.status || prev.status || 'active'
@@ -363,7 +370,7 @@ export function AuthProvider({ children }) {
             email: normalizedEmail,
             username: cleanUsername,
             avatar: `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(data.user.id)}`,
-            plan: 'Free Tier (512 GB)',
+            plan: 'Free Tier (1 TB)',
             theme: 'dark',
             pin: null,
             status: 'active',

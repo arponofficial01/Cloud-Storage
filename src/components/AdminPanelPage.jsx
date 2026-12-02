@@ -1188,7 +1188,7 @@ export function AdminPanelPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
               {[
                 { key: 'all', label: 'All Tiers' },
-                { key: 'free', label: '512 GB Free' },
+                { key: 'free', label: '1 TB Free' },
                 { key: 'pro', label: '2 TB Pro' },
                 { key: 'ultra', label: '10 TB Ultra' }
               ].map(f => (
@@ -1319,7 +1319,7 @@ export function AdminPanelPage() {
                       <td style={{ padding: '11px 14px' }}>
                         <div style={{ display: 'inline-flex', gap: '3px', background: 'var(--bg-input)', padding: '2px', borderRadius: '6px', border: '1px solid var(--border-subtle)' }}>
                           {[
-                            { key: 'free', label: '512G', plan: STORAGE_PLANS.FREE.displayName },
+                            { key: 'free', label: '1 TB', plan: STORAGE_PLANS.FREE.displayName },
                             { key: 'pro', label: '2TB', plan: STORAGE_PLANS.PRO.displayName },
                             { key: 'ultra', label: '10TB', plan: STORAGE_PLANS.ULTRA.displayName }
                           ].map(tier => {

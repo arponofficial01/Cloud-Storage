@@ -10,7 +10,7 @@ create table if not exists public.profiles (
   email text,
   username text,
   avatar text,
-  plan text default 'Free Tier (512 GB)',
+  plan text default 'Free Tier (1 TB)',
   theme text default 'dark',
   pin text,
   status text default 'active',

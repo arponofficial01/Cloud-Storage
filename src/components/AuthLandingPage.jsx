@@ -499,7 +499,7 @@ export function AuthLandingPage() {
             </span>
             <span>&bull;</span>
             <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <Database size={11} color="var(--accent-primary)" /> 512 GB Cloud Vault
+              <Database size={11} color="var(--accent-primary)" /> 1 TB Cloud Vault
             </span>
           </div>
           <div style={{ fontSize: '0.69rem', color: 'var(--text-muted)', letterSpacing: '0.02em' }}>

@@ -38,7 +38,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
   const handleDowngradeToFree = async () => {
     const res = await updateUserProfile({ plan: STORAGE_PLANS.FREE.displayName });
     if (res.success) {
-      if (addToast) addToast('Storage plan set to Free Tier (512 GB).', 'info');
+      if (addToast) addToast('Storage plan set to Free Tier (1 TB).', 'info');
     }
   };
 
@@ -358,7 +358,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
                   Storage Quotas &amp; Subscription Plans (BDT)
                 </h3>
                 <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
-                  All accounts include 512 GB free storage. Upgrade anytime via instant bKash payment.
+                  All accounts include 1 TB free storage. Upgrade anytime via instant bKash payment.
                 </p>
               </div>
             </div>
@@ -487,7 +487,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
                           fontWeight: 600
                         }}
                       >
-                        Switch to Free (512 GB)
+                        Switch to Free (1 TB)
                       </button>
                     ) : (
                       <button
@@ -526,7 +526,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
             }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                 <ShieldCheck size={14} color="var(--accent-emerald)" />
-                <span>Free Tier (512 GB) is active by default. Pro (৳199/mo) &amp; Ultra (৳499/mo) activate via bKash verification.</span>
+                <span>Free Tier (1 TB) is active by default. Pro (৳199/mo) &amp; Ultra (৳499/mo) activate via bKash verification.</span>
               </div>
               <span style={{ color: 'var(--text-secondary)', fontWeight: 600, fontFamily: 'monospace' }}>bKash: {BKASH_MERCHANT_NUMBER}</span>
             </div>

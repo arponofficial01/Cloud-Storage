@@ -143,7 +143,7 @@ export class VaultAssistantEngine {
         .map(c => `• **${c.cat.toUpperCase()}**: ${c.count} file(s) (${this.formatSize(c.bytes)})`)
         .join('\n');
 
-      const quotaLabel = storageStats?.quotaBytes ? this.formatSize(storageStats.quotaBytes) : '512 GB';
+      const quotaLabel = storageStats?.quotaBytes ? this.formatSize(storageStats.quotaBytes) : '1 TB';
       responseText = `Here is a quick summary of your vault storage:\n• **Used Space**: ${this.formatSize(vault.totalBytes)} of ${quotaLabel} (${storageStats?.tier || 'Free Tier'})\n• **Files & Folders**: ${vault.activeFiles.length} active file(s) in ${vault.activeFolders.length} folder(s)\n• **Trash**: ${vault.trashFiles.length} item(s) (${this.formatSize(vault.trashBytes)})\n\n**Breakdown by Category**:\n${catBreakdown || '• No files uploaded yet'}`;
     } else {
       const matched = vault.activeFiles.filter(f => f.name.toLowerCase().includes(qLower));
@@ -191,8 +191,8 @@ Personality & Behavior Guidelines:
 - When the user asks you to write, draft, or generate a document, note, or code script, write it cleanly so they can click "Save as Note" to save it directly into their vault.
 
 Live Vault Context (Reference only when relevant):
-- Plan: ${vaultContext.planName || 'Free Tier (512 GB)'}
-- Used Storage: ${vaultContext.formattedTotal || '0 B'} of ${vaultContext.formattedQuota || '512 GB'}
+- Plan: ${vaultContext.planName || 'Free Tier (1 TB)'}
+- Used Storage: ${vaultContext.formattedTotal || '0 B'} of ${vaultContext.formattedQuota || '1 TB'}
 - Active Files (${vaultContext.activeFiles?.length || 0}): ${filesSummary || 'None uploaded yet'}
 - Active Folders (${vaultContext.activeFolders?.length || 0}): ${foldersSummary || 'None created yet'}
 - Trash Items: ${vaultContext.trashCount || 0}${docExcerptsSection}`;

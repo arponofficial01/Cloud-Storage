@@ -1,24 +1,24 @@
 /**
  * Unified Storage Quota & Subscription Tier Management for StorageBank
  * Priced in BDT (৳) with bKash payment verification.
- * Every user receives 512 GB free storage with full AES-256 client encryption.
+ * Every user receives 1 TB free storage with full AES-256 client encryption.
  * Upgrades expand storage to 2 TB (Pro) or 10 TB (Ultra).
  */
 
-export const BKASH_MERCHANT_NUMBER = '01711-284930';
+export const BKASH_MERCHANT_NUMBER = '01794240669';
 
 export const STORAGE_PLANS = {
   FREE: {
     id: 'free',
     name: 'Free Vault',
-    displayName: 'Free Tier (512 GB)',
-    quotaGB: 512,
-    quotaBytes: 512 * 1024 * 1024 * 1024,
+    displayName: 'Free Tier (1 TB)',
+    quotaGB: 1024,
+    quotaBytes: 1024 * 1024 * 1024 * 1024,
     price: '৳0 / Forever',
     priceBDT: 0,
     badge: 'DEFAULT',
     features: [
-      '512 GB Vault Storage Included',
+      '1 TB Vault Storage Included',
       'Client-Side AES-256-GCM Encryption',
       'High-Speed Cloud Vault Sync',
       'Instant Document, PDF & Video Studio',
