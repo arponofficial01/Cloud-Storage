@@ -113,7 +113,8 @@ export function ItemMenu({
   if (!item) return null;
 
   const isMedia = item.category === 'image' || item.category === 'video';
-  const isDocOrCode = !isFolder && (item.category === 'document' || item.category === 'code');
+  const isNonEditableBinary = /\.(exe|msi|dll|bin|dmg|pkg|apk|ipa|iso|img|so|dylib|deb|rpm|pdf|zip|rar|7z|tar|gz|bz2|xz)$/i.test(item.name || '');
+  const isDocOrCode = !isFolder && !isNonEditableBinary && (item.category === 'document' || item.category === 'code');
   const isZip = !isFolder && /\.(zip|jar|epub)$/i.test(item.name || '');
 
   const btnStyle = {

@@ -651,23 +651,36 @@ export function StorageProvider({ children }) {
         const rf = mapSupabaseFileRow(payload.new);
         if (!rf || recentlyDeletedIdsRef.current.has(rf.id)) return;
         const existing = filesRef.current.find(f => f.id === rf.id);
+        const existingTime = existing?.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+        const rfTime = rf?.updatedAt ? new Date(rf.updatedAt).getTime() : 0;
+        const localIsNewer = Boolean(existing && existingTime > rfTime + 500);
         const remoteChanged = Boolean(
           existing &&
+            !localIsNewer &&
             ((rf.telegramFileId && existing.telegramFileId && rf.telegramFileId !== existing.telegramFileId) ||
               (rf.storagePath && existing.storagePath && rf.storagePath !== existing.storagePath) ||
               (rf.size !== undefined && existing.size !== undefined && rf.size !== existing.size) ||
-              (rf.updatedAt &&
-                existing.updatedAt &&
-                new Date(rf.updatedAt).getTime() - new Date(existing.updatedAt).getTime() > 1500))
+              (rfTime - existingTime > 1500))
         );
         const merged = {
           ...existing,
           ...rf,
+          ...(localIsNewer
+            ? {
+                name: existing.name,
+                folderId: existing.folderId,
+                inTrash: existing.inTrash,
+                starred: existing.starred,
+                updatedAt: existing.updatedAt
+              }
+            : {}),
           telegramFileId: rf.telegramFileId || existing?.telegramFileId || null,
+          telegramMessageId: rf.telegramMessageId || existing?.telegramMessageId || null,
           parts: rf.parts || existing?.parts || null,
           isChunked: rf.isChunked || existing?.isChunked || false,
           storageProvider: rf.storageProvider || existing?.storageProvider || null,
-          isEncrypted: rf.isEncrypted ?? existing?.isEncrypted ?? false,
+          storagePath: rf.storagePath || existing?.storagePath || null,
+          isEncrypted: localIsNewer ? existing.isEncrypted : (rf.isEncrypted ?? existing?.isEncrypted ?? false),
           originalName: rf.originalName || existing?.originalName || null,
           originalMime: rf.originalMime || existing?.originalMime || null,
           sha256: rf.sha256 || existing?.sha256 || null,
@@ -1170,6 +1183,7 @@ export function StorageProvider({ children }) {
       }
 
       // Optimistic UI state update in bulk
+      filesRef.current = [...batchRecords, ...filesRef.current];
       setFiles(prev => [...batchRecords, ...prev]);
 
       // Save chunk metadata + small blobs in ONE batched IndexedDB transaction (files >50 MB stream without bloating browser storage)
@@ -1209,13 +1223,17 @@ export function StorageProvider({ children }) {
         const r = addedRecords[rIdx];
         await trackCloudUpload(
           (async () => {
+            if (recentlyDeletedIdsRef.current.has(r.id)) return;
             const isOversizeForIdb = (r.size || 0) > IDB_BLOB_LIMIT;
-            const recordForStorage = isOversizeForIdb ? { ...r, blob: null } : r;
+            const latestBefore = filesRef.current.find(f => f.id === r.id) || r;
+            const recordForStorage = isOversizeForIdb ? { ...latestBefore, blob: null } : latestBefore;
 
             const syncedInitial = await syncFileToSupabase(recordForStorage);
-            if (syncedInitial) {
-              r.syncedToCloud = true;
-              await dbSaveFile(isOversizeForIdb ? { ...r, blob: null, syncedToCloud: true } : r);
+            if (syncedInitial && !recentlyDeletedIdsRef.current.has(r.id)) {
+              const latest = filesRef.current.find(f => f.id === r.id) || latestBefore;
+              const marked = isOversizeForIdb ? { ...latest, blob: null, syncedToCloud: true } : { ...latest, syncedToCloud: true };
+              filesRef.current = filesRef.current.map(f => f.id === r.id ? { ...f, syncedToCloud: true } : f);
+              await dbSaveFile(marked);
               setFiles(prev => prev.map(f => f.id === r.id ? { ...f, syncedToCloud: true } : f));
             }
             if (r.blob && isTelegramCloudEnabled()) {
@@ -1238,28 +1256,60 @@ export function StorageProvider({ children }) {
                 }
               });
               if (tgResult && tgResult.fileId) {
-                r.storageProvider = 'telegram';
-                r.telegramFileId = tgResult.fileId;
-                r.telegramMessageId = tgResult.messageId;
-                r.parts = tgResult.parts || null;
-                r.isChunked = tgResult.isChunked || false;
-                const finalRecord = isOversizeForIdb ? { ...r, blob: null } : r;
+                if (recentlyDeletedIdsRef.current.has(r.id)) return;
+                const cloudPatch = {
+                  storageProvider: 'telegram',
+                  telegramFileId: tgResult.fileId,
+                  telegramMessageId: tgResult.messageId,
+                  parts: tgResult.parts || null,
+                  isChunked: tgResult.isChunked || false
+                };
+                const latest = filesRef.current.find(f => f.id === r.id) || r;
+                const finalRecord = {
+                  ...latest,
+                  ...cloudPatch,
+                  ...(isOversizeForIdb ? { blob: null } : {})
+                };
                 if (isOversizeForIdb) r.blob = null;
                 const syncedFinal = await syncFileToSupabase(finalRecord);
                 if (syncedFinal) finalRecord.syncedToCloud = true;
+                filesRef.current = filesRef.current.map(f =>
+                  f.id === r.id
+                    ? { ...f, ...cloudPatch, ...(syncedFinal ? { syncedToCloud: true } : {}), ...(isOversizeForIdb ? { blob: null } : {}) }
+                    : f
+                );
                 await dbSaveFile(finalRecord);
-                setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...finalRecord } : f));
+                setFiles(prev => prev.map(f =>
+                  f.id === r.id
+                    ? { ...f, ...cloudPatch, ...(syncedFinal ? { syncedToCloud: true } : {}), ...(isOversizeForIdb ? { blob: null } : {}) }
+                    : f
+                ));
               }
             } else if (r.blob) {
               const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
               if (storagePath) {
-                r.storagePath = storagePath;
-                const finalRecord = isOversizeForIdb ? { ...r, blob: null } : r;
+                if (recentlyDeletedIdsRef.current.has(r.id)) return;
+                const cloudPatch = { storagePath };
+                const latest = filesRef.current.find(f => f.id === r.id) || r;
+                const finalRecord = {
+                  ...latest,
+                  ...cloudPatch,
+                  ...(isOversizeForIdb ? { blob: null } : {})
+                };
                 if (isOversizeForIdb) r.blob = null;
                 const syncedFinal = await syncFileToSupabase(finalRecord);
                 if (syncedFinal) finalRecord.syncedToCloud = true;
+                filesRef.current = filesRef.current.map(f =>
+                  f.id === r.id
+                    ? { ...f, ...cloudPatch, ...(syncedFinal ? { syncedToCloud: true } : {}), ...(isOversizeForIdb ? { blob: null } : {}) }
+                    : f
+                );
                 await dbSaveFile(finalRecord);
-                setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...finalRecord } : f));
+                setFiles(prev => prev.map(f =>
+                  f.id === r.id
+                    ? { ...f, ...cloudPatch, ...(syncedFinal ? { syncedToCloud: true } : {}), ...(isOversizeForIdb ? { blob: null } : {}) }
+                    : f
+                ));
               }
             }
           })(),
@@ -1292,10 +1342,10 @@ export function StorageProvider({ children }) {
     if (mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'ico', 'tiff', 'avif', 'heic'].includes(ext)) return 'image';
     if (mime.startsWith('video/') || ['mp4', 'webm', 'mkv', 'mov', 'avi', 'm4v', 'flv', 'wmv'].includes(ext)) return 'video';
     if (mime.startsWith('audio/') || ['mp3', 'wav', 'ogg', 'aac', 'flac', 'm4a', 'wma', 'opus'].includes(ext)) return 'audio';
-    if (['pdf', 'doc', 'docx', 'txt', 'rtf', 'odt', 'csv', 'tsv', 'xlsx', 'xls', 'pptx', 'ppt', 'md', 'markdown'].includes(ext)) return 'document';
-    if (['js', 'jsx', 'ts', 'tsx', 'html', 'htm', 'css', 'scss', 'json', 'py', 'java', 'cpp', 'c', 'h', 'cs', 'go', 'rs', 'php', 'sql', 'sh', 'yaml', 'yml', 'xml', 'toml', 'ini', 'env'].includes(ext)) return 'code';
-    if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2'].includes(ext)) return 'archive';
-    return 'document';
+    if (['pdf', 'doc', 'docx', 'txt', 'rtf', 'odt', 'csv', 'tsv', 'xlsx', 'xls', 'ods', 'pptx', 'ppt', 'odp', 'md', 'markdown', 'log'].includes(ext)) return 'document';
+    if (['js', 'jsx', 'ts', 'tsx', 'html', 'htm', 'css', 'scss', 'json', 'py', 'java', 'cpp', 'c', 'h', 'cs', 'go', 'rs', 'php', 'sql', 'sh', 'ps1', 'bat', 'cmd', 'yaml', 'yml', 'xml', 'toml', 'ini', 'env'].includes(ext)) return 'code';
+    if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso'].includes(ext)) return 'archive';
+    return 'other';
   };
 
   const ensureFileBlob = useCallback(async (file) => {
@@ -1435,14 +1485,16 @@ export function StorageProvider({ children }) {
       createdAt: now,
       updatedAt: now
     };
+    foldersRef.current = [folderRecord, ...foldersRef.current];
     setFolders(prev => [folderRecord, ...prev]);
     await dbSaveFolder(folderRecord);
     syncFolderToSupabase(folderRecord).then(ok => {
-      if (ok) {
-        const marked = { ...folderRecord, syncedToCloud: true };
-        dbSaveFolder(marked);
-        setFolders(prev => prev.map(f => f.id === folderRecord.id ? marked : f));
-      }
+      if (!ok || recentlyDeletedIdsRef.current.has(folderRecord.id)) return;
+      const latest = foldersRef.current.find(f => f.id === folderRecord.id) || folderRecord;
+      const marked = { ...latest, syncedToCloud: true };
+      foldersRef.current = foldersRef.current.map(f => f.id === folderRecord.id ? { ...f, syncedToCloud: true } : f);
+      dbSaveFolder(marked);
+      setFolders(prev => prev.map(f => f.id === folderRecord.id ? { ...f, syncedToCloud: true } : f));
     });
     addToast(`Created folder "${name.trim()}"`, 'success');
     logActivity('CREATE_FOLDER', `Created folder "${name.trim()}"`, 'success');
@@ -1454,6 +1506,14 @@ export function StorageProvider({ children }) {
       ...fileObj,
       userId: fileObj.userId && fileObj.userId !== 'local' ? fileObj.userId : (user?.id || 'local')
     };
+    const existingIdx = filesRef.current.findIndex(f => f.id === recordWithUser.id);
+    if (existingIdx >= 0) {
+      const nextRef = [...filesRef.current];
+      nextRef[existingIdx] = recordWithUser;
+      filesRef.current = nextRef;
+    } else {
+      filesRef.current = [recordWithUser, ...filesRef.current];
+    }
     setFiles(prev => {
       const idx = prev.findIndex(f => f.id === recordWithUser.id);
       if (idx >= 0) { const next = [...prev]; next[idx] = recordWithUser; return next; }
@@ -1464,31 +1524,37 @@ export function StorageProvider({ children }) {
     }
     await dbSaveFile(recordWithUser);
     syncFileToSupabase(recordWithUser).then(ok => {
-      if (ok) {
-        const marked = { ...recordWithUser, syncedToCloud: true };
-        dbSaveFile(marked);
-        setFiles(prev => prev.map(f => f.id === recordWithUser.id ? { ...f, syncedToCloud: true } : f));
-      }
+      if (!ok || recentlyDeletedIdsRef.current.has(recordWithUser.id)) return;
+      const latest = filesRef.current.find(f => f.id === recordWithUser.id) || recordWithUser;
+      const marked = { ...latest, syncedToCloud: true };
+      filesRef.current = filesRef.current.map(f => f.id === recordWithUser.id ? { ...f, syncedToCloud: true } : f);
+      dbSaveFile(marked);
+      setFiles(prev => prev.map(f => f.id === recordWithUser.id ? { ...f, syncedToCloud: true } : f));
     });
 
     // Background stream to Telegram Cloud and sync telegramFileId to Supabase so every device receives the file
     if (recordWithUser.blob instanceof Blob && isTelegramCloudEnabled()) {
       trackCloudUpload(
         uploadFileToTelegram(recordWithUser.name, recordWithUser.blob).then(async (tgResult) => {
-          if (tgResult && tgResult.fileId) {
-            const synced = {
-              ...recordWithUser,
-              storageProvider: 'telegram',
-              telegramFileId: tgResult.fileId,
-              telegramMessageId: tgResult.messageId,
-              parts: tgResult.parts || null,
-              isChunked: tgResult.isChunked || false
-            };
-            const ok = await syncFileToSupabase(synced);
-            if (ok) synced.syncedToCloud = true;
-            await dbSaveFile(synced);
-            setFiles(prev => prev.map(f => f.id === recordWithUser.id ? synced : f));
-          }
+          if (!tgResult?.fileId || recentlyDeletedIdsRef.current.has(recordWithUser.id)) return;
+          const cloudPatch = {
+            storageProvider: 'telegram',
+            telegramFileId: tgResult.fileId,
+            telegramMessageId: tgResult.messageId,
+            parts: tgResult.parts || null,
+            isChunked: tgResult.isChunked || false
+          };
+          const latest = filesRef.current.find(f => f.id === recordWithUser.id) || recordWithUser;
+          const synced = { ...latest, ...cloudPatch };
+          const ok = await syncFileToSupabase(synced);
+          if (ok) synced.syncedToCloud = true;
+          filesRef.current = filesRef.current.map(f =>
+            f.id === recordWithUser.id ? { ...f, ...cloudPatch, ...(ok ? { syncedToCloud: true } : {}) } : f
+          );
+          await dbSaveFile(synced);
+          setFiles(prev => prev.map(f =>
+            f.id === recordWithUser.id ? { ...f, ...cloudPatch, ...(ok ? { syncedToCloud: true } : {}) } : f
+          ));
         }),
         recordWithUser.name
       );
@@ -1497,41 +1563,45 @@ export function StorageProvider({ children }) {
 
   // Replace original — keeps same file ID, streams new blob to Cloud Vault and syncs across all devices
   const replaceFile = async (originalId, newBlob, extraMeta = {}) => {
-    const now = new Date().toISOString();
-    let updated;
-    setFiles(prev => prev.map(f => {
-      if (f.id !== originalId) return f;
-      updated = { ...f, ...extraMeta, blob: newBlob, size: newBlob?.size ?? f.size, updatedAt: now };
-      return updated;
-    }));
-    if (updated) {
-      if (activePreview && activePreview.id === originalId) {
-        setActivePreview(updated);
-      }
-      await dbSaveFile(updated);
-      syncFileToSupabase(updated);
+    const existing = filesRef.current.find(f => f.id === originalId);
+    if (!existing) return undefined;
 
-      if (newBlob instanceof Blob && isTelegramCloudEnabled()) {
-        const targetRef = updated;
-        trackCloudUpload(
-          uploadFileToTelegram(targetRef.name, newBlob).then(async (tgResult) => {
-            if (tgResult && tgResult.fileId) {
-              const cloudSynced = {
-                ...targetRef,
-                storageProvider: 'telegram',
-                telegramFileId: tgResult.fileId,
-                telegramMessageId: tgResult.messageId,
-                parts: tgResult.parts || null,
-                isChunked: tgResult.isChunked || false
-              };
-              await dbSaveFile(cloudSynced);
-              setFiles(prev => prev.map(f => f.id === originalId ? cloudSynced : f));
-              await syncFileToSupabase(cloudSynced);
-            }
-          }),
-          targetRef.name
-        );
-      }
+    const now = new Date().toISOString();
+    const updated = { ...existing, ...extraMeta, blob: newBlob, size: newBlob?.size ?? existing.size, updatedAt: now };
+    filesRef.current = filesRef.current.map(f => f.id === originalId ? updated : f);
+    setFiles(prev => prev.map(f => f.id === originalId ? updated : f));
+
+    if (activePreview && activePreview.id === originalId) {
+      setActivePreview(updated);
+    }
+    await dbSaveFile(updated);
+    await syncFileToSupabase(updated);
+
+    if (newBlob instanceof Blob && isTelegramCloudEnabled()) {
+      trackCloudUpload(
+        uploadFileToTelegram(updated.name, newBlob).then(async (tgResult) => {
+          if (!tgResult?.fileId || recentlyDeletedIdsRef.current.has(originalId)) return;
+          const cloudPatch = {
+            storageProvider: 'telegram',
+            telegramFileId: tgResult.fileId,
+            telegramMessageId: tgResult.messageId,
+            parts: tgResult.parts || null,
+            isChunked: tgResult.isChunked || false
+          };
+          const latest = filesRef.current.find(f => f.id === originalId) || updated;
+          const cloudSynced = { ...latest, ...cloudPatch };
+          const ok = await syncFileToSupabase(cloudSynced);
+          if (ok) cloudSynced.syncedToCloud = true;
+          filesRef.current = filesRef.current.map(f =>
+            f.id === originalId ? { ...f, ...cloudPatch, ...(ok ? { syncedToCloud: true } : {}) } : f
+          );
+          await dbSaveFile(cloudSynced);
+          setFiles(prev => prev.map(f =>
+            f.id === originalId ? { ...f, ...cloudPatch, ...(ok ? { syncedToCloud: true } : {}) } : f
+          ));
+        }),
+        updated.name
+      );
     }
     return updated;
   };
@@ -1540,21 +1610,21 @@ export function StorageProvider({ children }) {
   const toggleStar = async (id, isFolder) => {
     const now = new Date().toISOString();
     if (isFolder) {
-      let updated;
-      setFolders(prev => prev.map(f => {
-        if (f.id !== id) return f;
-        updated = { ...f, starred: !f.starred, updatedAt: now };
-        return updated;
-      }));
-      if (updated) { await dbSaveFolder(updated); syncFolderToSupabase(updated); }
+      const existing = foldersRef.current.find(f => f.id === id);
+      if (!existing) return;
+      const updated = { ...existing, starred: !existing.starred, updatedAt: now };
+      foldersRef.current = foldersRef.current.map(f => f.id === id ? updated : f);
+      setFolders(prev => prev.map(f => f.id === id ? updated : f));
+      await dbSaveFolder(updated);
+      syncFolderToSupabase(updated);
     } else {
-      let updated;
-      setFiles(prev => prev.map(f => {
-        if (f.id !== id) return f;
-        updated = { ...f, starred: !f.starred, updatedAt: now };
-        return updated;
-      }));
-      if (updated) { await dbSaveFile(updated); syncFileToSupabase(updated); }
+      const existing = filesRef.current.find(f => f.id === id);
+      if (!existing) return;
+      const updated = { ...existing, starred: !existing.starred, updatedAt: now };
+      filesRef.current = filesRef.current.map(f => f.id === id ? updated : f);
+      setFiles(prev => prev.map(f => f.id === id ? updated : f));
+      await dbSaveFile(updated);
+      syncFileToSupabase(updated);
     }
   };
 
@@ -1564,6 +1634,8 @@ export function StorageProvider({ children }) {
       const { folderIds, fileIds } = collectFolderSubtree([id], foldersRef.current, filesRef.current);
       const targetFolders = foldersRef.current.filter(f => folderIds.has(String(f.id)));
       const targetFiles = filesRef.current.filter(f => fileIds.has(String(f.id)));
+      foldersRef.current = foldersRef.current.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f);
+      filesRef.current = filesRef.current.map(f => fileIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f);
       setFolders(prev => prev.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f));
       setFiles(prev => prev.map(f => fileIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f));
       await Promise.all([
@@ -1577,13 +1649,14 @@ export function StorageProvider({ children }) {
         })
       ]);
     } else {
-      let updated;
-      setFiles(prev => prev.map(f => {
-        if (f.id !== id) return f;
-        updated = { ...f, inTrash: true, updatedAt: now };
-        return updated;
-      }));
-      if (updated) { await dbSaveFile(updated); syncFileToSupabase(updated); }
+      const existing = filesRef.current.find(f => f.id === id);
+      const updated = existing ? { ...existing, inTrash: true, updatedAt: now } : null;
+      filesRef.current = filesRef.current.map(f => f.id === id ? { ...f, inTrash: true, updatedAt: now } : f);
+      setFiles(prev => prev.map(f => f.id === id ? { ...f, inTrash: true, updatedAt: now } : f));
+      if (updated) {
+        await dbSaveFile(updated);
+        await syncFileToSupabase(updated);
+      }
     }
     addToast('Moved item to Trash', 'info');
   };
@@ -1594,6 +1667,8 @@ export function StorageProvider({ children }) {
       const { folderIds, fileIds } = collectFolderSubtree([id], foldersRef.current, filesRef.current);
       const targetFolders = foldersRef.current.filter(f => folderIds.has(String(f.id)));
       const targetFiles = filesRef.current.filter(f => fileIds.has(String(f.id)));
+      foldersRef.current = foldersRef.current.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f);
+      filesRef.current = filesRef.current.map(f => fileIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f);
       setFolders(prev => prev.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f));
       setFiles(prev => prev.map(f => fileIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f));
       await Promise.all([
@@ -1607,13 +1682,14 @@ export function StorageProvider({ children }) {
         })
       ]);
     } else {
-      let updated;
-      setFiles(prev => prev.map(f => {
-        if (f.id !== id) return f;
-        updated = { ...f, inTrash: false, updatedAt: now };
-        return updated;
-      }));
-      if (updated) { await dbSaveFile(updated); syncFileToSupabase(updated); }
+      const existing = filesRef.current.find(f => f.id === id);
+      const updated = existing ? { ...existing, inTrash: false, updatedAt: now } : null;
+      filesRef.current = filesRef.current.map(f => f.id === id ? { ...f, inTrash: false, updatedAt: now } : f);
+      setFiles(prev => prev.map(f => f.id === id ? { ...f, inTrash: false, updatedAt: now } : f));
+      if (updated) {
+        await dbSaveFile(updated);
+        await syncFileToSupabase(updated);
+      }
     }
     addToast('Restored item from Trash', 'success');
   };
@@ -1623,6 +1699,8 @@ export function StorageProvider({ children }) {
       const { folderIds, fileIds } = collectFolderSubtree([id], foldersRef.current, filesRef.current);
       folderIds.forEach(fid => recentlyDeletedIdsRef.current.add(fid));
       fileIds.forEach(fileId => recentlyDeletedIdsRef.current.add(fileId));
+      foldersRef.current = foldersRef.current.filter(f => !folderIds.has(String(f.id)));
+      filesRef.current = filesRef.current.filter(f => !fileIds.has(String(f.id)));
       setFolders(prev => prev.filter(f => !folderIds.has(String(f.id))));
       setFiles(prev => prev.filter(f => !fileIds.has(String(f.id))));
       await Promise.all([
@@ -1631,6 +1709,7 @@ export function StorageProvider({ children }) {
       ]);
     } else {
       recentlyDeletedIdsRef.current.add(id);
+      filesRef.current = filesRef.current.filter(f => f.id !== id);
       setFiles(prev => prev.filter(f => f.id !== id));
       await dbDeleteFile(id);
       await deleteFileFromSupabase(id);
@@ -1641,22 +1720,23 @@ export function StorageProvider({ children }) {
   const renameItem = async (id, isFolder, newName) => {
     if (!newName.trim()) return;
     const now = new Date().toISOString();
+    const trimmed = newName.trim();
     if (isFolder) {
-      let updated;
-      setFolders(prev => prev.map(f => {
-        if (f.id !== id) return f;
-        updated = { ...f, name: newName.trim(), updatedAt: now };
-        return updated;
-      }));
-      if (updated) { await dbSaveFolder(updated); syncFolderToSupabase(updated); }
+      const existing = foldersRef.current.find(f => f.id === id);
+      if (!existing) return;
+      const updated = { ...existing, name: trimmed, updatedAt: now };
+      foldersRef.current = foldersRef.current.map(f => f.id === id ? updated : f);
+      setFolders(prev => prev.map(f => f.id === id ? updated : f));
+      await dbSaveFolder(updated);
+      await syncFolderToSupabase(updated);
     } else {
-      let updated;
-      setFiles(prev => prev.map(f => {
-        if (f.id !== id) return f;
-        updated = { ...f, name: newName.trim(), updatedAt: now };
-        return updated;
-      }));
-      if (updated) { await dbSaveFile(updated); syncFileToSupabase(updated); }
+      const existing = filesRef.current.find(f => f.id === id);
+      if (!existing) return;
+      const updated = { ...existing, name: trimmed, updatedAt: now };
+      filesRef.current = filesRef.current.map(f => f.id === id ? updated : f);
+      setFiles(prev => prev.map(f => f.id === id ? updated : f));
+      await dbSaveFile(updated);
+      await syncFileToSupabase(updated);
     }
     addToast('Item renamed', 'success');
   };
@@ -1718,6 +1798,8 @@ export function StorageProvider({ children }) {
     const targetFolders = foldersRef.current.filter(f => folderIds.has(String(f.id)));
     const targetFiles = filesRef.current.filter(f => allFileIds.has(String(f.id)));
 
+    foldersRef.current = foldersRef.current.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f);
+    filesRef.current = filesRef.current.map(f => allFileIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f);
     setFolders(prev => prev.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f));
     setFiles(prev => prev.map(f => allFileIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f));
     clearSelection();
@@ -1747,6 +1829,8 @@ export function StorageProvider({ children }) {
     const targetFolders = foldersRef.current.filter(f => folderIds.has(String(f.id)));
     const targetFiles = filesRef.current.filter(f => allFileIds.has(String(f.id)));
 
+    foldersRef.current = foldersRef.current.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f);
+    filesRef.current = filesRef.current.map(f => allFileIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f);
     setFolders(prev => prev.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f));
     setFiles(prev => prev.map(f => allFileIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f));
     clearSelection();
@@ -1775,6 +1859,8 @@ export function StorageProvider({ children }) {
     folderIds.forEach(id => recentlyDeletedIdsRef.current.add(id));
     allFileIds.forEach(id => recentlyDeletedIdsRef.current.add(id));
 
+    foldersRef.current = foldersRef.current.filter(f => !folderIds.has(String(f.id)));
+    filesRef.current = filesRef.current.filter(f => !allFileIds.has(String(f.id)));
     setFolders(prev => prev.filter(f => !folderIds.has(String(f.id))));
     setFiles(prev => prev.filter(f => !allFileIds.has(String(f.id))));
     clearSelection();
@@ -1885,13 +1971,7 @@ export function StorageProvider({ children }) {
           const rawBlob = await fileObj.async('blob');
           const resolvedMime = inferMimeType(leafName, rawBlob.type);
           const blob = new Blob([rawBlob], { type: resolvedMime });
-          const ext = leafName.includes('.') ? leafName.substring(leafName.lastIndexOf('.')).toLowerCase() : '';
-
-          let category = 'document';
-          if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'].includes(ext)) category = 'image';
-          else if (['.mp4', '.webm', '.mov', '.mkv'].includes(ext)) category = 'video';
-          else if (['.mp3', '.wav', '.ogg', '.m4a'].includes(ext)) category = 'audio';
-          else if (['.js', '.py', '.html', '.css', '.json', '.jsx', '.ts', '.tsx'].includes(ext)) category = 'code';
+          const category = getCategoryFromMime(resolvedMime, leafName);
 
           const newFile = {
             id: `file-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
@@ -1925,23 +2005,31 @@ export function StorageProvider({ children }) {
   const moveItemsToFolder = async (itemIds, targetFolderId) => {
     const ids = Array.isArray(itemIds) ? itemIds : [itemIds];
     const now = new Date().toISOString();
+    const idSet = new Set(ids);
 
-    setFiles(prev => prev.map(f => ids.includes(f.id) ? { ...f, folderId: targetFolderId, updatedAt: now } : f));
-    setFolders(prev => prev.map(f => ids.includes(f.id) ? { ...f, parentId: targetFolderId, updatedAt: now } : f));
+    const updatedFiles = [];
+    filesRef.current = filesRef.current.map(f => {
+      if (!idSet.has(f.id)) return f;
+      const u = { ...f, folderId: targetFolderId, updatedAt: now };
+      updatedFiles.push(u);
+      return u;
+    });
 
-    await Promise.all(ids.map(id => {
-      const targetFile = files.find(f => f.id === id);
-      if (targetFile) {
-        const updated = { ...targetFile, folderId: targetFolderId, updatedAt: now };
-        return Promise.all([dbSaveFile(updated), syncFileToSupabase(updated)]);
-      }
-      const targetFolder = folders.find(f => f.id === id);
-      if (targetFolder) {
-        const updated = { ...targetFolder, parentId: targetFolderId, updatedAt: now };
-        return Promise.all([dbSaveFolder(updated), syncFolderToSupabase(updated)]);
-      }
-      return Promise.resolve();
-    }));
+    const updatedFolders = [];
+    foldersRef.current = foldersRef.current.map(f => {
+      if (!idSet.has(f.id)) return f;
+      const u = { ...f, parentId: targetFolderId, updatedAt: now };
+      updatedFolders.push(u);
+      return u;
+    });
+
+    setFiles(prev => prev.map(f => idSet.has(f.id) ? { ...f, folderId: targetFolderId, updatedAt: now } : f));
+    setFolders(prev => prev.map(f => idSet.has(f.id) ? { ...f, parentId: targetFolderId, updatedAt: now } : f));
+
+    await Promise.all([
+      ...updatedFiles.map(u => Promise.all([dbSaveFile(u), syncFileToSupabase(u)])),
+      ...updatedFolders.map(u => Promise.all([dbSaveFolder(u), syncFolderToSupabase(u)]))
+    ]);
 
     clearSelection();
     addToast(`Moved ${ids.length} item(s) to folder!`, 'success');
