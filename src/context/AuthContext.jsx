@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { supabase, isLiveSupabase } from '../lib/supabaseClient';
 import { subscribeToProfileRealtime } from '../services/supabaseService';
 
@@ -50,10 +50,20 @@ export function AuthProvider({ children }) {
   const [profile, setProfile] = useState(null);
   const [theme, setTheme]     = useState('dark');
   const [authLoading, setAuthLoading] = useState(true);
+  const lastLocalThemeRef = useRef({ theme: null, at: 0 });
+  const themeSyncTimerRef = useRef(null);
 
   const applyTheme = (t) => {
     setTheme(t || 'dark');
     document.documentElement.setAttribute('data-theme', t || 'dark');
+  };
+
+  const resolveEffectiveTheme = (remoteTheme, remoteUpdatedAtMs = 0) => {
+    const local = lastLocalThemeRef.current;
+    if (local?.theme && (Date.now() - local.at < 12000 || (remoteUpdatedAtMs > 0 && remoteUpdatedAtMs <= local.at))) {
+      return local.theme;
+    }
+    return remoteTheme || 'dark';
   };
 
   const getLocalAccounts = () => {
@@ -206,6 +216,11 @@ export function AuthProvider({ children }) {
             return;
           }
           const u = buildUser(liveSupaUser, prof);
+          const metaTime = liveSupaUser.user_metadata?.settings_updated_at
+            ? new Date(liveSupaUser.user_metadata.settings_updated_at).getTime()
+            : 0;
+          const profTime = prof?.updated_at ? new Date(prof.updated_at).getTime() : 0;
+          u.theme = resolveEffectiveTheme(u.theme, Math.max(metaTime, profTime));
           setProfile(prof);
           setUser(u);
           saveLocalAccount(u);
@@ -268,23 +283,18 @@ export function AuthProvider({ children }) {
               setAuthLoading(false);
               return;
             }
-            const u    = buildUser(session.user, prof);
+            const u = buildUser(session.user, prof);
+            const metaTime = session.user.user_metadata?.settings_updated_at
+              ? new Date(session.user.user_metadata.settings_updated_at).getTime()
+              : 0;
+            const profTime = prof?.updated_at ? new Date(prof.updated_at).getTime() : 0;
+            u.theme = resolveEffectiveTheme(u.theme, Math.max(metaTime, profTime));
             setProfile(prof);
             setUser(u);
             saveLocalAccount(u);
             safeSetLocalStorage(LOCAL_USER_KEY, JSON.stringify(u));
             applyTheme(u.theme);
-            try {
-              await supabase.from('profiles').upsert({
-                id: u.id,
-                email: u.email,
-                username: u.username,
-                avatar: u.avatar,
-                plan: u.plan,
-                theme: u.theme,
-                updated_at: prof?.updated_at || new Date().toISOString()
-              }, { onConflict: 'id' });
-            } catch {}
+            ensureCloudProfileRow(u, prof);
           } else if (event === 'SIGNED_OUT') {
             localStorage.removeItem(LOCAL_USER_KEY);
             setUser(null);
@@ -298,6 +308,10 @@ export function AuthProvider({ children }) {
 
     return () => {
       mounted = false;
+      if (themeSyncTimerRef.current) {
+        clearTimeout(themeSyncTimerRef.current);
+        themeSyncTimerRef.current = null;
+      }
       window.removeEventListener('focus', syncFromLiveSupabase);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       if (subscription) subscription.unsubscribe();
@@ -330,7 +344,8 @@ export function AuthProvider({ children }) {
           try { localStorage.removeItem('storagebank_vault_pin'); } catch {}
         }
 
-        const nextTheme = nextProf.theme || prev.theme || 'dark';
+        const profUpdatedMs = nextProf.updated_at ? new Date(nextProf.updated_at).getTime() : 0;
+        const nextTheme = resolveEffectiveTheme(nextProf.theme || prev.theme || 'dark', profUpdatedMs);
         applyTheme(nextTheme);
 
         const nextUser = {
@@ -591,20 +606,36 @@ export function AuthProvider({ children }) {
   };
 
   const changeTheme = async (newTheme) => {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    lastLocalThemeRef.current = { theme: newTheme, at: nowMs };
     applyTheme(newTheme);
+
     if (user) {
-      const now = new Date().toISOString();
       const updated = { ...user, theme: newTheme, avatar: sanitizeAvatarForStorage(user.avatar) };
-      setUser({ ...user, theme: newTheme });
+      setUser(prev => (prev ? { ...prev, theme: newTheme } : prev));
       saveLocalAccount(updated);
       safeSetLocalStorage(LOCAL_USER_KEY, JSON.stringify(updated));
+
       if (!user.isLocal && isLiveSupabase) {
-        try {
-          await Promise.all([
-            supabase.auth.updateUser({ data: { theme: newTheme, settings_updated_at: now } }),
-            supabase.from('profiles').upsert({ id: user.id, email: user.email, theme: newTheme, updated_at: now }, { onConflict: 'id' })
-          ]);
-        } catch {}
+        if (themeSyncTimerRef.current) clearTimeout(themeSyncTimerRef.current);
+        const targetUserId = user.id;
+        const targetEmail = user.email;
+        themeSyncTimerRef.current = setTimeout(async () => {
+          themeSyncTimerRef.current = null;
+          if (lastLocalThemeRef.current.at !== nowMs) return;
+          try {
+            await Promise.all([
+              supabase.auth.updateUser({ data: { theme: newTheme, settings_updated_at: nowIso } }),
+              supabase.from('profiles').upsert({
+                id: targetUserId,
+                email: targetEmail,
+                theme: newTheme,
+                updated_at: nowIso
+              }, { onConflict: 'id' })
+            ]);
+          } catch {}
+        }, 450);
       }
     }
   };

@@ -24,7 +24,13 @@ import {
   Eye,
   SlidersHorizontal,
   CheckCircle2,
-  FileType
+  FileType,
+  Layers,
+  ArrowUp,
+  ArrowDown,
+  Plus,
+  Loader2,
+  GripVertical
 } from 'lucide-react';
 
 // ── Persist converted session history across refreshes ────────────────────────
@@ -47,18 +53,18 @@ function saveSession(items) {
   }
 }
 
-// ── Target Formats Definition ──────────────────────────────────────────────────
+// ── Target Formats Definition (with distinct per-type color tokens) ─────────────
 const FORMATS = [
-  { key: 'pdf',  label: 'PDF Document',       ext: '.pdf',  category: 'document', desc: 'Standard Portable Document with real pagination' },
-  { key: 'docx', label: 'Word Document',      ext: '.docx', category: 'document', desc: 'Valid Microsoft Word OpenXML (.docx) package' },
-  { key: 'html', label: 'HTML Web Page',      ext: '.html', category: 'document', desc: 'Clean semantic web page with styling' },
-  { key: 'md',   label: 'Markdown',           ext: '.md',   category: 'document', desc: 'Lightweight formatted markdown file' },
-  { key: 'txt',  label: 'Plain Text',         ext: '.txt',  category: 'document', desc: 'Unformatted UTF-8 raw text' },
-  { key: 'png',  label: 'PNG Image',          ext: '.png',  category: 'image',    desc: 'Lossless transparent raster image' },
-  { key: 'jpeg', label: 'JPEG Image',         ext: '.jpg',  category: 'image',    desc: 'Compressed photo format with custom quality' },
-  { key: 'webp', label: 'WebP Image',         ext: '.webp', category: 'image',    desc: 'Modern web image with optimal compression' },
-  { key: 'json', label: 'JSON Data',          ext: '.json', category: 'data',     desc: 'Structured JSON array with indentation' },
-  { key: 'csv',  label: 'CSV Spreadsheet',    ext: '.csv',  category: 'data',     desc: 'Comma-separated spreadsheet table' }
+  { key: 'pdf',  label: 'PDF Document',    ext: '.pdf',  category: 'document', color: '#ef4444', bg: 'rgba(239, 68, 68, 0.14)',  border: 'rgba(239, 68, 68, 0.42)',  desc: 'Standard Portable Document with real pagination' },
+  { key: 'docx', label: 'Word Document',   ext: '.docx', category: 'document', color: '#3b82f6', bg: 'rgba(59, 130, 246, 0.14)', border: 'rgba(59, 130, 246, 0.42)', desc: 'Valid Microsoft Word OpenXML (.docx) package' },
+  { key: 'html', label: 'HTML Web Page',   ext: '.html', category: 'document', color: '#f97316', bg: 'rgba(249, 115, 22, 0.14)', border: 'rgba(249, 115, 22, 0.42)', desc: 'Clean semantic web page with styling' },
+  { key: 'md',   label: 'Markdown',        ext: '.md',   category: 'document', color: '#8b5cf6', bg: 'rgba(139, 92, 246, 0.14)', border: 'rgba(139, 92, 246, 0.42)', desc: 'Lightweight formatted markdown file' },
+  { key: 'txt',  label: 'Plain Text',      ext: '.txt',  category: 'document', color: '#0ea5e9', bg: 'rgba(14, 165, 233, 0.14)', border: 'rgba(14, 165, 233, 0.42)', desc: 'Unformatted UTF-8 raw text' },
+  { key: 'png',  label: 'PNG Image',       ext: '.png',  category: 'image',    color: '#10b981', bg: 'rgba(16, 185, 129, 0.14)', border: 'rgba(16, 185, 129, 0.42)', desc: 'Lossless transparent raster image' },
+  { key: 'jpeg', label: 'JPEG Image',      ext: '.jpg',  category: 'image',    color: '#f59e0b', bg: 'rgba(245, 158, 11, 0.14)', border: 'rgba(245, 158, 11, 0.42)', desc: 'Compressed photo format with custom quality' },
+  { key: 'webp', label: 'WebP Image',      ext: '.webp', category: 'image',    color: '#06b6d4', bg: 'rgba(6, 182, 212, 0.14)',  border: 'rgba(6, 182, 212, 0.42)',  desc: 'Modern web image with optimal compression' },
+  { key: 'json', label: 'JSON Data',       ext: '.json', category: 'data',     color: '#ec4899', bg: 'rgba(236, 72, 153, 0.14)', border: 'rgba(236, 72, 153, 0.42)', desc: 'Structured JSON array with indentation' },
+  { key: 'csv',  label: 'CSV Spreadsheet', ext: '.csv',  category: 'data',     color: '#14b8a6', bg: 'rgba(20, 184, 166, 0.14)', border: 'rgba(20, 184, 166, 0.42)', desc: 'Comma-separated spreadsheet table' }
 ];
 
 const MIME_MAP = {
@@ -414,6 +420,7 @@ function convertMarkdownToHtml(baseName, mdText) {
 export function ConverterStudioPage() {
   const { files, uploadFiles, addToast, logActivity, ensureFileBlob } = useStorage();
 
+  const [studioMode, setStudioMode] = useState('convert'); // 'convert' | 'merge'
   const [selectedFile, setSelectedFile] = useState(null);
   const [targetFormat, setTargetFormat] = useState('pdf');
   const [categoryFilter, setCategoryFilter] = useState('all');
@@ -422,6 +429,14 @@ export function ConverterStudioPage() {
   const [previewItem, setPreviewItem] = useState(null);
   const [lastConvertedItem, setLastConvertedItem] = useState(null);
 
+  // PDF Merge Studio State
+  const [mergeQueue, setMergeQueue] = useState([]);
+  const [mergeSearch, setMergeSearch] = useState('');
+  const [mergeFileName, setMergeFileName] = useState('Merged_Document.pdf');
+  const [mergeSaveToVault, setMergeSaveToVault] = useState(true);
+  const [merging, setMerging] = useState(false);
+  const [draggedMergeIdx, setDraggedMergeIdx] = useState(null);
+
   // Conversion Options State
   const [pdfOrientation, setPdfOrientation] = useState('portrait');
   const [pdfPageSize, setPdfPageSize] = useState('a4');
@@ -429,6 +444,11 @@ export function ConverterStudioPage() {
   const [imageQuality, setImageQuality] = useState(90);
   const [csvDelimiter, setCsvDelimiter] = useState(',');
   const [jsonPretty, setJsonPretty] = useState(true);
+
+  const activeFormatMeta = useMemo(
+    () => FORMATS.find(f => f.key === targetFormat) || FORMATS[0],
+    [targetFormat]
+  );
 
   // Session items
   const [sessionItems, setSessionItems] = useState(loadSession);
@@ -458,10 +478,181 @@ export function ConverterStudioPage() {
     return f.name.toLowerCase().includes(vaultSearch.toLowerCase());
   }), [files, vaultSearch]);
 
+  const pdfVaultFiles = useMemo(() => files.filter(f => {
+    if (f.inTrash) return false;
+    const isPdf = f.type === 'application/pdf' || f.name?.toLowerCase().endsWith('.pdf');
+    if (!isPdf) return false;
+    return f.name.toLowerCase().includes(mergeSearch.toLowerCase());
+  }), [files, mergeSearch]);
+
+  const mergeStats = useMemo(() => ({
+    totalPages: mergeQueue.reduce((sum, item) => sum + (item.pageCount || 0), 0),
+    totalBytes: mergeQueue.reduce((sum, item) => sum + (item.size || 0), 0)
+  }), [mergeQueue]);
+
   const filteredFormats = useMemo(() => {
     if (categoryFilter === 'all') return FORMATS;
     return FORMATS.filter(f => f.category === categoryFilter);
   }, [categoryFilter]);
+
+  const detectAndPatchPageCount = async (queueId, sourceItem) => {
+    try {
+      let blob = sourceItem.blob instanceof Blob ? sourceItem.blob : null;
+      if (!blob && sourceItem.vaultFile && typeof ensureFileBlob === 'function') {
+        blob = await ensureFileBlob(sourceItem.vaultFile);
+      }
+      if (!(blob instanceof Blob)) return;
+      const bytes = await blob.arrayBuffer();
+      const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+      const count = doc.getPageCount();
+      setMergeQueue(prev => prev.map(it =>
+        it.queueId === queueId ? { ...it, blob, pageCount: count, pageError: false } : it
+      ));
+    } catch {
+      setMergeQueue(prev => prev.map(it =>
+        it.queueId === queueId ? { ...it, pageCount: it.pageCount ?? 0, pageError: true } : it
+      ));
+    }
+  };
+
+  const toggleVaultPdfInMerge = (f) => {
+    const existing = mergeQueue.find(it => it.sourceId === f.id);
+    if (existing) {
+      setMergeQueue(prev => prev.filter(it => it.queueId !== existing.queueId));
+      return;
+    }
+    const queueId = `mq-${f.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const entry = {
+      queueId,
+      sourceId: f.id,
+      name: f.name,
+      size: f.size || 0,
+      blob: f.blob instanceof Blob ? f.blob : null,
+      vaultFile: f,
+      pageCount: null,
+      pageError: false
+    };
+    setMergeQueue(prev => [...prev, entry]);
+    detectAndPatchPageCount(queueId, entry);
+  };
+
+  const handleAddLocalPdfs = (e) => {
+    const picked = Array.from(e.target.files || []);
+    if (picked.length === 0) return;
+    const validPdfs = picked.filter(f => f.type === 'application/pdf' || f.name?.toLowerCase().endsWith('.pdf'));
+    if (validPdfs.length === 0) {
+      addToast('Please choose valid .pdf files to merge.', 'warning');
+      e.target.value = '';
+      return;
+    }
+    const entries = validPdfs.map((f, idx) => ({
+      queueId: `mq-local-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      sourceId: null,
+      name: f.name,
+      size: f.size || 0,
+      blob: f,
+      vaultFile: null,
+      pageCount: null,
+      pageError: false
+    }));
+    setMergeQueue(prev => [...prev, ...entries]);
+    entries.forEach(entry => detectAndPatchPageCount(entry.queueId, entry));
+    e.target.value = '';
+  };
+
+  const moveMergeItem = (idx, delta) => {
+    const target = idx + delta;
+    if (target < 0 || target >= mergeQueue.length) return;
+    setMergeQueue(prev => {
+      const next = [...prev];
+      const [moved] = next.splice(idx, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
+  };
+
+  const reorderMergeItem = (fromIdx, toIdx) => {
+    if (fromIdx === null || toIdx === null || fromIdx === toIdx) return;
+    setMergeQueue(prev => {
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const removeMergeItem = (queueId) => {
+    setMergeQueue(prev => prev.filter(it => it.queueId !== queueId));
+  };
+
+  const executePdfMerge = async () => {
+    if (mergeQueue.length < 2 || merging) return;
+    setMerging(true);
+    try {
+      const mergedPdf = await PDFDocument.create();
+      let totalPages = 0;
+
+      for (const item of mergeQueue) {
+        let blob = item.blob instanceof Blob ? item.blob : null;
+        if (!blob && item.vaultFile && typeof ensureFileBlob === 'function') {
+          blob = await ensureFileBlob(item.vaultFile);
+        }
+        if (!(blob instanceof Blob)) {
+          throw new Error(`Could not load "${item.name}" from cloud vault.`);
+        }
+        const bytes = await blob.arrayBuffer();
+        const srcPdf = await PDFDocument.load(bytes, { ignoreEncryption: true });
+        const copied = await mergedPdf.copyPages(srcPdf, srcPdf.getPageIndices());
+        copied.forEach(page => mergedPdf.addPage(page));
+        totalPages += copied.length;
+      }
+
+      const mergedBytes = await mergedPdf.save();
+      const rawName = (mergeFileName || 'Merged_Document.pdf').trim() || 'Merged_Document.pdf';
+      const cleanName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+      const outBlob = new Blob([mergedBytes], { type: 'application/pdf' });
+      const fileObj = new File([outBlob], cleanName, { type: 'application/pdf' });
+      const itemId = `merge-${Date.now()}`;
+
+      await saveConvertedBlob(itemId, fileObj);
+
+      let savedVault = false;
+      if (mergeSaveToVault) {
+        await uploadFiles([
+          {
+            name: cleanName,
+            type: 'application/pdf',
+            blob: fileObj,
+            size: fileObj.size,
+            tags: ['Merged PDF']
+          }
+        ], null);
+        savedVault = true;
+      }
+
+      const newItem = {
+        id: itemId,
+        originalName: `Merged ${mergeQueue.length} PDFs (${totalPages} pages)`,
+        convertedName: cleanName,
+        format: 'pdf',
+        size: outBlob.size,
+        timestamp: new Date().toISOString(),
+        fileObj,
+        savedToVault: savedVault,
+        fromVault: false
+      };
+
+      setSessionItems(prev => [newItem, ...prev]);
+      setLastConvertedItem(newItem);
+      logActivity('MERGE_PDF', `Merged ${mergeQueue.length} PDFs into ${cleanName} (${totalPages} pages)`, 'success');
+      addToast(`Merged ${mergeQueue.length} PDFs (${totalPages} pages) into "${cleanName}"!`, 'success');
+    } catch (err) {
+      console.error('PDF merge failed:', err);
+      addToast(`PDF merge error: ${err.message}`, 'error');
+    } finally {
+      setMerging(false);
+    }
+  };
 
   const handleSelectVaultFile = (f) => {
     setSelectedFile({
@@ -703,33 +894,408 @@ export function ConverterStudioPage() {
             width: '42px',
             height: '42px',
             borderRadius: '10px',
-            background: 'var(--accent-primary)',
+            background: studioMode === 'merge' ? '#ef4444' : activeFormatMeta.color,
             color: '#fff',
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'center'
+            justifyContent: 'center',
+            transition: 'background-color 0.15s ease'
           }}>
-            <RefreshCw size={20} />
+            {studioMode === 'merge' ? <Layers size={20} /> : <RefreshCw size={20} />}
           </div>
           <div>
             <h1 style={{ fontSize: '1.2rem', fontWeight: '700', margin: 0, color: 'var(--text-primary)' }}>
-              Format Converter Studio
+              Format Converter &amp; PDF Studio
             </h1>
             <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
-              Real browser-native conversion with live formatting options and vault sync.
+              {studioMode === 'merge'
+                ? 'Combine multiple Vault or local PDF documents into a single ordered PDF.'
+                : 'Real browser-native conversion with live formatting options and vault sync.'}
             </p>
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <span style={{ fontSize: '0.74rem', padding: '3px 10px', borderRadius: '20px', background: 'var(--bg-input)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}>
-            {sessionItems.length} converted files
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          {/* Studio Mode Segmented Toggle */}
+          <div style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '3px',
+            background: 'var(--bg-input)',
+            padding: '3px',
+            borderRadius: '8px',
+            border: '1px solid var(--border-subtle)'
+          }}>
+            <button
+              type="button"
+              onClick={() => setStudioMode('convert')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '6px 12px',
+                borderRadius: '6px',
+                border: 'none',
+                cursor: 'pointer',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                background: studioMode === 'convert' ? 'var(--accent-primary)' : 'transparent',
+                color: studioMode === 'convert' ? '#ffffff' : 'var(--text-secondary)'
+              }}
+            >
+              <RefreshCw size={13} />
+              <span>Format Converter</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setStudioMode('merge')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '6px 12px',
+                borderRadius: '6px',
+                border: 'none',
+                cursor: 'pointer',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                background: studioMode === 'merge' ? '#ef4444' : 'transparent',
+                color: studioMode === 'merge' ? '#ffffff' : 'var(--text-secondary)'
+              }}
+            >
+              <Layers size={13} />
+              <span>Merge PDFs</span>
+            </button>
+          </div>
+
+          <span style={{ fontSize: '0.74rem', padding: '4px 10px', borderRadius: '20px', background: 'var(--bg-input)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}>
+            {sessionItems.length} outputs
           </span>
         </div>
       </div>
 
-      {/* Main Grid: Vault Picker & Converter Options */}
-      <div className="converter-main-grid" style={{ display: 'grid', gridTemplateColumns: 'minmax(280px, 340px) 1fr', gap: '20px', marginBottom: '24px' }}>
+      {studioMode === 'merge' ? (
+        /* ══════════════════════════════════════════════════════════════════════ */
+        /* MODE B: MULTI-PDF MERGER WORKSPACE */
+        <div className="converter-main-grid" style={{ display: 'grid', gridTemplateColumns: 'minmax(280px, 340px) 1fr', gap: '20px', marginBottom: '20px' }}>
+          {/* Left Column: Pick PDFs from Vault or PC */}
+          <div className="glass-panel" style={{
+            borderRadius: '10px',
+            padding: '16px',
+            display: 'flex',
+            flexDirection: 'column',
+            maxHeight: '680px'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+              <h3 style={{ fontSize: '0.88rem', fontWeight: '600', margin: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <FileText size={15} color="#ef4444" /> Select PDFs to Merge
+              </h3>
+              <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{pdfVaultFiles.length} PDFs</span>
+            </div>
+
+            <div style={{ position: 'relative', marginBottom: '12px' }}>
+              <Search size={13} style={{ position: 'absolute', left: '10px', top: '9px', color: 'var(--text-muted)' }} />
+              <input
+                type="text"
+                className="input-text"
+                placeholder="Filter vault PDFs..."
+                value={mergeSearch}
+                onChange={e => setMergeSearch(e.target.value)}
+                style={{ paddingLeft: '32px', fontSize: '0.8rem', padding: '7px 10px 7px 32px' }}
+              />
+            </div>
+
+            <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              {pdfVaultFiles.length === 0 ? (
+                <div style={{ padding: '30px 10px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.8rem' }}>
+                  No PDFs found in Vault. Add PDFs from your computer below.
+                </div>
+              ) : pdfVaultFiles.map(f => {
+                const queuedIdx = mergeQueue.findIndex(it => it.sourceId === f.id);
+                const isQueued = queuedIdx >= 0;
+                return (
+                  <div
+                    key={f.id}
+                    onClick={() => toggleVaultPdfInMerge(f)}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '7px',
+                      cursor: 'pointer',
+                      background: isQueued ? 'rgba(239, 68, 68, 0.14)' : 'var(--bg-input)',
+                      border: isQueued ? '1px solid #ef4444' : '1px solid var(--border-subtle)',
+                      transition: 'var(--transition-fast)'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                      <span style={{
+                        fontSize: '0.62rem',
+                        fontWeight: '700',
+                        padding: '2px 6px',
+                        borderRadius: '4px',
+                        background: isQueued ? '#ef4444' : 'rgba(239, 68, 68, 0.12)',
+                        color: isQueued ? '#ffffff' : '#ef4444',
+                        border: '1px solid rgba(239, 68, 68, 0.35)',
+                        fontFamily: 'var(--font-mono)',
+                        flexShrink: 0
+                      }}>
+                        {isQueued ? `#${queuedIdx + 1}` : 'PDF'}
+                      </span>
+                      <span style={{ fontWeight: '500', fontSize: '0.82rem', color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {f.name}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '4px', paddingLeft: '2px' }}>
+                      <span>{isQueued ? 'Click to remove' : 'Click to queue'}</span>
+                      <span>{formatSize(f.size)}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border-subtle)' }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => document.getElementById('__pdf_merge_local_input').click()}
+                style={{ width: '100%', fontSize: '0.8rem', gap: '6px' }}
+              >
+                <Plus size={14} color="#ef4444" /> Add Local PDFs
+              </button>
+              <input
+                id="__pdf_merge_local_input"
+                type="file"
+                accept=".pdf,application/pdf"
+                multiple
+                onChange={handleAddLocalPdfs}
+                style={{ display: 'none' }}
+              />
+            </div>
+          </div>
+
+          {/* Right Column: Reorderable Queue & Merge Settings */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <div className="glass-panel" style={{ borderRadius: '10px', padding: '18px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', marginBottom: '14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Layers size={16} color="#ef4444" />
+                  <h3 style={{ fontSize: '0.92rem', fontWeight: '600', margin: 0 }}>
+                    PDF Merge Queue ({mergeQueue.length})
+                  </h3>
+                  {mergeQueue.length > 0 && (
+                    <span style={{
+                      fontSize: '0.7rem',
+                      fontWeight: 600,
+                      padding: '2px 8px',
+                      borderRadius: '999px',
+                      background: 'rgba(239, 68, 68, 0.14)',
+                      color: '#ef4444',
+                      border: '1px solid rgba(239, 68, 68, 0.35)'
+                    }}>
+                      {mergeStats.totalPages} pages &bull; {formatSize(mergeStats.totalBytes)}
+                    </span>
+                  )}
+                </div>
+
+                {mergeQueue.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => setMergeQueue([])}
+                    style={{ height: '28px', padding: '0 10px', fontSize: '0.74rem', color: 'var(--text-muted)' }}
+                  >
+                    Clear Queue
+                  </button>
+                )}
+              </div>
+
+              {mergeQueue.length === 0 ? (
+                <div style={{
+                  padding: '42px 20px',
+                  textAlign: 'center',
+                  color: 'var(--text-muted)',
+                  fontSize: '0.84rem',
+                  border: '1px dashed var(--border-subtle)',
+                  borderRadius: '8px',
+                  marginBottom: '16px'
+                }}>
+                  Select 2 or more PDF files from the left panel or click <strong style={{ color: 'var(--text-primary)' }}>Add Local PDFs</strong> to combine them in order.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '18px', maxHeight: '320px', overflowY: 'auto' }}>
+                  {mergeQueue.map((item, idx) => (
+                    <div
+                      key={item.queueId}
+                      draggable
+                      onDragStart={() => setDraggedMergeIdx(idx)}
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={() => {
+                        reorderMergeItem(draggedMergeIdx, idx);
+                        setDraggedMergeIdx(null);
+                      }}
+                      onDragEnd={() => setDraggedMergeIdx(null)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                        padding: '10px 12px',
+                        borderRadius: '8px',
+                        background: 'var(--bg-input)',
+                        border: draggedMergeIdx === idx ? '1px solid #ef4444' : '1px solid var(--border-subtle)',
+                        boxShadow: 'inset 3px 0 0 #ef4444'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                        <GripVertical size={14} color="var(--text-muted)" style={{ cursor: 'grab', flexShrink: 0 }} />
+                        <span style={{
+                          minWidth: '24px',
+                          height: '22px',
+                          padding: '0 6px',
+                          borderRadius: '5px',
+                          background: 'rgba(239, 68, 68, 0.14)',
+                          color: '#ef4444',
+                          border: '1px solid rgba(239, 68, 68, 0.35)',
+                          fontSize: '0.68rem',
+                          fontWeight: '700',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0
+                        }}>
+                          #{idx + 1}
+                        </span>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {item.name}
+                          </div>
+                          <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                            {formatSize(item.size)} &bull;{' '}
+                            {item.pageCount === null
+                              ? 'Reading pages...'
+                              : item.pageError
+                                ? 'Encrypted / unreadable'
+                                : `${item.pageCount} page${item.pageCount === 1 ? '' : 's'}`}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon"
+                          disabled={idx === 0}
+                          onClick={() => moveMergeItem(idx, -1)}
+                          title="Move Up"
+                          style={{ width: '26px', height: '26px', padding: 0 }}
+                        >
+                          <ArrowUp size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon"
+                          disabled={idx === mergeQueue.length - 1}
+                          onClick={() => moveMergeItem(idx, 1)}
+                          title="Move Down"
+                          style={{ width: '26px', height: '26px', padding: 0 }}
+                        >
+                          <ArrowDown size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon"
+                          onClick={() => removeMergeItem(item.queueId)}
+                          title="Remove from queue"
+                          style={{ width: '26px', height: '26px', padding: 0, color: 'var(--accent-rose)' }}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Merge Output Settings */}
+              <div style={{
+                background: 'var(--bg-input)',
+                borderRadius: '8px',
+                padding: '14px',
+                border: '1px solid var(--border-subtle)',
+                marginBottom: '18px',
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'flex-end',
+                justifyContent: 'space-between',
+                gap: '14px'
+              }}>
+                <div style={{ flex: '1 1 240px' }}>
+                  <label style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', display: 'block', marginBottom: '5px' }}>
+                    Output PDF Filename
+                  </label>
+                  <input
+                    type="text"
+                    className="input-text"
+                    value={mergeFileName}
+                    onChange={e => setMergeFileName(e.target.value)}
+                    placeholder="Merged_Document.pdf"
+                    style={{ height: '34px', fontSize: '0.82rem', borderRadius: '6px' }}
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setMergeSaveToVault(v => !v)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '7px',
+                    height: '34px',
+                    padding: '0 12px',
+                    borderRadius: '7px',
+                    background: mergeSaveToVault ? 'rgba(239, 68, 68, 0.14)' : 'var(--bg-secondary)',
+                    border: mergeSaveToVault ? '1px solid #ef4444' : '1px solid var(--border-subtle)',
+                    color: mergeSaveToVault ? '#ef4444' : 'var(--text-secondary)',
+                    fontSize: '0.75rem',
+                    fontWeight: 600,
+                    cursor: 'pointer'
+                  }}
+                >
+                  <Check size={13} opacity={mergeSaveToVault ? 1 : 0.35} />
+                  <span>Save directly to Cloud Vault</span>
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={executePdfMerge}
+                  disabled={mergeQueue.length < 2 || merging}
+                  style={{
+                    padding: '9px 24px',
+                    fontSize: '0.86rem',
+                    fontWeight: '600',
+                    borderRadius: '8px',
+                    background: '#ef4444',
+                    borderColor: 'rgba(239, 68, 68, 0.5)'
+                  }}
+                >
+                  {merging ? <Loader2 size={15} className="spin" /> : <Layers size={15} />}
+                  <span>
+                    {merging
+                      ? 'Merging PDFs...'
+                      : `Merge ${mergeQueue.length} PDF${mergeQueue.length === 1 ? '' : 's'}`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+      /* ══════════════════════════════════════════════════════════════════════ */
+      /* MODE A: FORMAT CONVERTER WORKSPACE */
+      <div className="converter-main-grid" style={{ display: 'grid', gridTemplateColumns: 'minmax(280px, 340px) 1fr', gap: '20px', marginBottom: '20px' }}>
 
         {/* Left Column: Select File from Vault / Computer */}
         <div className="glass-panel" style={{
@@ -776,8 +1342,8 @@ export function ConverterStudioPage() {
                     padding: '8px 10px',
                     borderRadius: '7px',
                     cursor: 'pointer',
-                    background: isSelected ? 'rgba(99, 102, 241, 0.15)' : 'var(--bg-input)',
-                    border: isSelected ? '1px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
+                    background: isSelected ? fStyle.bg : 'var(--bg-input)',
+                    border: isSelected ? `1px solid ${fStyle.color}` : '1px solid var(--border-subtle)',
                     transition: 'var(--transition-fast)'
                   }}
                 >
@@ -896,7 +1462,7 @@ export function ConverterStudioPage() {
             {/* Category Filter Pills */}
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px', flexWrap: 'wrap', gap: '8px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <FileType size={16} color="var(--accent-primary)" />
+                <FileType size={16} color={activeFormatMeta.color} />
                 <h3 style={{ fontSize: '0.92rem', fontWeight: '600', margin: 0 }}>Target Format</h3>
               </div>
 
@@ -913,7 +1479,7 @@ export function ConverterStudioPage() {
                       fontSize: '0.72rem',
                       fontWeight: '600',
                       textTransform: 'capitalize',
-                      background: categoryFilter === cat ? 'var(--accent-primary)' : 'var(--bg-input)',
+                      background: categoryFilter === cat ? activeFormatMeta.color : 'var(--bg-input)',
                       color: categoryFilter === cat ? '#ffffff' : 'var(--text-muted)'
                     }}
                   >
@@ -923,7 +1489,7 @@ export function ConverterStudioPage() {
               </div>
             </div>
 
-            {/* Formats Grid */}
+            {/* Formats Grid (Per-Type Distinct Accent Colors) */}
             <div style={{
               display: 'grid',
               gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))',
@@ -940,16 +1506,29 @@ export function ConverterStudioPage() {
                       padding: '12px',
                       borderRadius: '8px',
                       cursor: 'pointer',
-                      background: isSelected ? 'rgba(99, 102, 241, 0.16)' : 'var(--bg-input)',
-                      border: isSelected ? '2px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
+                      background: isSelected ? fmt.bg : 'var(--bg-input)',
+                      border: isSelected ? `1.5px solid ${fmt.color}` : '1px solid var(--border-subtle)',
+                      boxShadow: isSelected
+                        ? `inset 4px 0 0 ${fmt.color}, 0 0 0 1px ${fmt.border}`
+                        : `inset 3px 0 0 ${fmt.color}`,
                       transition: 'var(--transition-fast)'
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '5px', gap: '6px' }}>
                       <span style={{ fontWeight: '700', fontSize: '0.86rem', color: 'var(--text-primary)' }}>
                         {fmt.label}
                       </span>
-                      <span style={{ fontSize: '0.66rem', fontWeight: '800', color: 'var(--accent-primary)' }}>
+                      <span style={{
+                        fontSize: '0.64rem',
+                        fontWeight: '800',
+                        padding: '2px 6px',
+                        borderRadius: '4px',
+                        background: fmt.bg,
+                        color: fmt.color,
+                        border: `1px solid ${fmt.border}`,
+                        fontFamily: 'var(--font-mono)',
+                        textTransform: 'uppercase'
+                      }}>
                         {fmt.ext}
                       </span>
                     </div>
@@ -961,17 +1540,17 @@ export function ConverterStudioPage() {
               })}
             </div>
 
-            {/* Real Format Options Panel with Modern Segmented Controls */}
+            {/* Real Format Options Panel with Format-Specific Color Accents */}
             <div style={{
               background: 'var(--bg-input)',
               borderRadius: '8px',
               padding: '14px',
-              border: '1px solid var(--border-subtle)',
+              border: `1px solid ${activeFormatMeta.border}`,
               marginBottom: '18px'
             }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.74rem', fontWeight: '700', color: 'var(--text-secondary)', textTransform: 'uppercase', marginBottom: '12px' }}>
-                <SlidersHorizontal size={13} color="var(--accent-primary)" />
-                <span>Conversion Settings ({targetFormat.toUpperCase()})</span>
+                <SlidersHorizontal size={13} color={activeFormatMeta.color} />
+                <span>Conversion Settings (<span style={{ color: activeFormatMeta.color }}>{targetFormat.toUpperCase()}</span>)</span>
               </div>
 
               {targetFormat === 'pdf' && (
@@ -996,7 +1575,7 @@ export function ConverterStudioPage() {
                             fontWeight: 600,
                             border: 'none',
                             cursor: 'pointer',
-                            background: pdfPageSize === sz.id ? 'var(--accent-primary)' : 'transparent',
+                            background: pdfPageSize === sz.id ? activeFormatMeta.color : 'transparent',
                             color: pdfPageSize === sz.id ? '#ffffff' : 'var(--text-secondary)',
                             transition: 'var(--transition-fast)'
                           }}
@@ -1026,7 +1605,7 @@ export function ConverterStudioPage() {
                             fontWeight: 600,
                             border: 'none',
                             cursor: 'pointer',
-                            background: pdfOrientation === or.id ? 'var(--accent-primary)' : 'transparent',
+                            background: pdfOrientation === or.id ? activeFormatMeta.color : 'transparent',
                             color: pdfOrientation === or.id ? '#ffffff' : 'var(--text-secondary)',
                             transition: 'var(--transition-fast)'
                           }}
@@ -1047,9 +1626,9 @@ export function ConverterStudioPage() {
                       gap: '6px',
                       padding: '4px 10px',
                       borderRadius: '7px',
-                      background: pdfIncludeHeader ? 'rgba(99, 102, 241, 0.16)' : 'var(--bg-secondary)',
-                      border: pdfIncludeHeader ? '1px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
-                      color: pdfIncludeHeader ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                      background: pdfIncludeHeader ? activeFormatMeta.bg : 'var(--bg-secondary)',
+                      border: pdfIncludeHeader ? `1px solid ${activeFormatMeta.color}` : '1px solid var(--border-subtle)',
+                      color: pdfIncludeHeader ? activeFormatMeta.color : 'var(--text-secondary)',
                       fontSize: '0.73rem',
                       fontWeight: 600,
                       cursor: 'pointer'
@@ -1065,7 +1644,7 @@ export function ConverterStudioPage() {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                     <span style={{ color: 'var(--text-muted)', fontSize: '0.74rem', fontWeight: 600 }}>COMPRESSION QUALITY</span>
-                    <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--accent-primary)' }}>{imageQuality}%</span>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 700, color: activeFormatMeta.color }}>{imageQuality}%</span>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
                     <div style={{ display: 'flex', gap: '3px', background: 'var(--bg-secondary)', padding: '2px', borderRadius: '7px', border: '1px solid var(--border-subtle)' }}>
@@ -1085,7 +1664,7 @@ export function ConverterStudioPage() {
                             fontWeight: 600,
                             border: 'none',
                             cursor: 'pointer',
-                            background: imageQuality === p.q ? 'var(--accent-primary)' : 'transparent',
+                            background: imageQuality === p.q ? activeFormatMeta.color : 'transparent',
                             color: imageQuality === p.q ? '#ffffff' : 'var(--text-secondary)'
                           }}
                         >
@@ -1100,7 +1679,7 @@ export function ConverterStudioPage() {
                       step="5"
                       value={imageQuality}
                       onChange={e => setImageQuality(Number(e.target.value))}
-                      style={{ flex: 1, minWidth: '130px', accentColor: 'var(--accent-primary)', height: '4px' }}
+                      style={{ flex: 1, minWidth: '130px', accentColor: activeFormatMeta.color, height: '4px' }}
                     />
                   </div>
                 </div>
@@ -1132,7 +1711,7 @@ export function ConverterStudioPage() {
                           fontWeight: 600,
                           border: 'none',
                           cursor: 'pointer',
-                          background: csvDelimiter === d.key ? 'var(--accent-primary)' : 'transparent',
+                          background: csvDelimiter === d.key ? activeFormatMeta.color : 'transparent',
                           color: csvDelimiter === d.key ? '#ffffff' : 'var(--text-secondary)'
                         }}
                       >
@@ -1162,7 +1741,7 @@ export function ConverterStudioPage() {
                           fontWeight: 600,
                           border: 'none',
                           cursor: 'pointer',
-                          background: jsonPretty === j.key ? 'var(--accent-primary)' : 'transparent',
+                          background: jsonPretty === j.key ? activeFormatMeta.color : 'transparent',
                           color: jsonPretty === j.key ? '#ffffff' : 'var(--text-secondary)'
                         }}
                       >
@@ -1188,68 +1767,77 @@ export function ConverterStudioPage() {
                 className="btn btn-primary"
                 onClick={executeConversion}
                 disabled={!selectedFile || converting}
-                style={{ padding: '9px 24px', fontSize: '0.86rem', fontWeight: '600', borderRadius: '8px' }}
+                style={{
+                  padding: '9px 24px',
+                  fontSize: '0.86rem',
+                  fontWeight: '600',
+                  borderRadius: '8px',
+                  background: activeFormatMeta.color,
+                  borderColor: activeFormatMeta.border
+                }}
               >
-                {converting ? 'Converting file...' : `Convert to .${targetFormat.toUpperCase()}`}
+                {converting ? 'Converting file...' : `Convert to ${activeFormatMeta.ext.toUpperCase()}`}
               </button>
             </div>
           </div>
 
-          {/* Last Converted Result Quick Action Bar */}
-          {lastConvertedItem && (
-            <div className="glass-panel" style={{
-              borderRadius: '10px',
-              padding: '14px 18px',
-              border: '1px solid var(--accent-emerald)',
-              background: 'rgba(16, 185, 129, 0.08)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '12px'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <CheckCircle2 size={18} color="var(--accent-emerald)" />
-                <div>
-                  <div style={{ fontWeight: '600', fontSize: '0.88rem', color: 'var(--text-primary)' }}>
-                    {lastConvertedItem.convertedName}
-                  </div>
-                  <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                    Ready &bull; {formatSize(lastConvertedItem.size)}
-                  </div>
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <button
-                  className="btn btn-primary"
-                  onClick={() => handleDownload(lastConvertedItem)}
-                  style={{ padding: '5px 12px', fontSize: '0.78rem', gap: '5px' }}
-                >
-                  <Download size={13} /> Download
-                </button>
-                {!lastConvertedItem.savedToVault && (
-                  <button
-                    className="btn btn-secondary"
-                    onClick={() => handleSaveToVault(lastConvertedItem)}
-                    style={{ padding: '5px 12px', fontSize: '0.78rem', gap: '5px' }}
-                  >
-                    <HardDrive size={13} /> Save to Vault
-                  </button>
-                )}
-                <button
-                  className="btn btn-secondary"
-                  onClick={() => setPreviewItem(lastConvertedItem)}
-                  style={{ padding: '5px 12px', fontSize: '0.78rem', gap: '5px' }}
-                >
-                  <Eye size={13} /> Preview
-                </button>
-              </div>
-            </div>
-          )}
-
         </div>
       </div>
+      )}
+
+      {/* Shared Quick Action Result Bar (works for both Format Conversion & Merged PDF) */}
+      {lastConvertedItem && (
+        <div className="glass-panel" style={{
+          borderRadius: '10px',
+          padding: '14px 18px',
+          marginBottom: '20px',
+          border: '1px solid var(--accent-emerald)',
+          background: 'rgba(16, 185, 129, 0.08)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '12px'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <CheckCircle2 size={18} color="var(--accent-emerald)" />
+            <div>
+              <div style={{ fontWeight: '600', fontSize: '0.88rem', color: 'var(--text-primary)' }}>
+                {lastConvertedItem.convertedName}
+              </div>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                Ready &bull; {formatSize(lastConvertedItem.size)} &bull; {lastConvertedItem.originalName}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <button
+              className="btn btn-primary"
+              onClick={() => handleDownload(lastConvertedItem)}
+              style={{ padding: '5px 12px', fontSize: '0.78rem', gap: '5px' }}
+            >
+              <Download size={13} /> Download
+            </button>
+            {!lastConvertedItem.savedToVault && (
+              <button
+                className="btn btn-secondary"
+                onClick={() => handleSaveToVault(lastConvertedItem)}
+                style={{ padding: '5px 12px', fontSize: '0.78rem', gap: '5px' }}
+              >
+                <HardDrive size={13} /> Save to Vault
+              </button>
+            )}
+            <button
+              className="btn btn-secondary"
+              onClick={() => setPreviewItem(lastConvertedItem)}
+              style={{ padding: '5px 12px', fontSize: '0.78rem', gap: '5px' }}
+            >
+              <Eye size={13} /> Preview
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* History Table */}
       <div className="glass-panel" style={{ borderRadius: '10px', padding: '18px' }}>

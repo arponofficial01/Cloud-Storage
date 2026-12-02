@@ -681,7 +681,7 @@ export function ProfilePage() {
                       border: isActive ? '1.5px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
                       cursor: 'pointer',
                       textAlign: 'left',
-                      transition: 'all 0.14s ease'
+                      transition: 'border-color 0.14s ease'
                     }}
                   >
                     {/* Mini UI Wireframe Swatch */}

@@ -287,7 +287,7 @@ export function Sidebar({ isOpen, isCollapsed, onToggleCollapse, onCloseMobile }
 
           <NavItem 
             icon={<RefreshCw size={15} />} 
-            label="Format Converter" 
+            label="Converter & PDF" 
             isCollapsed={isCollapsed}
             active={activeCategory === 'converter'} 
             onClick={() => handleCategoryClick('converter')} 

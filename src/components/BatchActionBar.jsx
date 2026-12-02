@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useStorage } from '../context/StorageContext';
 import {
   Trash2,
@@ -10,7 +10,9 @@ import {
   Download,
   Share2,
   Eye,
-  Folder
+  Folder,
+  Layers,
+  Loader2
 } from 'lucide-react';
 
 export function BatchActionBar() {
@@ -30,8 +32,14 @@ export function BatchActionBar() {
     setActiveShare,
     navigateToFolder,
     downloadFile,
-    requestConfirm
+    requestConfirm,
+    ensureFileBlob,
+    uploadFiles,
+    currentFolderId,
+    addToast
   } = useStorage();
+
+  const [mergingPdfs, setMergingPdfs] = useState(false);
 
   if (selectedItems.length === 0) return null;
 
@@ -43,6 +51,54 @@ export function BatchActionBar() {
   const singleFolder = isSingle && !singleFile ? folders.find(f => f.id === selectedItems[0]) : null;
   const singleItem = singleFile || singleFolder;
   const isSingleFolder = Boolean(singleFolder);
+
+  // Detect if every selected item is a PDF file (enables instant multi-PDF merge)
+  const selectedPdfFiles = (!isTrashView && selectedItems.length >= 2)
+    ? selectedItems
+        .map(id => files.find(f => f.id === id))
+        .filter(f => f && (f.type === 'application/pdf' || f.name?.toLowerCase().endsWith('.pdf')))
+    : [];
+  const canMergeSelectedPdfs = selectedPdfFiles.length >= 2 && selectedPdfFiles.length === selectedItems.length;
+
+  const handleMergeSelectedPdfs = async () => {
+    if (!canMergeSelectedPdfs || mergingPdfs) return;
+    setMergingPdfs(true);
+    try {
+      const { PDFDocument } = await import('pdf-lib');
+      const mergedPdf = await PDFDocument.create();
+      let totalPages = 0;
+
+      for (const pdfFile of selectedPdfFiles) {
+        let blob = pdfFile.blob instanceof Blob ? pdfFile.blob : null;
+        if (!blob && typeof ensureFileBlob === 'function') {
+          blob = await ensureFileBlob(pdfFile);
+        }
+        if (!(blob instanceof Blob)) {
+          throw new Error(`Could not load "${pdfFile.name}" from cloud vault`);
+        }
+        const bytes = await blob.arrayBuffer();
+        const srcPdf = await PDFDocument.load(bytes, { ignoreEncryption: true });
+        const copied = await mergedPdf.copyPages(srcPdf, srcPdf.getPageIndices());
+        copied.forEach(p => mergedPdf.addPage(p));
+        totalPages += copied.length;
+      }
+
+      const mergedBytes = await mergedPdf.save();
+      const firstBase = selectedPdfFiles[0].name.replace(/\.pdf$/i, '').slice(0, 32);
+      const outName = `${firstBase}_merged_${selectedPdfFiles.length}files.pdf`;
+      const outFile = new File([mergedBytes], outName, { type: 'application/pdf' });
+
+      await uploadFiles([outFile], currentFolderId);
+      clearSelection();
+      if (addToast) {
+        addToast(`Merged ${selectedPdfFiles.length} PDFs (${totalPages} pages) into "${outName}"`, 'success');
+      }
+    } catch (err) {
+      if (addToast) addToast(`PDF merge failed: ${err.message}`, 'error');
+    } finally {
+      setMergingPdfs(false);
+    }
+  };
 
   const handleDownloadSingle = () => {
     if (downloadFile) {
@@ -148,6 +204,19 @@ export function BatchActionBar() {
               >
                 <Archive size={13} />
                 <span>Zip (.ZIP)</span>
+              </button>
+            )}
+
+            {canMergeSelectedPdfs && (
+              <button
+                className="vault-tool-btn"
+                onClick={handleMergeSelectedPdfs}
+                disabled={mergingPdfs}
+                title={`Merge ${selectedPdfFiles.length} selected PDFs into one document`}
+                style={{ color: '#ef4444', fontWeight: 600 }}
+              >
+                {mergingPdfs ? <Loader2 size={13} className="spin" /> : <Layers size={13} />}
+                <span>{mergingPdfs ? 'Merging...' : 'Merge PDFs'}</span>
               </button>
             )}
 
