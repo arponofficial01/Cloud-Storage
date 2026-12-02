@@ -688,7 +688,14 @@ tbody tr:hover {
 .vault-folder-card,
 .vault-media-card,
 .vault-doc-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 210px;
   transition: transform 0.16s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.16s ease, box-shadow 0.18s ease, background-color 0.15s ease !important;
+}
+
+.vault-list-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 44px;
 }
 
 .vault-folder-card:hover,

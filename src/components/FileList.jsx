@@ -48,6 +48,7 @@ export function FileList() {
   const [visibleCount, setVisibleCount] = useState(60);
   const [dragOverFolderId, setDragOverFolderId] = useState(null);
   const lastSelectedIdRef = React.useRef(null);
+  const loadMoreListRef = React.useRef(null);
 
   const handleRowSelectClick = (id, isShift) => {
     const orderedIds = [...displayedFolders.map(f => f.id), ...displayedFiles.slice(0, visibleCount).map(f => f.id)];
@@ -147,6 +148,21 @@ export function FileList() {
 
   const filesToRender = displayedFiles.slice(0, visibleCount);
   const hasMore = displayedFiles.length > visibleCount;
+
+  useEffect(() => {
+    const el = loadMoreListRef.current;
+    if (!hasMore || !el || typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some(e => e.isIntersecting)) {
+          setVisibleCount(prev => prev + 60);
+        }
+      },
+      { rootMargin: '250px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [hasMore, visibleCount]);
 
   return (
     <>
@@ -280,6 +296,7 @@ export function FileList() {
               return (
                 <tr
                   key={file.id}
+                  className="vault-list-row"
                   onClick={() => setActivePreview(file)}
                   onContextMenu={(e) => {
                     e.preventDefault();
@@ -375,7 +392,7 @@ export function FileList() {
       </div>
 
       {hasMore && (
-        <div style={{ display: 'flex', justifyContent: 'center', margin: '20px 0' }}>
+        <div ref={loadMoreListRef} style={{ display: 'flex', justifyContent: 'center', margin: '20px 0' }}>
           <button
             className="btn btn-secondary"
             onClick={() => setVisibleCount(prev => prev + 60)}
