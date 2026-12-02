@@ -25,6 +25,7 @@ export function WindowsDriveModal() {
     mountedDrives,
     unmountDrive,
     registerDrive,
+    reconnectBridge,
     storageStats,
     files,
     folders,
@@ -97,9 +98,10 @@ export function WindowsDriveModal() {
 
   useEffect(() => {
     if (isDriveModalOpen) {
+      if (reconnectBridge) reconnectBridge();
       checkAndSyncBridge();
     }
-  }, [isDriveModalOpen, checkAndSyncBridge]);
+  }, [isDriveModalOpen, reconnectBridge, checkAndSyncBridge]);
 
   if (!isDriveModalOpen) return null;
 
@@ -120,7 +122,10 @@ export function WindowsDriveModal() {
         try {
           await fetch(`${BRIDGE_API}/api/cache-file`, {
             method: 'POST',
-            headers: { 'X-File-Name': encodeURIComponent(f.name) },
+            headers: {
+              'X-File-Id': encodeURIComponent(f.id),
+              'X-File-Name': encodeURIComponent(f.name)
+            },
             body: f.blob
           });
         } catch {}
@@ -142,6 +147,7 @@ export function WindowsDriveModal() {
       if (!res.ok) throw new Error('Bridge mount endpoint did not respond');
       await res.json();
 
+      if (reconnectBridge) reconnectBridge();
       registerDrive(cleanName, selectedLetter);
       setJustMounted({ name: cleanName, letter: selectedLetter, mode: 'live' });
       addToast(`Mounted "${cleanName} (${selectedLetter})" under This PC > Devices and drives!`, 'success');
@@ -154,6 +160,7 @@ export function WindowsDriveModal() {
 
   const handleManualSyncBridge = async () => {
     setSyncingBridge(true);
+    if (reconnectBridge) reconnectBridge();
     await checkAndSyncBridge();
     setSyncingBridge(false);
     addToast('Synchronized vault files & storage quota with Windows Cloud Drive', 'success');
@@ -183,7 +190,6 @@ export function WindowsDriveModal() {
     const letterClean = letter.replace(':', '').trim().toUpperCase();
     const clsid = getClsidForLetter(letterClean);
     const statusStr = `${formatBytes(freeBytes)} free of ${formatBytes(quotaBytes)}`;
-    const projectDir = 'g:\\Web Projects\\Cloud Storage';
 
     return [
       `# StorageBank Cloud Drive Mounter (${letter})`,
@@ -203,11 +209,11 @@ export function WindowsDriveModal() {
       `$bridgeActive = Test-NetConnection -ComputerName 127.0.0.1 -Port 8080 -InformationLevel Quiet -WarningAction SilentlyContinue`,
       `if (-not $bridgeActive) {`,
       `    $localBridge = Join-Path $PSScriptRoot "virtual-cloud-bridge.cjs"`,
-      `    $projBridge = "${projectDir}\\virtual-cloud-bridge.cjs"`,
+      `    $appDataVbs = Join-Path $env:APPDATA "StorageBank\\Start-StorageBank-Bridge.vbs"`,
       `    if (Test-Path $localBridge) {`,
       `        Start-Process -FilePath "node" -ArgumentList "\`"$localBridge\`"" -WindowStyle Hidden`,
-      `    } elseif (Test-Path $projBridge) {`,
-      `        Start-Process -FilePath "node" -ArgumentList "\`"$projBridge\`"" -WindowStyle Hidden`,
+      `    } elseif (Test-Path $appDataVbs) {`,
+      `        Start-Process -FilePath "wscript.exe" -ArgumentList "\`"$appDataVbs\`""`,
       `    }`,
       `    Start-Sleep -Seconds 2`,
       `}`,
@@ -253,7 +259,6 @@ export function WindowsDriveModal() {
     const letterClean = letter.replace(':', '').trim().toUpperCase();
     const clsid = getClsidForLetter(letterClean);
     const statusStr = `${formatBytes(freeBytes)} free of ${formatBytes(quotaBytes)}`;
-    const projectDir = 'g:\\Web Projects\\Cloud Storage';
 
     return [
       `@echo off`,
@@ -274,8 +279,8 @@ export function WindowsDriveModal() {
       `if errorlevel 1 (`,
       `    if exist "%~dp0virtual-cloud-bridge.cjs" (`,
       `        start /min "" node "%~dp0virtual-cloud-bridge.cjs"`,
-      `    ) else if exist "${projectDir}\\virtual-cloud-bridge.cjs" (`,
-      `        start /min "" node "${projectDir}\\virtual-cloud-bridge.cjs"`,
+      `    ) else if exist "%APPDATA%\\StorageBank\\Start-StorageBank-Bridge.vbs" (`,
+      `        start "" wscript.exe "%APPDATA%\\StorageBank\\Start-StorageBank-Bridge.vbs"`,
       `    )`,
       `    timeout /t 2 /nobreak >nul 2>&1`,
       `)`,

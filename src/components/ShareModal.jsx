@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useStorage } from '../context/StorageContext';
 import { formatBytes } from '../utils/planQuotas';
-import { X, Share2, Copy, Check, Lock, Globe, ExternalLink } from 'lucide-react';
+import { X, Share2, Copy, Check, Lock, Globe, ExternalLink, AlertTriangle } from 'lucide-react';
 
 async function hashPasscodeSha256(pinStr) {
   if (!pinStr) return '';
@@ -26,7 +26,7 @@ function encodeShareToken(file, pinHash = '') {
       t: file.type || 'application/octet-stream',
       c: file.category || 'document',
       tg: file.telegramFileId || null,
-      ...(file.isChunked && Array.isArray(file.parts) && file.parts.length <= 20
+      ...(file.isChunked && Array.isArray(file.parts) && file.parts.length <= 100
         ? { ck: true, pts: file.parts.map(p => ({ i: p.partIndex, f: p.fileId, sz: p.size })) }
         : {}),
       ...(pinHash ? { ph: pinHash } : {})
@@ -58,6 +58,7 @@ export function ShareModal() {
 
   if (!activeShare) return null;
 
+  const tooManyChunksForUrl = Boolean(activeShare.isChunked && Array.isArray(activeShare.parts) && activeShare.parts.length > 100);
   const realPasscode = linkAccess === 'passcode' ? sharePasscode : '';
   const token = encodeShareToken(activeShare, realPasscode ? pinHash : '');
   const shareUrl = `${window.location.origin}?share=${encodeURIComponent(activeShare.id)}${token ? `&token=${encodeURIComponent(token)}` : ''}`;
@@ -137,6 +138,26 @@ export function ShareModal() {
           </div>
 
           {/* Access Policy Selection */}
+          {tooManyChunksForUrl && (
+            <div style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: '8px',
+              padding: '10px 12px',
+              borderRadius: '8px',
+              background: 'rgba(245, 158, 11, 0.1)',
+              border: '1px solid rgba(245, 158, 11, 0.25)',
+              color: '#f59e0b',
+              fontSize: '0.75rem',
+              lineHeight: 1.45
+            }}>
+              <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <span>
+                This file exceeds ~350 MB ({activeShare.parts.length} chunks), which is too large to embed inside a URL share token. Share smaller files or split the archive for cross-device links.
+              </span>
+            </div>
+          )}
+
           <div>
             <label style={{ fontSize: '0.7rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', display: 'block', marginBottom: '8px' }}>
               ACCESS PERMISSION

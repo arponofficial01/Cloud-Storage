@@ -16,14 +16,28 @@ export async function syncFileToSupabase(fileRecord) {
   try {
     let encodedStoragePath = fileRecord.storagePath || null;
     if (fileRecord.telegramFileId) {
-      encodedStoragePath =
-        fileRecord.isChunked && Array.isArray(fileRecord.parts)
-          ? JSON.stringify({
-              tg: fileRecord.telegramFileId,
-              msg: fileRecord.telegramMessageId || null,
-              parts: fileRecord.parts
-            })
-          : `tg:${fileRecord.telegramFileId}`;
+      const hasRichMeta = Boolean(
+        (fileRecord.isChunked && Array.isArray(fileRecord.parts)) ||
+        fileRecord.isEncrypted ||
+        fileRecord.originalName ||
+        fileRecord.originalMime ||
+        fileRecord.sha256
+      );
+      encodedStoragePath = hasRichMeta
+        ? JSON.stringify({
+            tg: fileRecord.telegramFileId,
+            msg: fileRecord.telegramMessageId || null,
+            ...(fileRecord.isChunked && Array.isArray(fileRecord.parts) ? { parts: fileRecord.parts } : {}),
+            ...(fileRecord.isEncrypted
+              ? {
+                  enc: true,
+                  origName: fileRecord.originalName || null,
+                  origMime: fileRecord.originalMime || null
+                }
+              : {}),
+            ...(fileRecord.sha256 ? { sha256: fileRecord.sha256 } : {})
+          })
+        : `tg:${fileRecord.telegramFileId}`;
     }
 
     const { error } = await withTimeout(
@@ -169,21 +183,31 @@ export async function fetchFilesFromSupabaseWithStatus(userId) {
       let telegramMessageId = null;
       let parts = null;
       let isChunked = false;
+      let isEncrypted = Boolean(item.name?.endsWith('.sbank.enc'));
+      let originalName = null;
+      let originalMime = null;
+      let sha256 = null;
       let storagePath = rawPath;
 
       if (typeof rawPath === 'string' && rawPath.startsWith('tg:')) {
         storageProvider = 'telegram';
         telegramFileId = rawPath.slice(3);
         storagePath = null;
-      } else if (typeof rawPath === 'string' && rawPath.startsWith('{"tg":')) {
+      } else if (typeof rawPath === 'string' && rawPath.startsWith('{')) {
         try {
           const parsed = JSON.parse(rawPath);
-          storageProvider = 'telegram';
-          telegramFileId = parsed.tg || null;
-          telegramMessageId = parsed.msg || null;
-          parts = Array.isArray(parsed.parts) ? parsed.parts : null;
-          isChunked = Boolean(parts && parts.length > 0);
-          storagePath = null;
+          if (parsed && (parsed.tg || parsed.parts)) {
+            storageProvider = 'telegram';
+            telegramFileId = parsed.tg || null;
+            telegramMessageId = parsed.msg || null;
+            parts = Array.isArray(parsed.parts) ? parsed.parts : null;
+            isChunked = Boolean(parts && parts.length > 0);
+            isEncrypted = Boolean(parsed.enc || item.name?.endsWith('.sbank.enc'));
+            originalName = parsed.origName || null;
+            originalMime = parsed.origMime || null;
+            sha256 = parsed.sha256 || null;
+            storagePath = null;
+          }
         } catch {}
       }
 
@@ -201,6 +225,10 @@ export async function fetchFilesFromSupabaseWithStatus(userId) {
         telegramMessageId,
         parts,
         isChunked,
+        isEncrypted,
+        originalName,
+        originalMime,
+        sha256,
         starred:           !!item.starred,
         inTrash:           !!item.in_trash,
         createdAt:         item.created_at,
@@ -299,6 +327,28 @@ export async function fetchActivityLogsFromSupabase(userId) {
   }
 }
 
+// ── Delete Activity Logs (preserves BKASH_REQUEST rows for admin verification) ─
+export async function deleteActivityLogsFromSupabase(userId) {
+  if (!userId) return false;
+  try {
+    const { error } = await withTimeout(
+      supabase
+        .from('activity_logs')
+        .delete()
+        .eq('user_id', userId)
+        .neq('action', 'BKASH_REQUEST'),
+      4000
+    );
+    if (error) {
+      console.warn('[Supabase] deleteActivityLogs error:', error.message);
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ── Realtime Subscription via official @supabase/supabase-js channels ─────────
 // Returns an unsubscribe function.
 export function subscribeToSupabaseRealtime(userId, onDataChange) {
@@ -327,6 +377,28 @@ export function subscribeToSupabaseRealtime(userId, onDataChange) {
           console.log('[Supabase Realtime] ✅ Subscribed to vault changes');
         }
       });
+
+    return () => {
+      try { supabase.removeChannel(channel); } catch {}
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+// ── Realtime Subscription for User Profile (Instant avatar/theme/plan/suspend sync) ─
+export function subscribeToProfileRealtime(userId, onProfileChange) {
+  if (!userId) return () => {};
+
+  try {
+    const channel = supabase
+      .channel(`profile-realtime-${userId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'profiles', filter: `id=eq.${userId}` },
+        onProfileChange
+      )
+      .subscribe();
 
     return () => {
       try { supabase.removeChannel(channel); } catch {}

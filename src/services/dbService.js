@@ -228,7 +228,12 @@ export async function getAllFiles() {
 }
 
 export async function saveFile(record) {
-  const normalized = normalizeRecordBlobAndMime(record);
+  const shouldDropOnSave =
+    record?.invalidateBlob === true ||
+    (record?.blob === null && Boolean(record?.telegramFileId));
+  const cleanInput = { ...record };
+  delete cleanInput.invalidateBlob;
+  const normalized = normalizeRecordBlobAndMime(cleanInput);
   putLS(LS_FILES_KEY, normalized);
   try {
     const db = await initDB();
@@ -255,11 +260,18 @@ export async function saveFile(record) {
 
       getReq.onsuccess = () => {
         const existing = getReq.result;
+        const shouldDropBlob =
+          shouldDropOnSave ||
+          (normalized.blob === null &&
+            existing?.telegramFileId &&
+            normalized.telegramFileId &&
+            existing.telegramFileId !== normalized.telegramFileId);
         const recordToSave = {
           ...existing,
           ...normalized,
-          blob: normalized.blob || existing?.blob || null
+          blob: shouldDropBlob ? null : (normalized.blob || existing?.blob || null)
         };
+        delete recordToSave.invalidateBlob;
         const putReq = store.put(recordToSave);
         putReq.onsuccess = () => done(putReq.result);
         putReq.onerror = () => done(null);
@@ -380,6 +392,43 @@ export async function logActivityDB(entry) {
   } catch {
     return null;
   }
+}
+
+export async function clearActivityLogsDB(userId = null) {
+  try {
+    if (userId) {
+      const remaining = getLS(LS_LOGS_KEY).filter(l => l.userId !== userId);
+      localStorage.setItem(LS_LOGS_KEY, JSON.stringify(remaining));
+    } else {
+      localStorage.removeItem(LS_LOGS_KEY);
+    }
+  } catch {}
+
+  try {
+    const db = await initDB();
+    if (!db || !db.objectStoreNames.contains('activity_logs')) return;
+    return new Promise((resolve) => {
+      const tx = db.transaction('activity_logs', 'readwrite');
+      const store = tx.objectStore('activity_logs');
+      if (!userId) {
+        store.clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        return;
+      }
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const rows = req.result || [];
+        rows.forEach(r => {
+          if (r && r.userId === userId) {
+            store.delete(r.id);
+          }
+        });
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {}
 }
 
 // ── Converted Blobs Store (Persisted in IndexedDB for instant session reload) ─

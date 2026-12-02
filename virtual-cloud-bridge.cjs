@@ -1,7 +1,8 @@
-// StorageBank Native Windows Cloud Drive Engine (v4.0 — Zero-Freeze WebDAV + Full Read/Write/Rename/Delete)
+// StorageBank Native Windows Cloud Drive Engine (v5.0 — Persistent Cache, Private Network Access & Safe Trash)
 // - Registers directly under "This PC > Devices and drives" (identical architecture to TeraBox)
 // - Displays custom Drive Name, custom 64x64 StorageBank Cloud Logo .ICO, and exact Web Storage Available
-// - Instant non-blocking PUT/MKCOL/MOVE/COPY/DELETE with proper 404/Lock-Token compliance so Windows Explorer NEVER freezes
+// - Persists vault index & pending Explorer queue to %APPDATA%\StorageBank\vault-cache.json across reboots
+// - Instant non-blocking PUT/MKCOL/MOVE/COPY/DELETE with proper 404/Lock-Token & PNA headers so Explorer NEVER freezes
 
 const http = require('http');
 const https = require('https');
@@ -37,6 +38,9 @@ const PORT = 8080;
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || process.env.VITE_TELEGRAM_BOT_TOKEN || '';
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID || process.env.VITE_TELEGRAM_CHAT_ID || '';
 
+const STORAGEBANK_DATA_DIR = path.join(process.env.APPDATA || os.tmpdir(), 'StorageBank');
+const VAULT_CACHE_FILE = path.join(STORAGEBANK_DATA_DIR, 'vault-cache.json');
+
 let vaultState = {
   driveName: 'StorageBank Cloud',
   driveLetter: 'Z:',
@@ -48,12 +52,66 @@ let vaultState = {
   mountedDrives: []
 };
 
-// RAM cache for instant Windows Explorer read/write with LRU eviction (0 B local C: drive usage)
+// RAM cache for instant Windows Explorer read/write with LRU eviction (keyed strictly by fileId)
 const memoryBlobCache = new Map();
 const MAX_CACHE_BYTES = 256 * 1024 * 1024;
 let currentCacheBytes = 0;
 const pendingExplorerEvents = [];
 let lastExplorerMutationAt = 0;
+let persistStateTimer = null;
+
+function loadPersistedState() {
+  try {
+    if (!fs.existsSync(VAULT_CACHE_FILE)) return;
+    const raw = fs.readFileSync(VAULT_CACHE_FILE, 'utf8');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const s = parsed.vaultState || {};
+      if (s.driveName) vaultState.driveName = s.driveName;
+      if (s.driveLetter) vaultState.driveLetter = s.driveLetter;
+      if (s.planName) vaultState.planName = s.planName;
+      if (s.quotaBytes) vaultState.quotaBytes = Number(s.quotaBytes);
+      if (s.usedBytes !== undefined) vaultState.usedBytes = Number(s.usedBytes);
+      if (Array.isArray(s.folders)) vaultState.folders = s.folders;
+      if (Array.isArray(s.files)) vaultState.files = s.files;
+      if (Array.isArray(s.mountedDrives)) vaultState.mountedDrives = s.mountedDrives;
+      if (Array.isArray(parsed.pendingExplorerEvents) && parsed.pendingExplorerEvents.length > 0) {
+        pendingExplorerEvents.push(...parsed.pendingExplorerEvents);
+      }
+    }
+  } catch (err) {
+    console.warn('[Cloud Drive] Could not load vault-cache.json:', err.message);
+  }
+}
+
+function writePersistedStateSync() {
+  try {
+    if (!fs.existsSync(STORAGEBANK_DATA_DIR)) {
+      fs.mkdirSync(STORAGEBANK_DATA_DIR, { recursive: true });
+    }
+    const snapshot = JSON.stringify({
+      savedAt: new Date().toISOString(),
+      vaultState,
+      pendingExplorerEvents
+    });
+    const tmpFile = `${VAULT_CACHE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, snapshot, 'utf8');
+    fs.renameSync(tmpFile, VAULT_CACHE_FILE);
+  } catch (err) {
+    console.warn('[Cloud Drive] Persist warning:', err.message);
+  }
+}
+
+function schedulePersistState() {
+  if (persistStateTimer) clearTimeout(persistStateTimer);
+  persistStateTimer = setTimeout(() => {
+    persistStateTimer = null;
+    writePersistedStateSync();
+  }, 400);
+}
+
+loadPersistedState();
 
 function cacheBufferInRam(key, buf) {
   if (!Buffer.isBuffer(buf) || buf.length > 64 * 1024 * 1024) return;
@@ -521,6 +579,7 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
 }
 
 let lastSyncedQuotaSig = '';
+let subtitleUpdateTimer = null;
 function updateMountedDrivesStorageSubtitle() {
   if (vaultState.mountedDrives.length === 0) return;
   const freeBytes = Math.max(0, vaultState.quotaBytes - vaultState.usedBytes);
@@ -529,14 +588,18 @@ function updateMountedDrivesStorageSubtitle() {
   if (sig === lastSyncedQuotaSig) return;
   lastSyncedQuotaSig = sig;
 
-  const cmds = vaultState.mountedDrives.map(d => {
-    const clsid = d.clsid || getClsidForLetter(d.driveLetter);
-    return `Set-ItemProperty -Path "HKCU:\\Software\\Classes\\CLSID\\${clsid}" -Name "System.ItemAuthors" -Value "${statusSubtitle}" -Force -ErrorAction SilentlyContinue`;
-  }).join('; ');
+  if (subtitleUpdateTimer) clearTimeout(subtitleUpdateTimer);
+  subtitleUpdateTimer = setTimeout(() => {
+    subtitleUpdateTimer = null;
+    const cmds = vaultState.mountedDrives.map(d => {
+      const clsid = d.clsid || getClsidForLetter(d.driveLetter);
+      return `Set-ItemProperty -Path "HKCU:\\Software\\Classes\\CLSID\\${clsid}" -Name "System.ItemAuthors" -Value "${statusSubtitle}" -Force -ErrorAction SilentlyContinue`;
+    }).join('; ');
 
-  if (cmds) {
-    exec(`powershell -NoProfile -ExecutionPolicy Bypass -Command "${cmds.replace(/"/g, '\\"')}"`, () => {});
-  }
+    if (cmds) {
+      exec(`powershell -NoProfile -ExecutionPolicy Bypass -Command "${cmds.replace(/"/g, '\\"')}"`, () => {});
+    }
+  }, 2000);
 }
 
 function executeWindowsUnmount(driveLetter, callback) {
@@ -574,12 +637,13 @@ const server = http.createServer(async (req, res) => {
     cleanUrl = rawUrl.split('?')[0];
   }
 
-  res.setHeader('Server', 'StorageBank-CloudDrive/4.0');
+  res.setHeader('Server', 'StorageBank-CloudDrive/5.0');
   res.setHeader('DAV', '1, 2');
   res.setHeader('MS-Author-Via', 'DAV');
   res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'OPTIONS, GET, HEAD, POST, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK');
-  res.setHeader('Access-Control-Allow-Headers', 'Depth, Content-Type, Authorization, If-Modified-Since, If-None-Match, Overwrite, Destination, Lock-Token, If, Timeout, Translate, X-File-Name');
+  res.setHeader('Access-Control-Allow-Headers', 'Depth, Content-Type, Authorization, If-Modified-Since, If-None-Match, Overwrite, Destination, Lock-Token, If, Timeout, Translate, X-File-Id, X-File-Name, X-Caption');
 
   if (method === 'OPTIONS') {
     res.setHeader('Allow', 'OPTIONS, GET, HEAD, POST, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK');
@@ -602,6 +666,7 @@ const server = http.createServer(async (req, res) => {
       const params = new URLSearchParams(rawUrl.split('?')[1] || '');
       const isPeek = params.get('peek') === '1' || params.get('peek') === 'true';
       const events = isPeek ? [] : pendingExplorerEvents.splice(0, pendingExplorerEvents.length);
+      if (events.length > 0) schedulePersistState();
       res.writeHead(200);
       return res.end(JSON.stringify({
         online: true,
@@ -636,6 +701,7 @@ const server = http.createServer(async (req, res) => {
           if (payload.planName) vaultState.planName = payload.planName;
 
           updateMountedDrivesStorageSubtitle();
+          schedulePersistState();
 
           res.writeHead(200);
           res.end(JSON.stringify({
@@ -655,13 +721,15 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && cleanUrl === '/api/cache-file') {
-      const fileNameHeader = req.headers['x-file-name'] ? decodeURIComponent(req.headers['x-file-name']) : null;
+      const fileIdHeader = req.headers['x-file-id'] ? decodeURIComponent(String(req.headers['x-file-id'])) : null;
+      const fileNameHeader = req.headers['x-file-name'] ? decodeURIComponent(String(req.headers['x-file-name'])) : null;
       const chunks = [];
       req.on('data', c => chunks.push(c));
       req.on('end', () => {
         const buf = Buffer.concat(chunks);
-        if (fileNameHeader) {
-          cacheBufferInRam(fileNameHeader.toLowerCase(), buf);
+        const cacheKey = fileIdHeader || fileNameHeader;
+        if (cacheKey) {
+          cacheBufferInRam(cacheKey.toLowerCase(), buf);
         }
         res.writeHead(200);
         res.end(JSON.stringify({ ok: true, cachedBytes: buf.length }));
@@ -752,7 +820,6 @@ const server = http.createServer(async (req, res) => {
       }
       const params = new URLSearchParams(rawUrl.split('?')[1] || '');
       const fileId = params.get('fileId');
-      const fileName = params.get('name') || '';
 
       if (!fileId) {
         res.writeHead(400);
@@ -760,10 +827,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       try {
-        let buf = fileName ? memoryBlobCache.get(fileName.toLowerCase()) : null;
+        const tgCacheKey = `tg:${fileId.toLowerCase()}`;
+        let buf = memoryBlobCache.get(tgCacheKey) || null;
         if (!buf) {
           buf = await fetchBufferFromTelegramCloud(fileId);
-          if (fileName) cacheBufferInRam(fileName.toLowerCase(), buf);
+          cacheBufferInRam(tgCacheKey, buf);
         }
         res.setHeader('Content-Type', 'application/octet-stream');
         res.setHeader('Content-Length', buf.length);
@@ -963,7 +1031,7 @@ const server = http.createServer(async (req, res) => {
 
     const targetFile = resolved.file;
     try {
-      let buf = memoryBlobCache.get(targetFile.id.toLowerCase()) || memoryBlobCache.get(targetFile.name.toLowerCase());
+      let buf = memoryBlobCache.get(targetFile.id.toLowerCase());
       if (!buf && targetFile.isChunked && Array.isArray(targetFile.parts) && targetFile.parts.length > 0) {
         const sortedParts = [...targetFile.parts].sort((a, b) => (a.partIndex ?? 0) - (b.partIndex ?? 0));
         const partBuffers = [];
@@ -974,11 +1042,9 @@ const server = http.createServer(async (req, res) => {
         }
         buf = Buffer.concat(partBuffers);
         cacheBufferInRam(targetFile.id.toLowerCase(), buf);
-        cacheBufferInRam(targetFile.name.toLowerCase(), buf);
       } else if (!buf && targetFile.telegramFileId) {
         buf = await fetchBufferFromTelegramCloud(targetFile.telegramFileId);
         cacheBufferInRam(targetFile.id.toLowerCase(), buf);
-        cacheBufferInRam(targetFile.name.toLowerCase(), buf);
       }
       if (!buf) {
         buf = Buffer.alloc(0);
@@ -1032,7 +1098,6 @@ const server = http.createServer(async (req, res) => {
         : `file-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
       cacheBufferInRam(fileId.toLowerCase(), buffer);
-      cacheBufferInRam(baseName.toLowerCase(), buffer);
 
       const fileRecord = {
         id: fileId,
@@ -1067,6 +1132,7 @@ const server = http.createServer(async (req, res) => {
 
       // Push event to Web App (Web App fetches bytes from /api/cached-file?id=... if needed)
       pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...fileRecord } });
+      schedulePersistState();
 
       // Queue binary upload to Telegram Cloud with concurrency throttling & 429 retry (never blocks Explorer!)
       if (buffer.length > 0 && BOT_TOKEN && CHAT_ID) {
@@ -1085,6 +1151,7 @@ const server = http.createServer(async (req, res) => {
                   isChunked: Boolean(tgInfo.isChunked)
                 };
                 pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...vaultState.files[idx] } });
+                schedulePersistState();
               }
             }
           } catch (err) {
@@ -1125,6 +1192,7 @@ const server = http.createServer(async (req, res) => {
       };
       vaultState.folders.unshift(folderRecord);
       pendingExplorerEvents.push({ type: 'CREATE_FOLDER', folder: folderRecord });
+      schedulePersistState();
     }
     res.writeHead(201);
     return res.end();
@@ -1170,14 +1238,11 @@ const server = http.createServer(async (req, res) => {
       // Remove overwritten destination file if any
       if (destResolved.type === 'file' && destResolved.file.id !== resolved.file.id) {
         vaultState.files = vaultState.files.filter(f => f.id !== destResolved.file.id);
-        pendingExplorerEvents.push({ type: 'DELETE_FILE', id: destResolved.file.id });
+        memoryBlobCache.delete(destResolved.file.id.toLowerCase());
+        pendingExplorerEvents.push({ type: 'TRASH_FILE', id: destResolved.file.id, name: destResolved.file.name });
       }
 
       if (method === 'MOVE') {
-        const oldNameLower = resolved.file.name.toLowerCase();
-        const cached = memoryBlobCache.get(resolved.file.id.toLowerCase()) || memoryBlobCache.get(oldNameLower);
-        if (cached) cacheBufferInRam(newName.toLowerCase(), cached);
-
         const updatedFile = {
           ...resolved.file,
           name: newName,
@@ -1190,10 +1255,9 @@ const server = http.createServer(async (req, res) => {
       } else {
         // COPY file
         const copyId = `file-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const cached = memoryBlobCache.get(resolved.file.id.toLowerCase()) || memoryBlobCache.get(resolved.file.name.toLowerCase());
+        const cached = memoryBlobCache.get(resolved.file.id.toLowerCase());
         if (cached) {
           cacheBufferInRam(copyId.toLowerCase(), cached);
-          cacheBufferInRam(newName.toLowerCase(), cached);
         }
         const copiedFile = {
           ...resolved.file,
@@ -1204,8 +1268,11 @@ const server = http.createServer(async (req, res) => {
           updatedAt: now
         };
         vaultState.files.unshift(copiedFile);
+        vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
+        updateMountedDrivesStorageSubtitle();
         pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: copiedFile });
       }
+      schedulePersistState();
       res.writeHead(destResolved.type === 'not_found' ? 201 : 204);
       return res.end();
     }
@@ -1221,17 +1288,66 @@ const server = http.createServer(async (req, res) => {
         vaultState.folders = vaultState.folders.map(f => f.id === resolved.folder.id ? updatedFolder : f);
         pendingExplorerEvents.push({ type: 'UPDATE_FOLDER', folder: updatedFolder });
       } else {
-        const copyFolder = {
+        // Recursive COPY for folders + all descendant subfolders & files
+        const snapshotFolders = [...vaultState.folders];
+        const snapshotFiles = [...vaultState.files];
+        const newFoldersToAdd = [];
+        const newFilesToAdd = [];
+
+        const rootCopyId = `fold-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const copyRootFolder = {
           ...resolved.folder,
-          id: `fold-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: rootCopyId,
           name: newName,
           parentId: newParentId,
           createdAt: now,
           updatedAt: now
         };
-        vaultState.folders.unshift(copyFolder);
-        pendingExplorerEvents.push({ type: 'CREATE_FOLDER', folder: copyFolder });
+        newFoldersToAdd.push(copyRootFolder);
+
+        const queue = [{ srcId: String(resolved.folder.id), destId: rootCopyId }];
+        while (queue.length > 0) {
+          const { srcId, destId } = queue.shift();
+
+          const childFiles = snapshotFiles.filter(f => !f.inTrash && String(f.folderId || '') === srcId);
+          for (const cf of childFiles) {
+            const copyFileId = `file-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+            const cached = memoryBlobCache.get(cf.id.toLowerCase());
+            if (cached) cacheBufferInRam(copyFileId.toLowerCase(), cached);
+            const copiedChildFile = {
+              ...cf,
+              id: copyFileId,
+              folderId: destId,
+              createdAt: now,
+              updatedAt: now
+            };
+            newFilesToAdd.push(copiedChildFile);
+          }
+
+          const childFolders = snapshotFolders.filter(fd => !fd.inTrash && String(fd.parentId || '') === srcId);
+          for (const cfd of childFolders) {
+            const copySubId = `fold-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+            const copiedSub = {
+              ...cfd,
+              id: copySubId,
+              parentId: destId,
+              createdAt: now,
+              updatedAt: now
+            };
+            newFoldersToAdd.push(copiedSub);
+            queue.push({ srcId: String(cfd.id), destId: copySubId });
+          }
+        }
+
+        vaultState.folders.unshift(...newFoldersToAdd);
+        vaultState.files.unshift(...newFilesToAdd);
+        vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
+        updateMountedDrivesStorageSubtitle();
+
+        newFoldersToAdd.forEach(cf => pendingExplorerEvents.push({ type: 'CREATE_FOLDER', folder: cf }));
+        newFilesToAdd.forEach(cf => pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: cf }));
       }
+      schedulePersistState();
       res.writeHead(destResolved.type === 'not_found' ? 201 : 204);
       return res.end();
     }
@@ -1240,7 +1356,7 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
-  // INSTANT DELETE (Files & Recursive Folders)
+  // SAFE DELETE -> MOVES TO VAULT TRASH (Files & Recursive Folders)
   if (method === 'DELETE') {
     req.resume();
     if (resolved.type === 'not_found' || resolved.type === 'missing_parent') {
@@ -1254,10 +1370,9 @@ const server = http.createServer(async (req, res) => {
       const target = resolved.file;
       vaultState.files = vaultState.files.filter(f => f.id !== target.id);
       memoryBlobCache.delete(target.id.toLowerCase());
-      memoryBlobCache.delete(target.name.toLowerCase());
       vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
       updateMountedDrivesStorageSubtitle();
-      pendingExplorerEvents.push({ type: 'DELETE_FILE', id: target.id, name: target.name });
+      pendingExplorerEvents.push({ type: 'TRASH_FILE', id: target.id, name: target.name });
     } else if (resolved.type === 'folder') {
       // Collect folder + all nested descendant folders & files
       const idsToDelete = new Set([String(resolved.folder.id)]);
@@ -1275,12 +1390,12 @@ const server = http.createServer(async (req, res) => {
       const filesInTree = vaultState.files.filter(f => f.folderId && idsToDelete.has(String(f.folderId)));
       filesInTree.forEach(f => {
         memoryBlobCache.delete(f.id.toLowerCase());
-        pendingExplorerEvents.push({ type: 'DELETE_FILE', id: f.id, name: f.name });
+        pendingExplorerEvents.push({ type: 'TRASH_FILE', id: f.id, name: f.name });
       });
       vaultState.files = vaultState.files.filter(f => !(f.folderId && idsToDelete.has(String(f.folderId))));
 
       Array.from(idsToDelete).forEach(fid => {
-        pendingExplorerEvents.push({ type: 'DELETE_FOLDER', id: fid });
+        pendingExplorerEvents.push({ type: 'TRASH_FOLDER', id: fid });
       });
       vaultState.folders = vaultState.folders.filter(fd => !idsToDelete.has(String(fd.id)));
 
@@ -1288,6 +1403,7 @@ const server = http.createServer(async (req, res) => {
       updateMountedDrivesStorageSubtitle();
     }
 
+    schedulePersistState();
     res.writeHead(204);
     return res.end();
   }
@@ -1327,14 +1443,24 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v4.0] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v4.0] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v5.0] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v5.0] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v5.0] Cache File: ${VAULT_CACHE_FILE}`);
   executeWindowsMount({
-    driveLetter: 'Z:',
-    driveName: 'StorageBank Cloud',
+    driveLetter: vaultState.driveLetter || 'Z:',
+    driveName: vaultState.driveName || 'StorageBank Cloud',
     quotaBytes: vaultState.quotaBytes,
     usedBytes: vaultState.usedBytes,
     planName: vaultState.planName,
     openExplorer: false
   });
+});
+
+process.on('SIGINT', () => {
+  writePersistedStateSync();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  writePersistedStateSync();
+  process.exit(0);
 });

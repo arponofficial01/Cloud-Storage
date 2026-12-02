@@ -1,4 +1,4 @@
-# StorageBank - Windows "This PC > Devices and drives" Cloud Drive Mounter
+﻿# StorageBank - Windows "This PC > Devices and drives" Cloud Drive Mounter
 # Integrates directly under "Devices and drives" alongside TeraBox with custom Name, Logo & Web Storage Quota
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -82,4 +82,11 @@ New-Item -Path $nsPath -Force | Out-Null
 Set-ItemProperty -Path $nsPath -Name "(default)" -Value $DriveName -Force
 
 Write-Host "SUCCESS: $DriveName is now mounted under 'This PC > Devices and drives'!" -ForegroundColor Green
+
+# Check Windows WebClient 50 MB default limit (read-only check; run Fix-WebDAV-4GB-Limit.ps1 to raise to 4 GB)
+$webClientLimit = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -Name "FileSizeLimitInBytes" -ErrorAction SilentlyContinue).FileSizeLimitInBytes
+if ($null -eq $webClientLimit -or [uint32]$webClientLimit -lt 100000000) {
+    Write-Host "TIP: Windows defaults WebDAV file size to 50 MB. Run .\Fix-WebDAV-4GB-Limit.ps1 once as Admin to allow files up to 4 GB." -ForegroundColor Yellow
+}
+
 Start-Process "explorer.exe" "shell:MyComputerFolder"

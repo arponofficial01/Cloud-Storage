@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { useStorage } from '../context/StorageContext';
 import { useAuth } from '../context/AuthContext';
+import { inferMimeType } from '../services/dbService';
 import { encryptBlobAes256, decryptBlobAes256, recordSecurityEvent } from '../utils/securityEngine';
 import {
   Folder,
@@ -62,8 +63,8 @@ export function ItemMenu({
       }
 
       if (isEncryptedFile) {
-        const origMime = item.originalMime || 'application/octet-stream';
         const origName = item.originalName || item.name.replace(/\.sbank\.enc$/i, '');
+        const origMime = inferMimeType(origName, item.originalMime || '');
         let decryptedBlob = null;
         try {
           decryptedBlob = await decryptBlobAes256(blob, stableSecret, origMime);

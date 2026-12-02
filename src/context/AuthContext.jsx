@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { supabase, isLiveSupabase } from '../lib/supabaseClient';
+import { subscribeToProfileRealtime } from '../services/supabaseService';
 
 const AuthContext = createContext(null);
 
@@ -277,6 +278,53 @@ export function AuthProvider({ children }) {
       if (subscription) subscription.unsubscribe();
     };
   }, []);
+
+  // Instant cross-device push sync for profile updates (avatar, theme, plan, PIN, suspension)
+  useEffect(() => {
+    if (!user?.id || user.isLocal || !isLiveSupabase) return;
+
+    const unsubscribeProfile = subscribeToProfileRealtime(user.id, async (payload) => {
+      const nextProf = payload?.new;
+      if (!nextProf) return;
+
+      if (nextProf.status === 'suspended') {
+        try { await supabase.auth.signOut(); } catch {}
+        localStorage.removeItem(LOCAL_USER_KEY);
+        setUser(null);
+        setProfile(null);
+        return;
+      }
+
+      setProfile(nextProf);
+      setUser((prev) => {
+        if (!prev || prev.id !== nextProf.id) return prev;
+        const resolvedPin = nextProf.pin !== undefined ? nextProf.pin : prev.pin;
+        if (resolvedPin) {
+          safeSetLocalStorage('storagebank_vault_pin', String(resolvedPin));
+        } else if (nextProf.pin === null) {
+          try { localStorage.removeItem('storagebank_vault_pin'); } catch {}
+        }
+
+        const nextTheme = nextProf.theme || prev.theme || 'dark';
+        applyTheme(nextTheme);
+
+        const nextUser = {
+          ...prev,
+          username: nextProf.username || prev.username,
+          avatar: nextProf.avatar || prev.avatar,
+          plan: nextProf.plan || prev.plan,
+          theme: nextTheme,
+          pin: resolvedPin,
+          status: nextProf.status || prev.status || 'active'
+        };
+        saveLocalAccount(nextUser);
+        safeSetLocalStorage(LOCAL_USER_KEY, JSON.stringify(nextUser));
+        return nextUser;
+      });
+    });
+
+    return () => unsubscribeProfile();
+  }, [user?.id, user?.isLocal]);
 
   // ── Auth Actions ──────────────────────────────────────────────────────────
   const signUp = async (email, password, username) => {

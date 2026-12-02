@@ -6,6 +6,14 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
+      '/api/telegram-file': {
+        target: 'http://127.0.0.1:8080',
+        changeOrigin: true
+      },
+      '/api/telegram-upload': {
+        target: 'http://127.0.0.1:8080',
+        changeOrigin: true
+      },
       '/tg-file': {
         target: 'https://api.telegram.org',
         changeOrigin: true,

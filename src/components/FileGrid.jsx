@@ -532,10 +532,15 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
     let cancelled = false;
     let url = null;
     if (file.category === 'image' || file.category === 'video') {
+      const thumbHydrateLimit = file.category === 'video' ? 25 * 1024 * 1024 : 15 * 1024 * 1024;
       if (file.blob instanceof Blob) {
         url = URL.createObjectURL(file.blob);
         setThumbUrl(url);
-      } else if (typeof ensureFileBlob === 'function' && (file.telegramFileId || file.parts || file.storagePath)) {
+      } else if (
+        typeof ensureFileBlob === 'function' &&
+        (file.size || 0) <= thumbHydrateLimit &&
+        (file.telegramFileId || file.parts || file.storagePath)
+      ) {
         ensureFileBlob(file).then(b => {
           if (!cancelled && b instanceof Blob) {
             url = URL.createObjectURL(b);

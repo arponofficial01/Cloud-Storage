@@ -133,13 +133,14 @@ create policy "Users manage own activity_logs or admin"
 create or replace function public.handle_new_user()
 returns trigger as $$
 begin
-  insert into public.profiles (id, username, avatar)
+  insert into public.profiles (id, email, username, avatar)
   values (
     new.id::text,
+    lower(new.email),
     coalesce(new.raw_user_meta_data->>'username', split_part(new.email, '@', 1)),
     coalesce(new.raw_user_meta_data->>'avatar_url', 'https://api.dicebear.com/7.x/bottts/svg?seed=' || new.id::text)
   )
-  on conflict (id) do nothing;
+  on conflict (id) do update set email = coalesce(public.profiles.email, excluded.email);
   return new;
 end;
 $$ language plpgsql security definer;
