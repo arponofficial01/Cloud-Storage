@@ -39,6 +39,21 @@ import {
 // Lightweight in-memory card preview cache keyed by id:size:updatedAt
 const cardPreviewCache = new Map();
 
+function getServerThumbUrl(file) {
+  if (typeof window === 'undefined') return null;
+  if (/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname)) return null;
+  if (
+    file &&
+    file.category === 'image' &&
+    !file.isChunked &&
+    file.telegramFileId &&
+    !(file.blob instanceof Blob)
+  ) {
+    return `/api/telegram-file?fileId=${encodeURIComponent(file.telegramFileId)}&thumb=1&w=380`;
+  }
+  return null;
+}
+
 // Bounded CPU decode queue (max 2 concurrent) so folders with 100+ PDFs/DOCXs/ZIPs stay 60 FPS
 const cardDecodeQueue = [];
 let activeCardDecodes = 0;
@@ -767,12 +782,18 @@ function FileGridCard({
   onEnsureCardBlob,
   getDragIds
 }) {
-  const [thumbUrl, setThumbUrl] = useState(() => getCachedThumbUrlSync(file));
+  const [serverThumbFailed, setServerThumbFailed] = useState(false);
+  const directServerThumb = !serverThumbFailed ? getServerThumbUrl(file) : null;
+  const [thumbUrl, setThumbUrl] = useState(() => getCachedThumbUrlSync(file) || getServerThumbUrl(file));
   const [isHydratingThumb, setIsHydratingThumb] = useState(false);
   const [docSnippet, setDocSnippet] = useState(null);
   const [isInView, setIsInView] = useState(false);
   const cardRef = React.useRef(null);
   const isInViewRef = React.useRef(false);
+
+  useEffect(() => {
+    setServerThumbFailed(false);
+  }, [file.id, file.telegramFileId]);
 
   const ext = file.name?.split('.').pop()?.toLowerCase() || '';
   const fileStyle = getFileColorStyle(file);
@@ -826,6 +847,12 @@ function FileGridCard({
     const syncHit = getCachedThumbUrlSync(currentFile);
     if (syncHit) {
       setThumbUrl(syncHit);
+      setIsHydratingThumb(false);
+      return undefined;
+    }
+
+    if (!(currentFile.blob instanceof Blob) && directServerThumb) {
+      setThumbUrl(directServerThumb);
       setIsHydratingThumb(false);
       return undefined;
     }
@@ -885,7 +912,7 @@ function FileGridCard({
       cancelled = true;
       if (fallbackObjUrl) URL.revokeObjectURL(fallbackObjUrl);
     };
-  }, [file.id, file.size, file.updatedAt, file.category, hasInlineBlob, file.telegramFileId, file.storagePath, isInView, onEnsureCardBlob]);
+  }, [file.id, file.size, file.updatedAt, file.category, hasInlineBlob, file.telegramFileId, file.storagePath, directServerThumb, isInView, onEnsureCardBlob]);
 
   // Real Document Preview Hydration (PDF page 1, Word, Sheets, PPTX, ZIP, Text, Code) throttled by enqueueCardDecodeTask
   useEffect(() => {
@@ -1095,8 +1122,15 @@ function FileGridCard({
                 src={thumbUrl}
                 alt={file.name}
                 draggable={false}
+                loading="lazy"
                 decoding="async"
                 className="vault-fade-in"
+                onError={() => {
+                  if (directServerThumb && thumbUrl === directServerThumb) {
+                    setServerThumbFailed(true);
+                    setThumbUrl(null);
+                  }
+                }}
                 style={{
                   width: '100%',
                   height: '100%',

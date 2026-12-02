@@ -367,16 +367,38 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
 
   // 1. Try Serverless / Production API Proxy (/api/telegram-file) — works on Vercel & production domains
   if (prodFileEndpointAvailable) {
+    const fetchProdProxyOnce = async (url) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const r = await fetch(url);
+          if (r.status === 429 || r.status >= 500) {
+            if (attempt === 0) {
+              await new Promise(resolve => setTimeout(resolve, 1000));
+              continue;
+            }
+          }
+          return r;
+        } catch (err) {
+          if (attempt === 0) {
+            await new Promise(resolve => setTimeout(resolve, 600));
+            continue;
+          }
+          throw err;
+        }
+      }
+      return null;
+    };
+
     try {
       const firstUrl = `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&allowChunked=1`;
-      const prodProxyRes = await fetch(firstUrl);
-      if (prodProxyRes.ok || prodProxyRes.status === 206) {
+      const prodProxyRes = await fetchProdProxyOnce(firstUrl);
+      if (prodProxyRes && (prodProxyRes.ok || prodProxyRes.status === 206)) {
         const ct = prodProxyRes.headers.get('content-type') || '';
         if (!ct.includes('text/html') && !ct.includes('application/json')) {
           const firstBuf = await prodProxyRes.arrayBuffer();
           const totalHeader = parseInt(prodProxyRes.headers.get('x-total-length') || '0', 10);
           if (prodProxyRes.status === 206 && totalHeader > firstBuf.byteLength) {
-            const SLICE_SIZE = Math.floor(3.5 * 1024 * 1024);
+            const SLICE_SIZE = Math.floor(4.0 * 1024 * 1024);
             const remainingRanges = [];
             for (let offset = firstBuf.byteLength; offset < totalHeader; offset += SLICE_SIZE) {
               remainingRanges.push({
@@ -387,11 +409,11 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
             const sliceBuffers = new Array(remainingRanges.length);
             await runConcurrentPool(remainingRanges.length, 6, async (idx) => {
               const r = remainingRanges[idx];
-              const sliceRes = await fetch(
+              const sliceRes = await fetchProdProxyOnce(
                 `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&start=${r.start}&end=${r.end}`
               );
-              if (!sliceRes.ok && sliceRes.status !== 206) {
-                throw new Error(`HTTP ${sliceRes.status} on range slice`);
+              if (!sliceRes || (!sliceRes.ok && sliceRes.status !== 206)) {
+                throw new Error(`HTTP ${sliceRes?.status || 0} on range slice`);
               }
               sliceBuffers[idx] = await sliceRes.arrayBuffer();
             });
@@ -403,11 +425,11 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
         } else {
           prodFileEndpointAvailable = false;
         }
-      } else if (prodProxyRes.status === 404 || prodProxyRes.status === 405) {
+      } else if (prodProxyRes && (prodProxyRes.status === 404 || prodProxyRes.status === 405)) {
         prodFileEndpointAvailable = false;
       }
     } catch {
-      prodFileEndpointAvailable = false;
+      // Transient network errors should not permanently disable the production proxy endpoint
     }
   }
 

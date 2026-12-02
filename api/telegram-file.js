@@ -14,7 +14,7 @@ export default async function handler(req, res) {
     return res.status(200).end();
   }
 
-  const { fileId, filePath: directPath, start: qStart, end: qEnd, allowChunked } = req.query || {};
+  const { fileId, filePath: directPath, start: qStart, end: qEnd, allowChunked, thumb, w } = req.query || {};
   const botToken = process.env.TELEGRAM_BOT_TOKEN || process.env.VITE_TELEGRAM_BOT_TOKEN || '';
 
   if (!botToken) {
@@ -55,8 +55,31 @@ export default async function handler(req, res) {
 
     const arrayBuffer = await fileRes.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
+
+    if (thumb === '1' || thumb === 'true') {
+      try {
+        const targetW = Math.min(800, Math.max(120, parseInt(w, 10) || 380));
+        const sharpMod = await import('sharp');
+        const sharp = sharpMod.default || sharpMod;
+        const thumbBuf = await sharp(buffer, { failOn: 'none' })
+          .rotate()
+          .resize({ width: targetW, height: targetW, fit: 'inside', withoutEnlargement: true })
+          .webp({ quality: 76 })
+          .toBuffer();
+        res.setHeader('Content-Type', 'image/webp');
+        res.setHeader('Content-Length', thumbBuf.length);
+        res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
+        res.setHeader('CDN-Cache-Control', 'public, max-age=31536000, immutable');
+        res.setHeader('Vercel-CDN-Cache-Control', 'public, max-age=31536000, immutable');
+        if (req.method === 'HEAD') return res.status(200).end();
+        return res.status(200).send(thumbBuf);
+      } catch (thumbErr) {
+        return res.status(415).json({ error: thumbErr?.message || 'Thumbnail transcode unsupported' });
+      }
+    }
+
     const totalLength = buffer.length;
-    const SAFE_SERVERLESS_SLICE = 3.5 * 1024 * 1024;
+    const SAFE_SERVERLESS_SLICE = 4.0 * 1024 * 1024;
 
     const rangeHeader = req.headers?.range;
     const hasExplicitRange = Boolean(rangeHeader || qStart !== undefined || qEnd !== undefined);
@@ -97,7 +120,9 @@ export default async function handler(req, res) {
       res.setHeader('Content-Range', `bytes ${start}-${end}/${totalLength}`);
       res.setHeader('Content-Length', slice.length);
       res.setHeader('X-Total-Length', totalLength);
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
+      res.setHeader('CDN-Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Vercel-CDN-Cache-Control', 'public, max-age=31536000, immutable');
       if (req.method === 'HEAD') return res.status(206).end();
       return res.status(206).send(slice);
     }
@@ -106,7 +131,9 @@ export default async function handler(req, res) {
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Length', totalLength);
     res.setHeader('X-Total-Length', totalLength);
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
+    res.setHeader('CDN-Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Vercel-CDN-Cache-Control', 'public, max-age=31536000, immutable');
     if (req.method === 'HEAD') return res.status(200).end();
     return res.status(200).send(buffer);
   } catch (err) {
