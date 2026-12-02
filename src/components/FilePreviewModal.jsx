@@ -1245,7 +1245,7 @@ export function FilePreviewModal() {
                   <Archive size={16} color="#eab308" />
                   <span>
                     {zipInfo
-                      ? `${zipInfo.fileCount} file(s), ${zipInfo.folderCount} folder(s) • ${formatBytes(zipInfo.totalUncompressedBytes)} uncompressed`
+                      ? `${zipInfo.fileCount} file(s), ${zipInfo.folderCount} folder(s) • ${formatBytes(zipInfo.totalUncompressedBytes)} uncompressed${zipInfo.isEncrypted ? ` • 🔒 Password Protected (${zipInfo.encryptedCount})` : ''}`
                       : 'Archive Package'}
                   </span>
                 </div>

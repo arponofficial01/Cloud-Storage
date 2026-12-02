@@ -1,5 +1,6 @@
 // Lazy-loaded heavy binary parsers to keep initial bundle ultra-fast
 const loadJSZip = async () => (await import('jszip')).default;
+const loadZipJs = async () => await import('@zip.js/zip.js');
 const loadPdfLib = async () => await import('pdf-lib');
 
 let pdfJsPromise = null;
@@ -809,22 +810,25 @@ export async function parsePptxBlob(blob, ext = 'pptx') {
 }
 
 /**
- * 4c. Parse ZIP archive entries for interactive archive preview
+ * 4c. Parse ZIP archive entries (supports both standard & AES/ZipCrypto password-protected ZIPs)
  */
 export async function parseZipArchiveBlob(blob) {
+  let reader = null;
   try {
     if (!(await hasZipMagicBytes(blob))) {
-      return { entries: [], fileCount: 0, folderCount: 0, totalUncompressedBytes: 0, invalidZip: true };
+      return { entries: [], fileCount: 0, folderCount: 0, totalUncompressedBytes: 0, encryptedCount: 0, isEncrypted: false, invalidZip: true };
     }
-    const JSZip = await loadJSZip();
-    const zip = await JSZip.loadAsync(blob);
-    const entries = Object.values(zip.files).map(entry => ({
-      path: entry.name,
-      name: entry.name.replace(/\/$/, '').split('/').pop() || entry.name,
-      dir: Boolean(entry.dir),
-      uncompressedSize: entry._data?.uncompressedSize ?? 0,
-      compressedSize: entry._data?.compressedSize ?? 0,
-      date: entry.date ? entry.date.toISOString() : null
+    const { BlobReader, ZipReader } = await loadZipJs();
+    reader = new ZipReader(new BlobReader(blob));
+    const rawEntries = await reader.getEntries();
+    const entries = rawEntries.map(entry => ({
+      path: entry.filename,
+      name: entry.filename.replace(/\/$/, '').split('/').pop() || entry.filename,
+      dir: Boolean(entry.directory),
+      uncompressedSize: Number(entry.uncompressedSize || 0),
+      compressedSize: Number(entry.compressedSize || 0),
+      encrypted: Boolean(entry.encrypted),
+      date: entry.lastModDate ? entry.lastModDate.toISOString() : null
     }));
 
     entries.sort((a, b) => {
@@ -834,16 +838,81 @@ export async function parseZipArchiveBlob(blob) {
 
     const filesOnly = entries.filter(e => !e.dir);
     const foldersOnly = entries.filter(e => e.dir);
+    const encryptedCount = filesOnly.filter(e => e.encrypted).length;
     const totalUncompressedBytes = filesOnly.reduce((sum, e) => sum + (e.uncompressedSize || 0), 0);
 
     return {
       entries,
       fileCount: filesOnly.length,
       folderCount: foldersOnly.length,
-      totalUncompressedBytes
+      totalUncompressedBytes,
+      encryptedCount,
+      isEncrypted: encryptedCount > 0
     };
   } catch {
-    return { entries: [], fileCount: 0, folderCount: 0, totalUncompressedBytes: 0 };
+    return { entries: [], fileCount: 0, folderCount: 0, totalUncompressedBytes: 0, encryptedCount: 0, isEncrypted: false };
+  } finally {
+    if (reader) {
+      try { await reader.close(); } catch {}
+    }
+  }
+}
+
+/**
+ * Extract all files from a ZIP archive Blob (with AES / ZipCrypto password support)
+ */
+export async function extractZipArchiveEntries(blob, password = '', onProgress = null) {
+  if (!(await hasZipMagicBytes(blob))) {
+    const err = new Error('This file is not a valid ZIP archive.');
+    err.code = 'ZIP_INVALID';
+    throw err;
+  }
+
+  const { BlobReader, BlobWriter, ZipReader } = await loadZipJs();
+  const reader = new ZipReader(new BlobReader(blob));
+  try {
+    const allEntries = await reader.getEntries();
+    const fileEntries = allEntries.filter(e => !e.directory);
+    const hasEncrypted = fileEntries.some(e => Boolean(e.encrypted));
+
+    if (hasEncrypted && !password) {
+      const err = new Error('This ZIP archive is password-protected.');
+      err.code = 'ZIP_PASSWORD_REQUIRED';
+      throw err;
+    }
+
+    const extracted = [];
+    for (let i = 0; i < fileEntries.length; i++) {
+      const entry = fileEntries[i];
+      try {
+        const outBlob = await entry.getData(
+          new BlobWriter(),
+          entry.encrypted ? { password: String(password) } : {}
+        );
+        extracted.push({
+          rawPath: entry.filename,
+          blob: outBlob,
+          encrypted: Boolean(entry.encrypted)
+        });
+        if (onProgress) onProgress(i + 1, fileEntries.length, entry.filename);
+      } catch (entryErr) {
+        const msg = String(entryErr?.message || '');
+        if (/password|signature|encrypted|decrypt|invalid key/i.test(msg) || entry.encrypted) {
+          const pwErr = new Error('Incorrect ZIP password. Please try again.');
+          pwErr.code = 'ZIP_WRONG_PASSWORD';
+          throw pwErr;
+        }
+        throw entryErr;
+      }
+    }
+
+    return {
+      entries: extracted,
+      totalFiles: fileEntries.length,
+      hasEncrypted
+    };
+  } finally {
+    try { await reader.close(); } catch {}
   }
 }
 

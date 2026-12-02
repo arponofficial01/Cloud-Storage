@@ -45,7 +45,11 @@ import {
   uploadFileToTelegram,
   downloadTelegramFileBlob
 } from '../services/telegramStorageService';
-import { hasZipMagicBytes } from '../utils/documentParser';
+import {
+  hasZipMagicBytes,
+  parseZipArchiveBlob,
+  extractZipArchiveEntries
+} from '../utils/documentParser';
 
 const StorageContext = createContext(null);
 const IDB_BLOB_LIMIT = 50 * 1024 * 1024;
@@ -172,6 +176,8 @@ export function StorageProvider({ children }) {
   mountedDrivesRef.current = mountedDrives;
 
   const [isDriveModalOpen, setIsDriveModalOpen] = useState(false);
+  const [zipExtractPrompt, setZipExtractPrompt] = useState(null);
+  const closeZipExtractPrompt = useCallback(() => setZipExtractPrompt(null), []);
 
   // Instant drive registration & cross-device quota sync
   const registerDrive = (driveName, driveLetter, extraInfo = {}) => {
@@ -1427,11 +1433,13 @@ export function StorageProvider({ children }) {
       };
       existingFoldersSnapshot.unshift(newFold);
       createdFolderMap.set(mapKey, newFold.id);
+      foldersRef.current = [newFold, ...foldersRef.current];
       setFolders(prev => [newFold, ...prev]);
       await dbSaveFolder(newFold);
       syncFolderToSupabase(newFold).then(ok => {
         if (ok) {
           const marked = { ...newFold, syncedToCloud: true };
+          foldersRef.current = foldersRef.current.map(f => f.id === newFold.id ? marked : f);
           dbSaveFolder(marked);
           setFolders(prev => prev.map(f => f.id === newFold.id ? marked : f));
         }
@@ -1439,6 +1447,92 @@ export function StorageProvider({ children }) {
       parentId = newFold.id;
     }
     return parentId;
+  };
+
+  // Shared batch cloud persistence + local bridge warm-cache helper (used by uploadFiles & unzipFile)
+  const syncFileBatchToCloud = (recordsToSync, onChunkProgress = null) => {
+    const initialSyncBatch = recordsToSync.map(r => (r.size || 0) > IDB_BLOB_LIMIT ? { ...r, blob: null } : r);
+    const bulkSyncPromise = syncFilesBulkToSupabase(initialSyncBatch).then(ok => {
+      if (!ok) return;
+      const syncedIds = new Set(initialSyncBatch.map(r => r.id));
+      filesRef.current = filesRef.current.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f);
+      setFiles(prev => prev.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f));
+    });
+
+    if (bridgeConnectedRef.current) {
+      for (const r of recordsToSync) {
+        if (r.blob && (r.size || 0) > 0 && (r.size || 0) <= 32 * 1024 * 1024) {
+          fetch('http://127.0.0.1:8080/api/cache-file', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-File-Id': encodeURIComponent(r.id),
+              'X-File-Name': encodeURIComponent(r.name)
+            },
+            body: r.blob
+          }).catch(() => {});
+        }
+      }
+    }
+
+    let nextUploadIdx = 0;
+    const MAX_CONCURRENT_FILE_UPLOADS = 4;
+    const workerCount = Math.min(MAX_CONCURRENT_FILE_UPLOADS, recordsToSync.length);
+
+    const applyFinalPatch = async (r, cloudPatch) => {
+      if (recentlyDeletedIdsRef.current.has(r.id)) return;
+      const isOversizeForIdb = (r.size || 0) > IDB_BLOB_LIMIT;
+      const latest = filesRef.current.find(f => f.id === r.id) || r;
+      const finalRecord = {
+        ...latest,
+        ...cloudPatch,
+        ...(isOversizeForIdb ? { blob: null } : {})
+      };
+      if (isOversizeForIdb) r.blob = null;
+      const syncedFinal = await syncFileToSupabase(finalRecord);
+      if (syncedFinal) finalRecord.syncedToCloud = true;
+      const uiPatch = {
+        ...cloudPatch,
+        ...(syncedFinal ? { syncedToCloud: true } : {}),
+        ...(isOversizeForIdb ? { blob: null } : {})
+      };
+      filesRef.current = filesRef.current.map(f => f.id === r.id ? { ...f, ...uiPatch } : f);
+      await dbSaveFile(finalRecord);
+      setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...uiPatch } : f));
+    };
+
+    return Array.from({ length: workerCount }, async () => {
+      while (nextUploadIdx < recordsToSync.length) {
+        const rIdx = nextUploadIdx++;
+        const r = recordsToSync[rIdx];
+        await trackCloudUpload(
+          (async () => {
+            if (recentlyDeletedIdsRef.current.has(r.id)) return;
+            await bulkSyncPromise;
+            if (r.blob && isTelegramCloudEnabled()) {
+              const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
+                if (onChunkProgress) onChunkProgress(r, rIdx, prog);
+              });
+              if (tgResult && tgResult.fileId) {
+                await applyFinalPatch(r, {
+                  storageProvider: 'telegram',
+                  telegramFileId: tgResult.fileId,
+                  telegramMessageId: tgResult.messageId,
+                  parts: tgResult.parts || null,
+                  isChunked: tgResult.isChunked || false
+                });
+              }
+            } else if (r.blob) {
+              const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
+              if (storagePath) {
+                await applyFinalPatch(r, { storagePath });
+              }
+            }
+          })(),
+          r.name
+        );
+      }
+    });
   };
 
   // File Upload Handler — Zero-RAM Blob Streaming + Batch Non-Blocking Upload Engine
@@ -1567,127 +1661,25 @@ export function StorageProvider({ children }) {
       await new Promise(r => setTimeout(r, 0));
     }
 
-    // Register all uploaded file metadata in ONE batched Supabase call so other devices & PC Drive see them immediately
-    const initialSyncBatch = addedRecords.map(r => (r.size || 0) > IDB_BLOB_LIMIT ? { ...r, blob: null } : r);
-    const bulkSyncPromise = syncFilesBulkToSupabase(initialSyncBatch).then(ok => {
-      if (!ok) return;
-      const syncedIds = new Set(initialSyncBatch.map(r => r.id));
-      filesRef.current = filesRef.current.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f);
-      setFiles(prev => prev.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f));
-    });
-
-    // Warm-cache small/medium blobs (<= 32 MB) in local PC Drive RAM so Z: opens web uploads in 0ms
-    if (bridgeConnectedRef.current) {
-      for (const r of addedRecords) {
-        if (r.blob && (r.size || 0) > 0 && (r.size || 0) <= 32 * 1024 * 1024) {
-          fetch('http://127.0.0.1:8080/api/cache-file', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'X-File-Id': encodeURIComponent(r.id),
-              'X-File-Name': encodeURIComponent(r.name)
-            },
-            body: r.blob
-          }).catch(() => {});
-        }
-      }
-    }
-
     // Background cloud sync: 4-concurrent file pool streaming unlimited-GB chunks to Telegram Cloud + Supabase
     const hasLargeCloudUploads = addedRecords.some(r => (r.size || 0) > 3.5 * 1024 * 1024);
-    let nextUploadIdx = 0;
     let lastProgUiAt = 0;
-    const MAX_CONCURRENT_FILE_UPLOADS = 4;
-    const workerCount = Math.min(MAX_CONCURRENT_FILE_UPLOADS, addedRecords.length);
-
-    const cloudSyncPromises = Array.from({ length: workerCount }, async () => {
-      while (nextUploadIdx < addedRecords.length) {
-        const rIdx = nextUploadIdx++;
-        const r = addedRecords[rIdx];
-        await trackCloudUpload(
-          (async () => {
-            if (recentlyDeletedIdsRef.current.has(r.id)) return;
-            const isOversizeForIdb = (r.size || 0) > IDB_BLOB_LIMIT;
-            await bulkSyncPromise;
-            if (r.blob && isTelegramCloudEnabled()) {
-              const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
-                if (hasLargeCloudUploads && prog) {
-                  const nowMs = Date.now();
-                  if (prog.percentage < 100 && nowMs - lastProgUiAt < 200) return;
-                  lastProgUiAt = nowMs;
-                  const cloudProg = {
-                    active: true,
-                    fileName: `${r.name} (Chunk ${prog.chunk}/${prog.totalChunks})`,
-                    fileIndex: rIdx + 1,
-                    totalFiles,
-                    loadedBytes: Math.round((prog.percentage / 100) * (r.size || 0)),
-                    totalBytes: r.size || 0,
-                    percentage: prog.percentage
-                  };
-                  setUploadProgress(cloudProg);
-                  if (onProgress) onProgress(cloudProg);
-                }
-              });
-              if (tgResult && tgResult.fileId) {
-                if (recentlyDeletedIdsRef.current.has(r.id)) return;
-                const cloudPatch = {
-                  storageProvider: 'telegram',
-                  telegramFileId: tgResult.fileId,
-                  telegramMessageId: tgResult.messageId,
-                  parts: tgResult.parts || null,
-                  isChunked: tgResult.isChunked || false
-                };
-                const latest = filesRef.current.find(f => f.id === r.id) || r;
-                const finalRecord = {
-                  ...latest,
-                  ...cloudPatch,
-                  ...(isOversizeForIdb ? { blob: null } : {})
-                };
-                if (isOversizeForIdb) r.blob = null;
-                const syncedFinal = await syncFileToSupabase(finalRecord);
-                if (syncedFinal) finalRecord.syncedToCloud = true;
-                filesRef.current = filesRef.current.map(f =>
-                  f.id === r.id
-                    ? { ...f, ...cloudPatch, ...(syncedFinal ? { syncedToCloud: true } : {}), ...(isOversizeForIdb ? { blob: null } : {}) }
-                    : f
-                );
-                await dbSaveFile(finalRecord);
-                setFiles(prev => prev.map(f =>
-                  f.id === r.id
-                    ? { ...f, ...cloudPatch, ...(syncedFinal ? { syncedToCloud: true } : {}), ...(isOversizeForIdb ? { blob: null } : {}) }
-                    : f
-                ));
-              }
-            } else if (r.blob) {
-              const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
-              if (storagePath) {
-                if (recentlyDeletedIdsRef.current.has(r.id)) return;
-                const cloudPatch = { storagePath };
-                const latest = filesRef.current.find(f => f.id === r.id) || r;
-                const finalRecord = {
-                  ...latest,
-                  ...cloudPatch,
-                  ...(isOversizeForIdb ? { blob: null } : {})
-                };
-                if (isOversizeForIdb) r.blob = null;
-                const syncedFinal = await syncFileToSupabase(finalRecord);
-                if (syncedFinal) finalRecord.syncedToCloud = true;
-                filesRef.current = filesRef.current.map(f =>
-                  f.id === r.id
-                    ? { ...f, ...cloudPatch, ...(syncedFinal ? { syncedToCloud: true } : {}), ...(isOversizeForIdb ? { blob: null } : {}) }
-                    : f
-                );
-                await dbSaveFile(finalRecord);
-                setFiles(prev => prev.map(f =>
-                  f.id === r.id
-                    ? { ...f, ...cloudPatch, ...(syncedFinal ? { syncedToCloud: true } : {}), ...(isOversizeForIdb ? { blob: null } : {}) }
-                    : f
-                ));
-              }
-            }
-          })(),
-          r.name
-        );
+    const cloudSyncPromises = syncFileBatchToCloud(addedRecords, (r, rIdx, prog) => {
+      if (hasLargeCloudUploads && prog) {
+        const nowMs = Date.now();
+        if (prog.percentage < 100 && nowMs - lastProgUiAt < 200) return;
+        lastProgUiAt = nowMs;
+        const cloudProg = {
+          active: true,
+          fileName: `${r.name} (Chunk ${prog.chunk}/${prog.totalChunks})`,
+          fileIndex: rIdx + 1,
+          totalFiles,
+          loadedBytes: Math.round((prog.percentage / 100) * (r.size || 0)),
+          totalBytes: r.size || 0,
+          percentage: prog.percentage
+        };
+        setUploadProgress(cloudProg);
+        if (onProgress) onProgress(cloudProg);
       }
     });
 
@@ -2314,7 +2306,141 @@ export function StorageProvider({ children }) {
     }
   };
 
-  // UNZIP Archive File Engine (Hydrates cloud-only ZIP blobs automatically)
+  const executeZipExtraction = async ({
+    fileRecord,
+    archiveBlob,
+    password = '',
+    extractLocation = 'subfolder',
+    conflictMode = 'replace'
+  }) => {
+    try {
+      const extractedResult = await extractZipArchiveEntries(archiveBlob, password);
+      const createdFolderMap = new Map();
+      const existingFoldersSnapshot = [...(foldersRef.current || [])];
+      const baseParentId = fileRecord.folderId ?? currentFolderId ?? null;
+      const subfolderName = (fileRecord.name || 'Archive').replace(/\.(zip|jar|epub)$/i, '') || 'Extracted Archive';
+
+      let extractRootId = baseParentId;
+      if (extractLocation === 'subfolder') {
+        extractRootId = await ensureRelativeFolderPath(
+          [subfolderName],
+          baseParentId,
+          createdFolderMap,
+          existingFoldersSnapshot
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const existingByKey = new Map();
+      for (const f of filesRef.current) {
+        if (!f || f.inTrash) continue;
+        const fk = `${f.folderId && f.folderId !== 'null' ? String(f.folderId) : '__ROOT__'}::${String(f.name || '').toLowerCase()}`;
+        if (!existingByKey.has(fk)) existingByKey.set(fk, f);
+      }
+
+      const recordsById = new Map();
+      let replacedCount = 0;
+      let skippedCount = 0;
+      let idx = 0;
+
+      for (const entry of extractedResult.entries) {
+        const cleanEntryPath = String(entry.rawPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!cleanEntryPath || cleanEntryPath.startsWith('__MACOSX/')) continue;
+        const parts = cleanEntryPath.split('/').filter(Boolean);
+        const leafName = parts.pop();
+        if (!leafName) continue;
+
+        const targetFolderForEntry = parts.length > 0
+          ? await ensureRelativeFolderPath(parts, extractRootId, createdFolderMap, existingFoldersSnapshot)
+          : extractRootId;
+
+        const resolvedMime = inferMimeType(leafName, entry.blob?.type);
+        const typedBlob = new Blob([entry.blob], { type: resolvedMime });
+        const category = getCategoryFromMime(resolvedMime, leafName);
+        const dedupeKey = `${targetFolderForEntry ? String(targetFolderForEntry) : '__ROOT__'}::${leafName.toLowerCase()}`;
+        const existingMatch = existingByKey.get(dedupeKey);
+
+        if (existingMatch) {
+          if (conflictMode === 'skip') {
+            skippedCount++;
+            continue;
+          }
+          const updatedRecord = {
+            ...existingMatch,
+            folderId: targetFolderForEntry,
+            name: leafName,
+            type: resolvedMime,
+            category,
+            size: typedBlob.size,
+            blob: typedBlob,
+            storageProvider: null,
+            telegramFileId: null,
+            telegramMessageId: null,
+            parts: null,
+            isChunked: false,
+            storagePath: null,
+            inTrash: false,
+            updatedAt: nowIso,
+            tags: ['unzipped']
+          };
+          existingByKey.set(dedupeKey, updatedRecord);
+          recordsById.set(updatedRecord.id, updatedRecord);
+          replacedCount++;
+          continue;
+        }
+
+        const newRecord = {
+          id: `file-${Date.now()}-${idx++}-${Math.random().toString(36).slice(2, 8)}`,
+          userId: user.id,
+          folderId: targetFolderForEntry,
+          name: leafName,
+          type: resolvedMime,
+          category,
+          size: typedBlob.size,
+          blob: typedBlob,
+          starred: false,
+          inTrash: false,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          tags: ['unzipped']
+        };
+        existingByKey.set(dedupeKey, newRecord);
+        recordsById.set(newRecord.id, newRecord);
+      }
+
+      const finalExtracted = Array.from(recordsById.values());
+      if (finalExtracted.length > 0) {
+        const upsertedMap = new Map(filesRef.current.map(f => [f.id, f]));
+        for (const rec of finalExtracted) upsertedMap.set(rec.id, rec);
+        const nextFiles = Array.from(upsertedMap.values());
+        filesRef.current = nextFiles;
+        setFiles(nextFiles);
+
+        await saveFilesBulk(
+          finalExtracted.map(r => (r.size || 0) > IDB_BLOB_LIMIT ? { ...r, blob: null } : r)
+        );
+        syncFileBatchToCloud(finalExtracted);
+      }
+
+      setZipExtractPrompt(null);
+      const summaryParts = [];
+      if (replacedCount > 0) summaryParts.push(`${replacedCount} updated`);
+      if (skippedCount > 0) summaryParts.push(`${skippedCount} skipped`);
+      const extraInfo = summaryParts.length > 0 ? ` (${summaryParts.join(', ')})` : '';
+      const destLabel = extractLocation === 'subfolder' ? ` into "/${subfolderName}"` : '';
+      addToast(`Extracted ${finalExtracted.length} file(s)${destLabel}${extraInfo}`, 'success');
+    } catch (err) {
+      if (err?.code === 'ZIP_WRONG_PASSWORD' || err?.code === 'ZIP_PASSWORD_REQUIRED') {
+        setZipExtractPrompt(prev => prev ? { ...prev, errorMessage: err.message } : null);
+        return;
+      }
+      console.error(err);
+      setZipExtractPrompt(null);
+      addToast(err?.message || 'Failed to unzip archive file.', 'error');
+    }
+  };
+
+  // UNZIP Archive File Engine (Supports password-protected ZIPs + zero-duplicate atomic extraction)
   const unzipFile = async (zipFileRecord) => {
     if (!zipFileRecord) {
       addToast('Invalid ZIP file.', 'error');
@@ -2322,7 +2448,7 @@ export function StorageProvider({ children }) {
     }
 
     try {
-      addToast(`Extracting "${zipFileRecord.name}"...`, 'info');
+      addToast(`Inspecting "${zipFileRecord.name}"...`, 'info');
       const archiveBlob = zipFileRecord.blob instanceof Blob
         ? zipFileRecord.blob
         : await ensureFileBlob(zipFileRecord);
@@ -2334,55 +2460,71 @@ export function StorageProvider({ children }) {
         addToast('This file is not a valid ZIP archive.', 'warning');
         return;
       }
-      const JSZipModule = (await import('jszip')).default;
-      const zip = new JSZipModule();
-      const content = await zip.loadAsync(archiveBlob);
-      const extractedFiles = [];
-      const createdFolderMap = new Map();
-      const existingFoldersSnapshot = [...(foldersRef.current || [])];
 
-      for (const [rawFilename, fileObj] of Object.entries(content.files)) {
-        if (!fileObj.dir) {
-          const cleanEntryPath = rawFilename.replace(/\\/g, '/').replace(/^\/+/, '');
-          const parts = cleanEntryPath.split('/').filter(Boolean);
-          const leafName = parts.pop() || rawFilename;
-          if (!leafName) continue;
-
-          const targetFolderForEntry = parts.length > 0
-            ? await ensureRelativeFolderPath(parts, currentFolderId, createdFolderMap, existingFoldersSnapshot)
-            : currentFolderId;
-
-          const rawBlob = await fileObj.async('blob');
-          const resolvedMime = inferMimeType(leafName, rawBlob.type);
-          const blob = new Blob([rawBlob], { type: resolvedMime });
-          const category = getCategoryFromMime(resolvedMime, leafName);
-
-          const newFile = {
-            id: `file-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
-            userId: user.id,
-            folderId: targetFolderForEntry,
-            name: leafName,
-            type: resolvedMime,
-            category,
-            size: blob.size,
-            blob,
-            starred: false,
-            inTrash: false,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            tags: ['unzipped']
-          };
-
-          await saveFile(newFile);
-          extractedFiles.push(newFile);
-        }
+      const zipSummary = await parseZipArchiveBlob(archiveBlob);
+      if (zipSummary.invalidZip) {
+        addToast('This file is not a valid ZIP archive.', 'warning');
+        return;
       }
 
-      addToast(`Unzipped ${extractedFiles.length} file(s) into vault!`, 'success');
+      const baseParentId = zipFileRecord.folderId ?? currentFolderId ?? null;
+      const subfolderName = (zipFileRecord.name || 'Archive').replace(/\.(zip|jar|epub)$/i, '') || 'Extracted Archive';
+      const existingSubfolder = foldersRef.current.find(fd => {
+        if (!fd || fd.inTrash) return false;
+        const p = fd.parentId && fd.parentId !== 'null' ? String(fd.parentId) : null;
+        return p === (baseParentId ? String(baseParentId) : null) && fd.name.toLowerCase() === subfolderName.toLowerCase();
+      });
+
+      let conflictCount = 0;
+      if (existingSubfolder) {
+        const subPrefix = filesRef.current.filter(
+          f => !f.inTrash && String(f.folderId || '') === String(existingSubfolder.id)
+        );
+        const topLevelNames = new Set(
+          zipSummary.entries
+            .filter(e => !e.dir)
+            .map(e => String(e.path || '').replace(/\\/g, '/').replace(/^\/+/, '').split('/')[0]?.toLowerCase())
+            .filter(Boolean)
+        );
+        conflictCount = subPrefix.filter(f => topLevelNames.has(f.name.toLowerCase())).length;
+      }
+
+      if (zipSummary.isEncrypted || conflictCount > 0 || existingSubfolder) {
+        setZipExtractPrompt({
+          fileRecord: zipFileRecord,
+          archiveBlob,
+          zipSummary,
+          subfolderName,
+          conflictCount: conflictCount || (existingSubfolder ? 1 : 0),
+          defaultLocation: 'subfolder',
+          defaultConflictMode: 'replace',
+          errorMessage: ''
+        });
+        return;
+      }
+
+      await executeZipExtraction({
+        fileRecord: zipFileRecord,
+        archiveBlob,
+        password: '',
+        extractLocation: 'subfolder',
+        conflictMode: 'replace'
+      });
     } catch (err) {
       console.error(err);
       addToast('Failed to unzip archive file.', 'error');
     }
+  };
+
+  const confirmZipExtract = async ({ password, extractLocation, conflictMode }) => {
+    if (!zipExtractPrompt) return;
+    await executeZipExtraction({
+      fileRecord: zipExtractPrompt.fileRecord,
+      archiveBlob: zipExtractPrompt.archiveBlob,
+      password: password || '',
+      extractLocation: extractLocation || 'subfolder',
+      conflictMode: conflictMode || 'replace'
+    });
   };
 
   // Move Selected Items to Target Folder
@@ -2716,7 +2858,10 @@ export function StorageProvider({ children }) {
       bridgeConnected,
       confirmDialog,
       requestConfirm,
-      closeConfirmDialog
+      closeConfirmDialog,
+      zipExtractPrompt,
+      closeZipExtractPrompt,
+      confirmZipExtract
     }}>
       {children}
     </StorageContext.Provider>
