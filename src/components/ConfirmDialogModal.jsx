@@ -9,7 +9,7 @@ export function ConfirmDialogModal() {
     if (!confirmDialog) return;
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') closeConfirmDialog();
-      if (e.key === 'Enter' && confirmDialog.onConfirm) {
+      if (e.key === 'Enter' && confirmDialog.danger === false && confirmDialog.onConfirm) {
         confirmDialog.onConfirm();
         closeConfirmDialog();
       }

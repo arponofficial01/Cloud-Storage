@@ -25,9 +25,9 @@ let vaultState = {
   mountedDrives: []
 };
 
-// RAM cache for instant Windows Explorer read/write (0 B local C: drive usage)
+// RAM cache for instant Windows Explorer read/write with LRU eviction (0 B local C: drive usage)
 const memoryBlobCache = new Map();
-const MAX_CACHE_BYTES = 128 * 1024 * 1024;
+const MAX_CACHE_BYTES = 256 * 1024 * 1024;
 let currentCacheBytes = 0;
 const pendingExplorerEvents = [];
 let lastExplorerMutationAt = 0;
@@ -36,10 +36,17 @@ function cacheBufferInRam(key, buf) {
   if (!Buffer.isBuffer(buf) || buf.length > 64 * 1024 * 1024) return;
   const k = String(key || '').toLowerCase();
   const prev = memoryBlobCache.get(k);
-  if (prev) currentCacheBytes = Math.max(0, currentCacheBytes - prev.length);
-  if (currentCacheBytes + buf.length > MAX_CACHE_BYTES) {
-    memoryBlobCache.clear();
-    currentCacheBytes = 0;
+  if (prev) {
+    currentCacheBytes = Math.max(0, currentCacheBytes - prev.length);
+    memoryBlobCache.delete(k);
+  }
+  while (currentCacheBytes + buf.length > MAX_CACHE_BYTES && memoryBlobCache.size > 0) {
+    const oldestKey = memoryBlobCache.keys().next().value;
+    const oldestBuf = memoryBlobCache.get(oldestKey);
+    memoryBlobCache.delete(oldestKey);
+    if (oldestBuf) {
+      currentCacheBytes = Math.max(0, currentCacheBytes - oldestBuf.length);
+    }
   }
   memoryBlobCache.set(k, buf);
   currentCacheBytes += buf.length;
@@ -195,7 +202,7 @@ function getClsidForLetter(letter) {
   return `{B9E83A14-46C1-4D56-8A33-87E7BC8528${hexCode}}`;
 }
 
-function uploadSingleChunkToTelegram(filename, buffer, caption = '') {
+function uploadSingleChunkToTelegramOnce(filename, buffer, caption = '') {
   return new Promise((resolve, reject) => {
     const boundary = '----StorageBankCloud' + Date.now().toString(16) + Math.random().toString(16).slice(2, 6);
     const safeName = filename || 'vault_file.bin';
@@ -231,7 +238,12 @@ function uploadSingleChunkToTelegram(filename, buffer, caption = '') {
         res.on('end', () => {
           try {
             const json = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
-            if (!json.ok) return reject(new Error(json.description || 'Upload error'));
+            if (!json.ok || res.statusCode === 429) {
+              const err = new Error(json.description || `HTTP ${res.statusCode} Upload error`);
+              err.statusCode = res.statusCode;
+              err.retryAfter = json.parameters?.retry_after || 0;
+              return reject(err);
+            }
             const msg = json.result;
             const doc = msg.document || msg.video || msg.audio || (msg.photo && msg.photo[msg.photo.length - 1]);
             resolve({
@@ -248,6 +260,51 @@ function uploadSingleChunkToTelegram(filename, buffer, caption = '') {
     req.write(body);
     req.end();
   });
+}
+
+async function uploadSingleChunkToTelegram(filename, buffer, caption = '') {
+  const maxRetries = 4;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await uploadSingleChunkToTelegramOnce(filename, buffer, caption);
+    } catch (err) {
+      const isRateLimit = err?.statusCode === 429 || err?.retryAfter > 0 || /too many requests/i.test(err?.message || '');
+      if (attempt < maxRetries && isRateLimit) {
+        const waitSec = err?.retryAfter || (attempt + 1) * 2;
+        await new Promise(r => setTimeout(r, waitSec * 1000));
+        continue;
+      }
+      if (attempt < maxRetries && /ECONNRESET|ETIMEDOUT|socket/i.test(err?.message || '')) {
+        await new Promise(r => setTimeout(r, (attempt + 1) * 1500));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+// Concurrency-limited background Telegram upload queue (max 2 concurrent) to prevent 429 drops on bulk Explorer paste
+const telegramUploadQueue = [];
+let activeTelegramUploads = 0;
+const MAX_CONCURRENT_TG_UPLOADS = 2;
+
+function pumpTelegramUploadQueue() {
+  while (activeTelegramUploads < MAX_CONCURRENT_TG_UPLOADS && telegramUploadQueue.length > 0) {
+    const taskFn = telegramUploadQueue.shift();
+    activeTelegramUploads++;
+    Promise.resolve()
+      .then(taskFn)
+      .catch(() => {})
+      .finally(() => {
+        activeTelegramUploads = Math.max(0, activeTelegramUploads - 1);
+        pumpTelegramUploadQueue();
+      });
+  }
+}
+
+function enqueueTelegramUpload(taskFn) {
+  telegramUploadQueue.push(taskFn);
+  pumpTelegramUploadQueue();
 }
 
 async function uploadBufferToTelegramCloud(filename, buffer) {
@@ -519,7 +576,9 @@ const server = http.createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
     if (method === 'GET' && cleanUrl === '/api/status') {
-      const events = pendingExplorerEvents.splice(0, pendingExplorerEvents.length);
+      const params = new URLSearchParams(rawUrl.split('?')[1] || '');
+      const isPeek = params.get('peek') === '1' || params.get('peek') === 'true';
+      const events = isPeek ? [] : pendingExplorerEvents.splice(0, pendingExplorerEvents.length);
       res.writeHead(200);
       return res.end(JSON.stringify({
         online: true,
@@ -956,10 +1015,11 @@ const server = http.createServer(async (req, res) => {
       // Push event to Web App (Web App fetches bytes from /api/cached-file?id=... if needed)
       pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...fileRecord } });
 
-      // Stream binary to Telegram Cloud asynchronously in background (never blocks Explorer!)
+      // Queue binary upload to Telegram Cloud with concurrency throttling & 429 retry (never blocks Explorer!)
       if (buffer.length > 0) {
-        uploadBufferToTelegramCloud(baseName, buffer)
-          .then((tgInfo) => {
+        enqueueTelegramUpload(async () => {
+          try {
+            const tgInfo = await uploadBufferToTelegramCloud(baseName, buffer);
             if (tgInfo && tgInfo.fileId) {
               const idx = vaultState.files.findIndex(f => f.id === fileId);
               if (idx >= 0) {
@@ -974,8 +1034,10 @@ const server = http.createServer(async (req, res) => {
                 pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...vaultState.files[idx] } });
               }
             }
-          })
-          .catch((err) => console.warn('[Cloud Drive] Async Telegram upload warning:', err.message));
+          } catch (err) {
+            console.warn('[Cloud Drive] Async Telegram upload warning:', err.message);
+          }
+        });
       }
     });
     return;

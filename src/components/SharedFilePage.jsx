@@ -3,8 +3,29 @@ import { useStorage } from '../context/StorageContext';
 import { Lock, Download, ShieldCheck, FileText, Cloud, Loader2, ArrowLeft } from 'lucide-react';
 import { getFileById, inferMimeType } from '../services/dbService';
 import { downloadTelegramFileBlob } from '../services/telegramStorageService';
-import { getDocumentKind, parseDocxBlob, parseSpreadsheetBlob } from '../utils/documentParser';
+import {
+  getDocumentKind,
+  parseDocxBlob,
+  parseSpreadsheetBlob,
+  parsePptxBlob,
+  parseZipArchiveBlob
+} from '../utils/documentParser';
+import { PdfCanvasViewer } from './FilePreviewModal';
 import { formatBytes } from '../utils/planQuotas';
+
+async function hashPasscodeSha256(pinStr) {
+  if (!pinStr) return '';
+  try {
+    const data = new TextEncoder().encode(`sbank-share:${pinStr}`);
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('')
+      .slice(0, 24);
+  } catch {
+    return btoa(pinStr);
+  }
+}
 
 function decodeShareToken(tokenStr) {
   if (!tokenStr) return null;
@@ -12,13 +33,19 @@ function decodeShareToken(tokenStr) {
     const json = decodeURIComponent(escape(atob(tokenStr)));
     const p = JSON.parse(json);
     if (!p || !p.n) return null;
+    const parts = Array.isArray(p.pts)
+      ? p.pts.map(pt => ({ partIndex: pt.i, fileId: pt.f, size: pt.sz }))
+      : null;
     return {
       id: p.id || 'shared-file',
       name: p.n,
       size: p.s || 0,
       type: inferMimeType(p.n, p.t),
       category: p.c || 'document',
-      telegramFileId: p.tg || null
+      telegramFileId: p.tg || null,
+      isChunked: Boolean(p.ck && parts),
+      parts,
+      pinHash: p.ph || ''
     };
   } catch {
     return null;
@@ -28,13 +55,16 @@ function decodeShareToken(tokenStr) {
 export function SharedFilePage({ sharedFileId, requiredPasscode }) {
   const { files, ensureFileBlob } = useStorage();
   const [sharedFile, setSharedFile] = useState(null);
+  const [expectedPinHash, setExpectedPinHash] = useState('');
   const [loading, setLoading] = useState(true);
   const [passInput, setPassInput] = useState('');
-  const [isUnlocked, setIsUnlocked] = useState(!requiredPasscode);
+  const [isUnlocked, setIsUnlocked] = useState(() => !requiredPasscode);
   const [errorMsg, setErrorMsg] = useState('');
   const [objectUrl, setObjectUrl] = useState(null);
   const [docHtml, setDocHtml] = useState('');
   const [sheetRows, setSheetRows] = useState([]);
+  const [pptxSlides, setPptxSlides] = useState([]);
+  const [zipInfo, setZipInfo] = useState(null);
   const [textContent, setTextContent] = useState('');
 
   useEffect(() => {
@@ -43,6 +73,11 @@ export function SharedFilePage({ sharedFileId, requiredPasscode }) {
       const params = new URLSearchParams(window.location.search);
       const tokenParam = params.get('token');
       const tokenMeta = decodeShareToken(tokenParam);
+
+      if (tokenMeta?.pinHash && isMounted) {
+        setExpectedPinHash(tokenMeta.pinHash);
+        setIsUnlocked(false);
+      }
 
       // 1. Check in-memory vault files
       let match = files.find(f => f.id === sharedFileId);
@@ -57,6 +92,13 @@ export function SharedFilePage({ sharedFileId, requiredPasscode }) {
       // 3. Fallback to self-contained cross-device share token metadata
       if (!match && tokenMeta) {
         match = tokenMeta;
+      } else if (match && tokenMeta) {
+        match = {
+          ...match,
+          telegramFileId: match.telegramFileId || tokenMeta.telegramFileId,
+          parts: match.parts || tokenMeta.parts,
+          isChunked: match.isChunked || tokenMeta.isChunked
+        };
       }
 
       if (match) {
@@ -66,7 +108,7 @@ export function SharedFilePage({ sharedFileId, requiredPasscode }) {
             if (typeof ensureFileBlob === 'function') {
               blob = await ensureFileBlob(match);
             }
-            if (!(blob instanceof Blob) && match.telegramFileId) {
+            if (!(blob instanceof Blob) && (match.telegramFileId || match.parts)) {
               blob = await downloadTelegramFileBlob(match);
             }
           } catch {}
@@ -101,8 +143,12 @@ export function SharedFilePage({ sharedFileId, requiredPasscode }) {
         parseDocxBlob(sharedFile.blob).then(res => setDocHtml(res.html || '')).catch(() => {});
       } else if (kind === 'xlsx' || kind === 'csv') {
         parseSpreadsheetBlob(sharedFile.blob, ext).then(res => setSheetRows(res.rows || [])).catch(() => {});
+      } else if (kind === 'pptx') {
+        parsePptxBlob(sharedFile.blob, ext).then(res => setPptxSlides(res.slides || [])).catch(() => {});
+      } else if (kind === 'archive') {
+        parseZipArchiveBlob(sharedFile.blob).then(res => setZipInfo(res)).catch(() => {});
       } else if (['markdown', 'html', 'json', 'code', 'text'].includes(kind)) {
-        sharedFile.blob.text().then(t => setTextContent(t)).catch(() => {});
+        sharedFile.blob.slice(0, 1024 * 1024).text().then(t => setTextContent(t)).catch(() => {});
       }
     }
     return () => {
@@ -121,9 +167,17 @@ export function SharedFilePage({ sharedFileId, requiredPasscode }) {
     );
   }
 
-  const handleUnlock = (e) => {
+  const handleUnlock = async (e) => {
     e.preventDefault();
-    if (passInput.trim() === requiredPasscode) {
+    const clean = passInput.trim();
+    let ok = false;
+    if (expectedPinHash) {
+      const h = await hashPasscodeSha256(clean);
+      ok = h === expectedPinHash;
+    } else if (requiredPasscode) {
+      ok = clean === requiredPasscode;
+    }
+    if (ok) {
       setIsUnlocked(true);
       setErrorMsg('');
     } else {
@@ -255,8 +309,34 @@ export function SharedFilePage({ sharedFileId, requiredPasscode }) {
                 <video src={objectUrl} controls playsInline style={{ width: '100%', maxHeight: '500px', display: 'block' }} />
               ) : sharedFile.category === 'audio' && objectUrl ? (
                 <audio src={objectUrl} controls style={{ width: '90%' }} />
-              ) : kind === 'pdf' && objectUrl ? (
-                <iframe src={objectUrl} title={sharedFile.name} style={{ width: '100%', height: '480px', border: 'none', background: '#ffffff' }} />
+              ) : kind === 'pdf' && (sharedFile.blob || objectUrl) ? (
+                <div style={{ width: '100%', height: '500px' }}>
+                  <PdfCanvasViewer blob={sharedFile.blob} fileName={sharedFile.name} objectUrl={objectUrl} />
+                </div>
+              ) : kind === 'pptx' && pptxSlides.length > 0 ? (
+                <div style={{ padding: '20px', overflowY: 'auto', maxHeight: '480px', width: '100%', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  {pptxSlides.map(s => (
+                    <div key={s.number} style={{ padding: '16px', background: 'var(--bg-surface)', borderRadius: '8px', border: '1px solid var(--border-subtle)' }}>
+                      <div style={{ fontSize: '0.66rem', fontWeight: 700, color: '#f97316', marginBottom: '4px' }}>SLIDE {s.number}</div>
+                      <div style={{ fontWeight: 600, fontSize: '0.92rem', color: 'var(--text-primary)', marginBottom: '6px' }}>{s.title}</div>
+                      {s.bullets?.map((b, i) => (
+                        <div key={i} style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '3px' }}>&bull; {b}</div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              ) : kind === 'archive' && zipInfo ? (
+                <div style={{ padding: '16px', overflowY: 'auto', maxHeight: '460px', width: '100%' }}>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 600, marginBottom: '10px', color: 'var(--text-primary)' }}>
+                    Archive Contents ({zipInfo.fileCount} files)
+                  </div>
+                  {zipInfo.entries.slice(0, 100).map((e, i) => (
+                    <div key={i} style={{ fontSize: '0.76rem', padding: '5px 8px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)' }}>
+                      <span>{e.path}</span>
+                      {!e.dir && <span>{formatBytes(e.uncompressedSize)}</span>}
+                    </div>
+                  ))}
+                </div>
               ) : kind === 'docx' && docHtml ? (
                 <div style={{ padding: '24px', overflowY: 'auto', maxHeight: '480px', width: '100%', color: 'var(--text-primary)', fontSize: '0.88rem', lineHeight: 1.65 }} dangerouslySetInnerHTML={{ __html: docHtml }} />
               ) : (kind === 'xlsx' || kind === 'csv') && sheetRows.length > 0 ? (

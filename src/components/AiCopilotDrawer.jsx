@@ -343,7 +343,7 @@ export function AiCopilotDrawer({ isOpen, onClose }) {
                 color: 'var(--accent-emerald)',
                 border: '1px solid rgba(16, 185, 129, 0.25)'
               }}>
-                GEMINI 3.5
+                GEMINI AI
               </span>
             </div>
             <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '1px' }}>

@@ -14,6 +14,7 @@ import {
   Video,
   Music,
   Code2,
+  Archive,
   Star,
   Trash2,
   RefreshCw,
@@ -270,6 +271,13 @@ export function Sidebar({ isOpen, isCollapsed, onToggleCollapse, onCloseMobile }
             active={activeCategory === 'code'} 
             onClick={() => handleCategoryClick('code')} 
           />
+          <NavItem 
+            icon={<Archive size={15} />} 
+            label="Archives" 
+            isCollapsed={isCollapsed}
+            active={activeCategory === 'archive'} 
+            onClick={() => handleCategoryClick('archive')} 
+          />
 
           {!isCollapsed && (
             <div style={{ margin: '12px 0 4px 0', padding: '6px 8px 4px 8px', fontSize: '0.68rem', fontWeight: '600', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
@@ -332,8 +340,9 @@ export function Sidebar({ isOpen, isCollapsed, onToggleCollapse, onCloseMobile }
 
             <div style={{
               width: '100%',
-              height: '4px',
-              background: 'rgba(255, 255, 255, 0.08)',
+              height: '5px',
+              background: 'var(--bg-input)',
+              border: '1px solid var(--border-subtle)',
               borderRadius: '999px',
               overflow: 'hidden',
               marginBottom: '6px'

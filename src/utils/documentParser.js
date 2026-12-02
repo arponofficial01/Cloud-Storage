@@ -2,6 +2,26 @@
 const loadJSZip = async () => (await import('jszip')).default;
 const loadPdfLib = async () => await import('pdf-lib');
 
+let pdfJsPromise = null;
+export async function loadPdfJs() {
+  if (!pdfJsPromise) {
+    pdfJsPromise = (async () => {
+      const pdfjsLib = await import('pdfjs-dist');
+      const workerMod = await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
+      pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
+      return pdfjsLib;
+    })();
+  }
+  return pdfJsPromise;
+}
+
+const BINARY_EXTENSIONS = new Set([
+  'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'cab',
+  'exe', 'msi', 'dll', 'sys', 'dmg', 'iso', 'img', 'bin', 'idm', 'apk', 'ipa'
+]);
+
+const ARCHIVE_INSPECT_EXTENSIONS = new Set(['zip', 'jar', 'epub']);
+
 /**
  * Determine document family from filename and mime type
  */
@@ -13,12 +33,14 @@ export function getDocumentKind(file) {
   if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
   if (ext === 'docx' || mime.includes('wordprocessingml')) return 'docx';
   if (['doc', 'rtf', 'odt'].includes(ext)) return 'legacy-word';
-  if (['xlsx', 'xls'].includes(ext) || mime.includes('spreadsheetml')) return 'xlsx';
+  if (['xlsx', 'xls', 'ods'].includes(ext) || mime.includes('spreadsheetml') || mime.includes('opendocument.spreadsheet')) return 'xlsx';
   if (['csv', 'tsv'].includes(ext) || mime === 'text/csv') return 'csv';
-  if (['pptx', 'ppt'].includes(ext) || mime.includes('presentationml')) return 'pptx';
+  if (['pptx', 'ppt', 'odp'].includes(ext) || mime.includes('presentationml') || mime.includes('opendocument.presentation')) return 'pptx';
   if (['md', 'markdown'].includes(ext)) return 'markdown';
   if (['html', 'htm'].includes(ext)) return 'html';
   if (ext === 'json') return 'json';
+  if (ARCHIVE_INSPECT_EXTENSIONS.has(ext) || mime === 'application/zip' || mime === 'application/x-zip-compressed') return 'archive';
+  if (BINARY_EXTENSIONS.has(ext)) return 'binary';
   if (
     file.category === 'code' ||
     ['js', 'jsx', 'ts', 'tsx', 'css', 'scss', 'py', 'java', 'cpp', 'c', 'h', 'cs', 'go', 'rs', 'php', 'sql', 'sh', 'yaml', 'yml', 'xml', 'toml', 'ini', 'env'].includes(ext)
@@ -26,8 +48,37 @@ export function getDocumentKind(file) {
     return 'code';
   }
   if (['txt', 'log'].includes(ext) || mime.startsWith('text/')) return 'text';
+  if (file.category === 'archive') return 'binary';
   if (file.category === 'document') return 'text';
   return 'other';
+}
+
+export async function renderPdfPageToDataUrl(blob, pageNumber = 1, scale = 0.6) {
+  let pdf = null;
+  try {
+    const pdfjsLib = await loadPdfJs();
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const loadingTask = pdfjsLib.getDocument({ data: bytes });
+    pdf = await loadingTask.promise;
+    const targetPage = Math.max(1, Math.min(pageNumber, pdf.numPages || 1));
+    const page = await pdf.getPage(targetPage);
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    return { dataUrl, numPages: pdf.numPages || 1 };
+  } catch {
+    return null;
+  } finally {
+    if (pdf && typeof pdf.destroy === 'function') {
+      try { await pdf.destroy(); } catch {}
+    }
+  }
 }
 
 const escapeHtml = (str = '') =>
@@ -47,6 +98,29 @@ export async function parseDocxBlob(blob) {
     const docFile = zip.file('word/document.xml');
     if (!docFile) {
       throw new Error('Missing word/document.xml');
+    }
+
+    // Map relationship IDs (rId*) -> inline data URLs for embedded images inside word/media/*
+    const mediaRelMap = new Map();
+    const relsFile = zip.file('word/_rels/document.xml.rels');
+    if (relsFile) {
+      try {
+        const relsStr = await relsFile.async('string');
+        const relsDoc = new DOMParser().parseFromString(relsStr, 'application/xml');
+        const relNodes = relsDoc.getElementsByTagName('Relationship');
+        for (let i = 0; i < relNodes.length; i++) {
+          const id = relNodes[i].getAttribute('Id');
+          const target = relNodes[i].getAttribute('Target') || '';
+          const normPath = target.startsWith('/') ? target.slice(1) : `word/${target.replace(/^\.\//, '')}`;
+          const imgEntry = zip.file(normPath);
+          if (id && imgEntry && /\.(png|jpe?g|gif|webp|bmp)$/i.test(normPath) && mediaRelMap.size < 16) {
+            const imgExt = normPath.split('.').pop().toLowerCase();
+            const imgMime = imgExt === 'jpg' ? 'image/jpeg' : `image/${imgExt}`;
+            const b64 = await imgEntry.async('base64');
+            mediaRelMap.set(id, `data:${imgMime};base64,${b64}`);
+          }
+        }
+      } catch {}
     }
 
     const xmlText = await docFile.async('string');
@@ -84,6 +158,16 @@ export async function parseDocxBlob(blob) {
             if (val > maxFontSize) maxFontSize = val;
           }
 
+          // Check for embedded images inside drawing blips
+          const blips = r.getElementsByTagName('a:blip');
+          for (let b = 0; b < blips.length; b++) {
+            const rId = blips[b].getAttribute('r:embed') || blips[b].getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'embed');
+            const imgSrc = rId ? mediaRelMap.get(rId) : null;
+            if (imgSrc) {
+              runHtml += `<div style="margin:10px 0;"><img src="${imgSrc}" style="max-width:100%;max-height:360px;border-radius:6px;" /></div>`;
+            }
+          }
+
           let tCombined = '';
           const tNodes = r.getElementsByTagName('w:t');
           for (let j = 0; j < tNodes.length; j++) {
@@ -118,8 +202,11 @@ export async function parseDocxBlob(blob) {
       }
 
       const trimmed = runText.trim();
-      if (!trimmed) {
+      if (!trimmed && !runHtml) {
         return { html: '', text: '' };
+      }
+      if (!trimmed && runHtml) {
+        return { html: runHtml, text: '' };
       }
 
       const isH1 = /heading\s*1|^title$/i.test(pStyleVal) || maxFontSize >= 32;
@@ -376,8 +463,18 @@ export async function parseLegacyWordBlob(blob, ext) {
   };
 }
 
+function columnRefToIndex(cellRef = '') {
+  const letters = (cellRef.match(/^[A-Z]+/i) || [''])[0].toUpperCase();
+  if (!letters) return -1;
+  let col = 0;
+  for (let i = 0; i < letters.length; i++) {
+    col = col * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return col - 1;
+}
+
 /**
- * 4. Parse Spreadsheet (.xlsx / .csv / .tsv) into 2D rows + CSV string
+ * 4. Parse Spreadsheet (.xlsx / .xls / .ods / .csv / .tsv) into multi-sheet rows + CSV string
  */
 export async function parseSpreadsheetBlob(blob, ext) {
   if (ext === 'xlsx') {
@@ -395,13 +492,31 @@ export async function parseSpreadsheetBlob(blob, ext) {
         }
       }
 
-      // Find first worksheet
-      const sheetFile =
-        zip.file('xl/worksheets/sheet1.xml') ||
-        Object.values(zip.files).find(f => f.name.startsWith('xl/worksheets/sheet') && f.name.endsWith('.xml'));
+      // Extract workbook sheet names in order
+      const sheetNames = [];
+      const wbFile = zip.file('xl/workbook.xml');
+      if (wbFile) {
+        try {
+          const wbXml = await wbFile.async('string');
+          const wbDoc = new DOMParser().parseFromString(wbXml, 'application/xml');
+          const sNodes = wbDoc.getElementsByTagName('sheet');
+          for (let i = 0; i < sNodes.length; i++) {
+            sheetNames.push(sNodes[i].getAttribute('name') || `Sheet ${i + 1}`);
+          }
+        } catch {}
+      }
 
-      if (sheetFile) {
-        const sheetXml = await sheetFile.async('string');
+      const sheetFiles = Object.values(zip.files)
+        .filter(f => !f.dir && /^xl\/worksheets\/sheet\d+\.xml$/i.test(f.name))
+        .sort((a, b) => {
+          const na = parseInt(a.name.match(/\d+/)?.[0] || '0', 10);
+          const nb = parseInt(b.name.match(/\d+/)?.[0] || '0', 10);
+          return na - nb;
+        });
+
+      const sheets = [];
+      for (let sIdx = 0; sIdx < sheetFiles.length; sIdx++) {
+        const sheetXml = await sheetFiles[sIdx].async('string');
         const doc = new DOMParser().parseFromString(sheetXml, 'application/xml');
         const rowNodes = doc.getElementsByTagName('row');
         const rows = [];
@@ -410,21 +525,106 @@ export async function parseSpreadsheetBlob(blob, ext) {
           const rowVals = [];
           for (let c = 0; c < cNodes.length; c++) {
             const cell = cNodes[c];
+            const colIdx = columnRefToIndex(cell.getAttribute('r') || '');
+            const targetIdx = colIdx >= 0 ? colIdx : rowVals.length;
             const type = cell.getAttribute('t');
             const vNode = cell.getElementsByTagName('v')[0];
             const isNode = cell.getElementsByTagName('is')[0];
-            let val = vNode ? vNode.textContent || '' : isNode ? isNode.textContent || '' : '';
+            let val = isNode ? (isNode.textContent || '') : (vNode ? (vNode.textContent || '') : '');
             if (type === 's') {
               const idx = parseInt(val, 10);
               val = sharedStrings[idx] !== undefined ? sharedStrings[idx] : val;
+            } else if (type === 'b') {
+              val = val === '1' ? 'TRUE' : 'FALSE';
             }
-            rowVals.push(val);
+            while (rowVals.length < targetIdx) rowVals.push('');
+            rowVals[targetIdx] = val;
           }
           if (rowVals.some(v => v !== '')) rows.push(rowVals);
         }
+        sheets.push({
+          name: sheetNames[sIdx] || `Sheet ${sIdx + 1}`,
+          rows
+        });
+      }
+
+      if (sheets.length > 0) {
+        const firstRows = sheets[0].rows || [];
         return {
-          rows,
-          csvText: rowsToCsv(rows)
+          rows: firstRows,
+          sheets,
+          csvText: rowsToCsv(firstRows)
+        };
+      }
+    } catch {}
+  }
+
+  if (ext === 'ods') {
+    try {
+      const JSZip = await loadJSZip();
+      const zip = await JSZip.loadAsync(blob);
+      const contentFile = zip.file('content.xml');
+      if (contentFile) {
+        const xmlStr = await contentFile.async('string');
+        const doc = new DOMParser().parseFromString(xmlStr, 'application/xml');
+        const tableNodes = doc.getElementsByTagName('table:table');
+        const sheets = [];
+        for (let t = 0; t < tableNodes.length; t++) {
+          const tNode = tableNodes[t];
+          const name = tNode.getAttribute('table:name') || `Sheet ${t + 1}`;
+          const rowNodes = tNode.getElementsByTagName('table:table-row');
+          const rows = [];
+          for (let r = 0; r < rowNodes.length && rows.length < 500; r++) {
+            const cellNodes = rowNodes[r].getElementsByTagName('table:table-cell');
+            const rowVals = [];
+            for (let c = 0; c < cellNodes.length && rowVals.length < 60; c++) {
+              const cell = cellNodes[c];
+              const repeat = Math.min(20, parseInt(cell.getAttribute('table:number-columns-repeated') || '1', 10));
+              const txt = (cell.textContent || '').trim();
+              for (let k = 0; k < repeat; k++) {
+                rowVals.push(txt);
+              }
+            }
+            while (rowVals.length > 0 && rowVals[rowVals.length - 1] === '') rowVals.pop();
+            if (rowVals.length > 0) rows.push(rowVals);
+          }
+          sheets.push({ name, rows });
+        }
+        if (sheets.length > 0) {
+          return {
+            rows: sheets[0].rows || [],
+            sheets,
+            csvText: rowsToCsv(sheets[0].rows || [])
+          };
+        }
+      }
+    } catch {}
+  }
+
+  // Handle binary OLE2 .xls spreadsheets safely without showing raw binary garbage
+  if (ext === 'xls') {
+    try {
+      const buf = await blob.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      if (bytes.length > 4 && bytes[0] === 0xd0 && bytes[1] === 0xcf) {
+        const textRuns = [];
+        let curr = '';
+        for (let i = 0; i < bytes.length; i++) {
+          const b = bytes[i];
+          if (b >= 32 && b <= 126) {
+            curr += String.fromCharCode(b);
+          } else {
+            if (curr.trim().length >= 3 && !/^(Root Entry|Workbook|SummaryInformation|DocumentSummaryInformation|Microsoft|Calibri|Arial)/i.test(curr.trim())) {
+              textRuns.push([curr.trim()]);
+            }
+            curr = '';
+          }
+        }
+        const safeRows = textRuns.length > 0 ? [['Extracted Cell Values (.xls)'], ...textRuns.slice(0, 300)] : [['Legacy .xls Binary Workbook'], ['No inline printable cells extracted']];
+        return {
+          rows: safeRows,
+          sheets: [{ name: 'Workbook Data', rows: safeRows }],
+          csvText: rowsToCsv(safeRows)
         };
       }
     } catch {}
@@ -436,8 +636,213 @@ export async function parseSpreadsheetBlob(blob, ext) {
   const rows = parseCsvToRows(text, delimiter);
   return {
     rows,
+    sheets: [{ name: ext === 'tsv' ? 'TSV Data' : 'Sheet 1', rows }],
     csvText: text
   };
+}
+
+/**
+ * 4b. Parse PowerPoint (.pptx / .odp / .ppt) into structured slide decks
+ */
+export async function parsePptxBlob(blob, ext = 'pptx') {
+  try {
+    if (ext === 'pptx') {
+      const JSZip = await loadJSZip();
+      const zip = await JSZip.loadAsync(blob);
+      const slideFiles = Object.values(zip.files)
+        .filter(f => !f.dir && /^ppt\/slides\/slide\d+\.xml$/i.test(f.name))
+        .sort((a, b) => {
+          const na = parseInt(a.name.match(/\d+/)?.[0] || '0', 10);
+          const nb = parseInt(b.name.match(/\d+/)?.[0] || '0', 10);
+          return na - nb;
+        });
+
+      const slides = [];
+      for (let i = 0; i < slideFiles.length; i++) {
+        const sf = slideFiles[i];
+        const slideNum = parseInt(sf.name.match(/\d+/)?.[0] || String(i + 1), 10);
+        const xmlStr = await sf.async('string');
+        const doc = new DOMParser().parseFromString(xmlStr, 'application/xml');
+
+        const paragraphs = [];
+        const pNodes = doc.getElementsByTagName('a:p');
+        for (let p = 0; p < pNodes.length; p++) {
+          const tNodes = pNodes[p].getElementsByTagName('a:t');
+          let line = '';
+          for (let t = 0; t < tNodes.length; t++) {
+            line += tNodes[t].textContent || '';
+          }
+          const clean = line.trim();
+          if (clean && !paragraphs.includes(clean)) {
+            paragraphs.push(clean);
+          }
+        }
+
+        // Slide tables
+        const tables = [];
+        const tblNodes = doc.getElementsByTagName('a:tbl');
+        for (let tb = 0; tb < tblNodes.length; tb++) {
+          const trNodes = tblNodes[tb].getElementsByTagName('a:tr');
+          const rows = [];
+          for (let r = 0; r < trNodes.length; r++) {
+            const tcNodes = trNodes[r].getElementsByTagName('a:tc');
+            const row = [];
+            for (let c = 0; c < tcNodes.length; c++) {
+              row.push((tcNodes[c].textContent || '').trim());
+            }
+            if (row.some(Boolean)) rows.push(row);
+          }
+          if (rows.length > 0) tables.push(rows);
+        }
+
+        // Slide embedded images via _rels
+        const images = [];
+        const relsPath = `ppt/slides/_rels/slide${slideNum}.xml.rels`;
+        const relsFile = zip.file(relsPath);
+        if (relsFile) {
+          try {
+            const relStr = await relsFile.async('string');
+            const relDoc = new DOMParser().parseFromString(relStr, 'application/xml');
+            const rels = relDoc.getElementsByTagName('Relationship');
+            for (let r = 0; r < rels.length && images.length < 4; r++) {
+              const target = rels[r].getAttribute('Target') || '';
+              const resolved = target.startsWith('../')
+                ? `ppt/${target.slice(3)}`
+                : target.replace(/^\/+/, '');
+              const entry = zip.file(resolved);
+              if (entry && /\.(png|jpe?g|gif|webp)$/i.test(resolved)) {
+                const imgExt = resolved.split('.').pop().toLowerCase();
+                const imgMime = imgExt === 'jpg' ? 'image/jpeg' : `image/${imgExt}`;
+                const b64 = await entry.async('base64');
+                images.push(`data:${imgMime};base64,${b64}`);
+              }
+            }
+          } catch {}
+        }
+
+        const title = paragraphs[0] || `Slide ${slideNum}`;
+        const bullets = paragraphs.slice(1);
+        slides.push({ number: slideNum, title, bullets, tables, images });
+      }
+
+      const plainText = slides
+        .map(s => `Slide ${s.number}: ${s.title}\n${s.bullets.map(b => `• ${b}`).join('\n')}`)
+        .join('\n\n');
+      return { slides, text: plainText };
+    }
+
+    if (ext === 'odp') {
+      const JSZip = await loadJSZip();
+      const zip = await JSZip.loadAsync(blob);
+      const contentFile = zip.file('content.xml');
+      if (contentFile) {
+        const xmlStr = await contentFile.async('string');
+        const doc = new DOMParser().parseFromString(xmlStr, 'application/xml');
+        const pageNodes = doc.getElementsByTagName('draw:page');
+        const slides = [];
+        for (let i = 0; i < pageNodes.length; i++) {
+          const pNodes = pageNodes[i].getElementsByTagName('text:p');
+          const lines = [];
+          for (let j = 0; j < pNodes.length; j++) {
+            const txt = (pNodes[j].textContent || '').trim();
+            if (txt) lines.push(txt);
+          }
+          slides.push({
+            number: i + 1,
+            title: lines[0] || `Slide ${i + 1}`,
+            bullets: lines.slice(1),
+            tables: [],
+            images: []
+          });
+        }
+        return {
+          slides,
+          text: slides.map(s => `Slide ${s.number}: ${s.title}\n${s.bullets.join('\n')}`).join('\n\n')
+        };
+      }
+    }
+
+    // Legacy .ppt binary fallback
+    const legacy = await parseLegacyWordBlob(blob, 'doc');
+    const chunks = (legacy.text || '').split('\n\n').filter(Boolean);
+    return {
+      slides: [{
+        number: 1,
+        title: 'Legacy PowerPoint (.ppt)',
+        bullets: chunks.slice(0, 20),
+        tables: [],
+        images: []
+      }],
+      text: legacy.text || ''
+    };
+  } catch {
+    return { slides: [], text: '' };
+  }
+}
+
+/**
+ * 4c. Parse ZIP archive entries for interactive archive preview
+ */
+export async function parseZipArchiveBlob(blob) {
+  try {
+    const JSZip = await loadJSZip();
+    const zip = await JSZip.loadAsync(blob);
+    const entries = Object.values(zip.files).map(entry => ({
+      path: entry.name,
+      name: entry.name.replace(/\/$/, '').split('/').pop() || entry.name,
+      dir: Boolean(entry.dir),
+      uncompressedSize: entry._data?.uncompressedSize ?? 0,
+      compressedSize: entry._data?.compressedSize ?? 0,
+      date: entry.date ? entry.date.toISOString() : null
+    }));
+
+    entries.sort((a, b) => {
+      if (a.dir !== b.dir) return a.dir ? -1 : 1;
+      return a.path.localeCompare(b.path);
+    });
+
+    const filesOnly = entries.filter(e => !e.dir);
+    const foldersOnly = entries.filter(e => e.dir);
+    const totalUncompressedBytes = filesOnly.reduce((sum, e) => sum + (e.uncompressedSize || 0), 0);
+
+    return {
+      entries,
+      fileCount: filesOnly.length,
+      folderCount: foldersOnly.length,
+      totalUncompressedBytes
+    };
+  } catch {
+    return { entries: [], fileCount: 0, folderCount: 0, totalUncompressedBytes: 0 };
+  }
+}
+
+/**
+ * 4d. Inspect binary file magic bytes so non-text formats (.exe, .rar, .7z, .idm, etc.) preview cleanly
+ */
+export async function inspectBinaryBlob(blob, fileName = '') {
+  const ext = (fileName.split('.').pop() || '').toLowerCase();
+  let signatureHex = '';
+  let detectedFormat = ext ? `${ext.toUpperCase()} Binary File` : 'Binary File';
+
+  try {
+    const headerBuf = await blob.slice(0, 16).arrayBuffer();
+    const bytes = new Uint8Array(headerBuf);
+    signatureHex = Array.from(bytes.slice(0, 8))
+      .map(b => b.toString(16).toUpperCase().padStart(2, '0'))
+      .join(' ');
+
+    if (bytes[0] === 0x4d && bytes[1] === 0x5a) detectedFormat = 'Windows Executable (PE / .EXE / .DLL)';
+    else if (bytes[0] === 0x52 && bytes[1] === 0x61 && bytes[2] === 0x72 && bytes[3] === 0x21 && bytes[6] === 0x01) detectedFormat = 'RAR5 Compressed Archive';
+    else if (bytes[0] === 0x52 && bytes[1] === 0x61 && bytes[2] === 0x72 && bytes[3] === 0x21) detectedFormat = 'RAR Compressed Archive';
+    else if (bytes[0] === 0x37 && bytes[1] === 0x7a && bytes[2] === 0xbc && bytes[3] === 0xaf) detectedFormat = '7-Zip Archive (.7z)';
+    else if (bytes[0] === 0x1f && bytes[1] === 0x8b) detectedFormat = 'GZIP Compressed Archive';
+    else if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) detectedFormat = 'ZIP / OpenXML Package';
+    else if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) detectedFormat = 'Microsoft OLE2 Compound Binary';
+    else if (bytes[0] === 0x53 && bytes[1] === 0x51 && bytes[2] === 0x4c && bytes[3] === 0x69) detectedFormat = 'SQLite 3 Database';
+    else if (ext === 'idm') detectedFormat = 'Internet Download Manager Part Data (.idm)';
+  } catch {}
+
+  return { signatureHex, detectedFormat };
 }
 
 export function parseCsvToRows(csvText, delimiter = ',') {

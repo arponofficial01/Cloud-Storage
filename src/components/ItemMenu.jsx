@@ -28,7 +28,8 @@ export function ItemMenu({
   onDownload,
   onPreview,
   onShare,
-  onOpenFolder
+  onOpenFolder,
+  flipUp = false
 }) {
   const {
     moveToTrash,
@@ -49,7 +50,8 @@ export function ItemMenu({
   const handleToggleEncryption = async () => {
     onClose();
     try {
-      const secretKey = user?.pin || user?.id || user?.email || 'storagebank-zero-trust-key';
+      // Derive stable per-account key so changing a 4-digit PIN never permanently bricks encrypted files
+      const stableSecret = user?.id || user?.email || 'storagebank-zero-trust-key';
       let blob = item.blob;
       if (!(blob instanceof Blob) && typeof ensureFileBlob === 'function') {
         blob = await ensureFileBlob(item);
@@ -62,7 +64,16 @@ export function ItemMenu({
       if (isEncryptedFile) {
         const origMime = item.originalMime || 'application/octet-stream';
         const origName = item.originalName || item.name.replace(/\.sbank\.enc$/i, '');
-        const decryptedBlob = await decryptBlobAes256(blob, secretKey, origMime);
+        let decryptedBlob = null;
+        try {
+          decryptedBlob = await decryptBlobAes256(blob, stableSecret, origMime);
+        } catch (primaryErr) {
+          if (user?.pin) {
+            decryptedBlob = await decryptBlobAes256(blob, user.pin, origMime);
+          } else {
+            throw primaryErr;
+          }
+        }
         await replaceFile(item.id, decryptedBlob, {
           name: origName,
           type: origMime,
@@ -71,7 +82,7 @@ export function ItemMenu({
         recordSecurityEvent('AES-256 File Decrypted', `Decrypted "${origName}" in vault`, 'success');
         addToast(`Decrypted "${origName}" (AES-256-GCM)`, 'success');
       } else {
-        const encryptedBlob = await encryptBlobAes256(blob, secretKey);
+        const encryptedBlob = await encryptBlobAes256(blob, stableSecret);
         const encName = item.name.endsWith('.sbank.enc') ? item.name : `${item.name}.sbank.enc`;
         await replaceFile(item.id, encryptedBlob, {
           name: encName,
@@ -135,9 +146,8 @@ export function ItemMenu({
         onClick={(e) => e.stopPropagation()}
         style={{
           position: 'absolute',
-          top: '100%',
+          ...(flipUp ? { bottom: '100%', marginBottom: '4px' } : { top: '100%', marginTop: '4px' }),
           right: '0',
-          marginTop: '4px',
           width: '180px',
           background: 'var(--bg-modal)',
           border: '1px solid var(--border-subtle)',

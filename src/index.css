@@ -292,6 +292,12 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.2);
 }
+[data-theme='light'] ::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.16);
+}
+[data-theme='light'] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.28);
+}
 
 .badge {
   display: inline-flex;
@@ -345,6 +351,7 @@ body {
 .toast-success { border-left: 4px solid var(--accent-emerald); }
 .toast-error { border-left: 4px solid var(--accent-rose); }
 .toast-info { border-left: 4px solid var(--accent-primary); }
+.toast-warning { border-left: 4px solid var(--accent-amber); }
 
 /* Responsive Vault File Grid */
 .vault-file-grid {
@@ -384,11 +391,16 @@ body {
     gap: 10px !important;
   }
 
-  /* Clean Mobile Modals above Bottom Navigation Bar */
+  /* Clean Mobile Modals centered cleanly while Preview Lightbox remains Fullscreen */
   .modal-overlay {
-    padding: 10px !important;
+    padding: 12px !important;
     z-index: 2400 !important;
-    align-items: flex-end !important;
+    align-items: center !important;
+  }
+
+  .modal-overlay:has(.preview-modal-shell) {
+    padding: 0 !important;
+    align-items: stretch !important;
   }
 
   .modal-content {
@@ -432,9 +444,10 @@ body {
   display: inline-flex;
 }
 
-/* Mobile Bottom Bar & Mobile Category Strip (hidden on desktop) */
+/* Mobile Bottom Bar, Mobile Category Strip & Mobile Only Notices (hidden on desktop) */
 .mobile-bottom-bar,
 .mobile-category-strip,
+.mobile-only-notice,
 .vault-item-menu-backdrop,
 .vault-item-menu-title {
   display: none;
@@ -623,9 +636,9 @@ tbody tr:hover {
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 
-  /* Responsive Split Editors & Preview Modals on Mobile */
-  .modal-overlay {
-    padding: 0 !important;
+  /* Mobile-only notice banner (e.g. Auth Desktop Recommendation) */
+  .mobile-only-notice {
+    display: flex !important;
   }
 
   .batch-action-bar {
@@ -637,8 +650,20 @@ tbody tr:hover {
 
   .media-player-bar {
     bottom: 70px !important;
-    width: calc(100vw - 24px) !important;
+    width: calc(100vw - 20px) !important;
     max-width: 440px !important;
+    padding: 8px 10px !important;
+    gap: 8px !important;
+  }
+
+  .media-player-track {
+    min-width: 0 !important;
+    max-width: 112px !important;
+  }
+
+  .media-player-visualizer,
+  .media-player-volume {
+    display: none !important;
   }
 
   main {

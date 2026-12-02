@@ -1,10 +1,15 @@
-import React, { useState, useEffect, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { useStorage } from '../context/StorageContext';
+import { formatBytes } from '../utils/planQuotas';
 import {
   getDocumentKind,
+  loadPdfJs,
   parseDocxBlob,
   parseLegacyWordBlob,
-  parseSpreadsheetBlob
+  parseSpreadsheetBlob,
+  parsePptxBlob,
+  parseZipArchiveBlob,
+  inspectBinaryBlob
 } from '../utils/documentParser';
 
 const MediaEditorModal = lazy(() => import('./MediaEditorModal').then(m => ({ default: m.MediaEditorModal })));
@@ -28,8 +33,265 @@ import {
   Table,
   Loader2,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  ZoomIn,
+  ZoomOut,
+  Presentation,
+  Archive,
+  Folder,
+  FolderOutput,
+  File,
+  ShieldCheck
 } from 'lucide-react';
+
+/**
+ * Universal HiDPI Canvas PDF Viewer powered by pdfjs-dist (works seamlessly on Desktop & Mobile!)
+ */
+export function PdfCanvasViewer({ blob, fileName, objectUrl, onOpenTab, onDownload }) {
+  const [pdfDoc, setPdfDoc] = useState(null);
+  const [numPages, setNumPages] = useState(0);
+  const [visibleLimit, setVisibleLimit] = useState(20);
+  const [zoom, setZoom] = useState(1.15);
+  const [loading, setLoading] = useState(true);
+  const [pdfError, setPdfError] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    let loadedDoc = null;
+
+    if (!(blob instanceof Blob)) {
+      setPdfDoc(null);
+      setNumPages(0);
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    setPdfError(false);
+    setVisibleLimit(20);
+
+    (async () => {
+      try {
+        const pdfjsLib = await loadPdfJs();
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        if (cancelled) return;
+        const task = pdfjsLib.getDocument({ data: bytes });
+        loadedDoc = await task.promise;
+        if (cancelled) {
+          loadedDoc.destroy().catch(() => {});
+          return;
+        }
+        setPdfDoc(loadedDoc);
+        setNumPages(loadedDoc.numPages || 1);
+      } catch {
+        if (!cancelled) setPdfError(true);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (loadedDoc && typeof loadedDoc.destroy === 'function') {
+        loadedDoc.destroy().catch(() => {});
+      }
+    };
+  }, [blob]);
+
+  if (loading) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '10px', width: '100%', height: '100%', color: 'var(--text-muted)' }}>
+        <Loader2 size={28} className="spin" color="var(--accent-primary)" />
+        <span style={{ fontSize: '0.82rem' }}>Rendering PDF pages...</span>
+      </div>
+    );
+  }
+
+  if (pdfError || !pdfDoc) {
+    if (objectUrl) {
+      return (
+        <iframe
+          src={objectUrl}
+          title={fileName}
+          style={{ width: '100%', height: '100%', border: 'none', background: '#ffffff' }}
+        />
+      );
+    }
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '12px', padding: '32px', textAlign: 'center', color: 'var(--text-muted)' }}>
+        <FileText size={36} color="#ef4444" />
+        <div style={{ fontSize: '0.88rem', color: 'var(--text-primary)', fontWeight: 600 }}>Unable to render PDF inline</div>
+        {onDownload && (
+          <button className="btn btn-primary" onClick={onDownload} style={{ fontSize: '0.8rem' }}>
+            <Download size={14} /> Download PDF
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  const pagesToRender = Math.min(numPages, visibleLimit);
+
+  return (
+    <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', background: '#14151a' }}>
+      {/* PDF Toolbar */}
+      <div style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '10px',
+        padding: '8px 14px',
+        background: 'var(--bg-surface)',
+        borderBottom: '1px solid var(--border-subtle)',
+        flexWrap: 'wrap',
+        flexShrink: 0
+      }}>
+        <span style={{ fontSize: '0.76rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+          {numPages} page{numPages !== 1 ? 's' : ''}
+        </span>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setZoom(z => Math.max(0.6, +(z - 0.15).toFixed(2)))}
+            title="Zoom Out"
+            style={{ height: '28px', width: '28px', padding: 0, borderRadius: '6px' }}
+          >
+            <ZoomOut size={13} />
+          </button>
+          <span style={{ fontSize: '0.74rem', fontWeight: 600, minWidth: '44px', textAlign: 'center', color: 'var(--text-primary)' }}>
+            {Math.round(zoom * 100)}%
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setZoom(z => Math.min(2.2, +(z + 0.15).toFixed(2)))}
+            title="Zoom In"
+            style={{ height: '28px', width: '28px', padding: 0, borderRadius: '6px' }}
+          >
+            <ZoomIn size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => setZoom(1.15)}
+            style={{ height: '28px', padding: '0 8px', fontSize: '0.72rem', borderRadius: '6px' }}
+          >
+            Reset
+          </button>
+          {objectUrl && onOpenTab && (
+            <button
+              type="button"
+              className="btn btn-secondary desktop-only"
+              onClick={onOpenTab}
+              style={{ height: '28px', padding: '0 9px', fontSize: '0.72rem', borderRadius: '6px', gap: '4px' }}
+            >
+              <ExternalLink size={12} /> Native View
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Scrollable Rendered Pages */}
+      <div style={{
+        flex: 1,
+        overflow: 'auto',
+        padding: '18px 12px',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: '14px'
+      }}>
+        {Array.from({ length: pagesToRender }, (_, i) => i + 1).map(pageNo => (
+          <PdfPageCanvas key={pageNo} pdfDoc={pdfDoc} pageNumber={pageNo} zoom={zoom} />
+        ))}
+
+        {numPages > pagesToRender && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setVisibleLimit(l => l + 20)}
+            style={{ fontSize: '0.78rem', padding: '8px 18px', borderRadius: '7px' }}
+          >
+            Load More Pages ({numPages - pagesToRender} remaining)
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PdfPageCanvas({ pdfDoc, pageNumber, zoom }) {
+  const canvasRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let renderTask = null;
+
+    (async () => {
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+        const containerMax = typeof window !== 'undefined' ? Math.min(window.innerWidth - 36, 900) : 820;
+        const baseViewport = page.getViewport({ scale: 1 });
+        const fitScale = baseViewport.width > 0 ? Math.min(zoom, (containerMax / baseViewport.width) * zoom) : zoom;
+        const cssViewport = page.getViewport({ scale: Math.max(0.5, fitScale) });
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const renderViewport = page.getViewport({ scale: Math.max(0.5, fitScale) * dpr });
+
+        const canvas = canvasRef.current;
+        if (!canvas || cancelled) return;
+        canvas.width = Math.floor(renderViewport.width);
+        canvas.height = Math.floor(renderViewport.height);
+        canvas.style.width = `${Math.floor(cssViewport.width)}px`;
+        canvas.style.height = `${Math.floor(cssViewport.height)}px`;
+
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        renderTask = page.render({ canvasContext: ctx, viewport: renderViewport });
+        await renderTask.promise;
+      } catch {
+        // Cancelled or partial render — ignore cleanly
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (renderTask && typeof renderTask.cancel === 'function') {
+        try { renderTask.cancel(); } catch {}
+      }
+    };
+  }, [pdfDoc, pageNumber, zoom]);
+
+  return (
+    <div style={{
+      background: '#ffffff',
+      borderRadius: '6px',
+      boxShadow: '0 8px 28px rgba(0,0,0,0.45)',
+      overflow: 'hidden',
+      position: 'relative',
+      flexShrink: 0
+    }}>
+      <canvas ref={canvasRef} style={{ display: 'block' }} />
+      <div style={{
+        position: 'absolute',
+        bottom: '8px',
+        right: '10px',
+        background: 'rgba(9, 9, 11, 0.72)',
+        color: '#ffffff',
+        fontSize: '0.66rem',
+        fontWeight: 600,
+        padding: '2px 7px',
+        borderRadius: '4px'
+      }}>
+        Page {pageNumber}
+      </div>
+    </div>
+  );
+}
 
 export function FilePreviewModal() {
   const {
@@ -40,6 +302,7 @@ export function FilePreviewModal() {
     downloadFile,
     ensureFileBlob,
     restoreFromTrash,
+    unzipFile,
     displayedFiles
   } = useStorage();
 
@@ -68,21 +331,37 @@ export function FilePreviewModal() {
   const [rotation, setRotation] = useState(0);
   const [showFilterBar, setShowFilterBar] = useState(false);
 
+  const [previewBlob, setPreviewBlob] = useState(null);
   const [objectUrl, setObjectUrl] = useState(null);
   const [textContent, setTextContent] = useState('');
   const [docHtml, setDocHtml] = useState('');
-  const [sheetRows, setSheetRows] = useState([]);
+  const [sheets, setSheets] = useState([]);
+  const [activeSheetIdx, setActiveSheetIdx] = useState(0);
+  const [pptxSlides, setPptxSlides] = useState([]);
+  const [activeSlideIdx, setActiveSlideIdx] = useState(0);
+  const [zipInfo, setZipInfo] = useState(null);
+  const [binaryInfo, setBinaryInfo] = useState(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
+
+  const activePreviewRef = useRef(activePreview);
+  activePreviewRef.current = activePreview;
 
   useEffect(() => {
     let cancelled = false;
     let currentUrl = null;
+    const targetFile = activePreviewRef.current;
 
-    if (!activePreview) {
+    if (!targetFile) {
+      setPreviewBlob(null);
       setObjectUrl(null);
       setTextContent('');
       setDocHtml('');
-      setSheetRows([]);
+      setSheets([]);
+      setActiveSheetIdx(0);
+      setPptxSlides([]);
+      setActiveSlideIdx(0);
+      setZipInfo(null);
+      setBinaryInfo(null);
       setBrightness(100);
       setContrast(100);
       setRotation(0);
@@ -93,28 +372,35 @@ export function FilePreviewModal() {
 
     const loadPreviewData = async () => {
       setLoadingPreview(true);
+      setPreviewBlob(null);
+      setObjectUrl(null);
       setDocHtml('');
-      setSheetRows([]);
+      setSheets([]);
+      setActiveSheetIdx(0);
+      setPptxSlides([]);
+      setActiveSlideIdx(0);
+      setZipInfo(null);
+      setBinaryInfo(null);
       setTextContent('');
 
-      let blob = activePreview.blob;
+      let blob = targetFile.blob;
       if (!(blob instanceof Blob) && typeof ensureFileBlob === 'function') {
-        blob = await ensureFileBlob(activePreview);
+        blob = await ensureFileBlob(targetFile);
       }
 
       if (cancelled) return;
 
-      const kind = getDocumentKind(activePreview);
-      const ext = (activePreview.name?.split('.').pop() || '').toLowerCase();
+      const kind = getDocumentKind(targetFile);
+      const ext = (targetFile.name?.split('.').pop() || '').toLowerCase();
 
       if (blob instanceof Blob) {
-        // Ensure PDF blobs explicitly carry application/pdf mime so browser iframe viewer renders
         const effectiveBlob =
           kind === 'pdf' && blob.type !== 'application/pdf'
             ? new Blob([blob], { type: 'application/pdf' })
             : blob;
 
         currentUrl = URL.createObjectURL(effectiveBlob);
+        setPreviewBlob(effectiveBlob);
         setObjectUrl(currentUrl);
 
         if (kind === 'docx') {
@@ -132,17 +418,38 @@ export function FilePreviewModal() {
         } else if (kind === 'xlsx' || kind === 'csv') {
           const parsed = await parseSpreadsheetBlob(blob, ext);
           if (!cancelled) {
-            setSheetRows(parsed.rows || []);
+            const parsedSheets = Array.isArray(parsed.sheets) && parsed.sheets.length > 0
+              ? parsed.sheets
+              : [{ name: 'Sheet 1', rows: parsed.rows || [] }];
+            setSheets(parsedSheets);
+            setActiveSheetIdx(0);
             setTextContent(parsed.csvText || '');
+          }
+        } else if (kind === 'pptx') {
+          const parsed = await parsePptxBlob(blob, ext);
+          if (!cancelled) {
+            setPptxSlides(parsed.slides || []);
+            setActiveSlideIdx(0);
+            setTextContent(parsed.text || '');
+          }
+        } else if (kind === 'archive') {
+          const parsed = await parseZipArchiveBlob(blob);
+          if (!cancelled) {
+            setZipInfo(parsed);
+          }
+        } else if (kind === 'binary' || (kind === 'other' && !['image', 'video', 'audio'].includes(targetFile.category))) {
+          const inspected = await inspectBinaryBlob(blob, targetFile.name);
+          if (!cancelled) {
+            setBinaryInfo(inspected);
           }
         } else if (['markdown', 'html', 'json', 'code', 'text'].includes(kind)) {
           try {
-            const txt = await blob.text();
+            const txt = await blob.slice(0, 2 * 1024 * 1024).text();
             if (!cancelled) setTextContent(txt);
           } catch {}
         }
-      } else if (typeof activePreview.content === 'string') {
-        setTextContent(activePreview.content);
+      } else if (typeof targetFile.content === 'string') {
+        setTextContent(targetFile.content);
       }
 
       if (!cancelled) setLoadingPreview(false);
@@ -154,7 +461,7 @@ export function FilePreviewModal() {
       cancelled = true;
       if (currentUrl) URL.revokeObjectURL(currentUrl);
     };
-  }, [activePreview, ensureFileBlob]);
+  }, [activePreview?.id, ensureFileBlob]);
 
   // Keyboard Navigation (ArrowLeft / ArrowRight / Escape)
   useEffect(() => {
@@ -179,15 +486,21 @@ export function FilePreviewModal() {
   if (!activePreview) return null;
 
   const kind = getDocumentKind(activePreview);
-  const isPdf = kind === 'pdf';
-  const isWord = kind === 'docx' || kind === 'legacy-word';
-  const isSheet = kind === 'xlsx' || kind === 'csv';
-  const isMarkdown = kind === 'markdown';
-  const isHtml = kind === 'html';
-  const isEditableDoc = ['pdf', 'docx', 'legacy-word', 'xlsx', 'csv', 'markdown', 'html', 'json', 'code', 'text'].includes(kind);
-  const isEditableMedia =
-    activePreview.category === 'image' ||
-    activePreview.category === 'video';
+  const isMedia = activePreview.category === 'image' || activePreview.category === 'video' || activePreview.category === 'audio';
+  const isPdf = !isMedia && kind === 'pdf';
+  const isWord = !isMedia && (kind === 'docx' || kind === 'legacy-word');
+  const isSheet = !isMedia && (kind === 'xlsx' || kind === 'csv');
+  const isPptx = !isMedia && kind === 'pptx';
+  const isArchive = !isMedia && kind === 'archive';
+  const isBinaryOrOther = !isMedia && (kind === 'binary' || kind === 'other');
+  const isMarkdown = !isMedia && kind === 'markdown';
+  const isHtml = !isMedia && kind === 'html';
+  const isEditableDoc = !isMedia && ['pdf', 'docx', 'legacy-word', 'xlsx', 'csv', 'markdown', 'html', 'json', 'code', 'text'].includes(kind);
+  const isEditableMedia = activePreview.category === 'image' || activePreview.category === 'video';
+  const isMediaLightbox = activePreview.category === 'image' || activePreview.category === 'video';
+
+  const currentSheetRows = sheets[activeSheetIdx]?.rows || [];
+  const currentSlide = pptxSlides[activeSlideIdx] || null;
 
   const handleDownload = () => {
     if (downloadFile) {
@@ -268,18 +581,45 @@ export function FilePreviewModal() {
             flexWrap: 'wrap'
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 200px' }}>
+            {/* Compact Header Prev/Next Buttons for Documents (never overlap content!) */}
+            {!isMediaLightbox && (hasPrev || hasNext) && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '2px', flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  disabled={!hasPrev}
+                  onClick={handlePrev}
+                  title="Previous File"
+                  style={{ height: '26px', width: '26px', padding: 0, opacity: hasPrev ? 1 : 0.35 }}
+                >
+                  <ChevronLeft size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  disabled={!hasNext}
+                  onClick={handleNext}
+                  title="Next File"
+                  style={{ height: '26px', width: '26px', padding: 0, opacity: hasNext ? 1 : 0.35 }}
+                >
+                  <ChevronRight size={15} />
+                </button>
+              </div>
+            )}
+
             <span style={{
               fontSize: '0.68rem',
               fontWeight: 700,
               textTransform: 'uppercase',
-              color: isPdf ? '#ef4444' : isWord ? '#3b82f6' : isSheet ? '#10b981' : 'var(--accent-primary)',
+              color: isPdf ? '#ef4444' : isWord ? '#3b82f6' : isSheet ? '#10b981' : isPptx ? '#f97316' : 'var(--accent-primary)',
               background: 'var(--bg-input)',
               padding: '2px 7px',
               borderRadius: '4px',
-              border: '1px solid var(--border-subtle)'
+              border: '1px solid var(--border-subtle)',
+              flexShrink: 0
             }}>
-              {kind.toUpperCase()}
+              {isMedia ? activePreview.category.toUpperCase() : kind.toUpperCase()}
             </span>
             <h3 style={{
               fontSize: '0.88rem',
@@ -300,7 +640,8 @@ export function FilePreviewModal() {
                 borderRadius: '4px',
                 background: 'rgba(244, 63, 94, 0.14)',
                 color: 'var(--accent-rose)',
-                border: '1px solid rgba(244, 63, 94, 0.3)'
+                border: '1px solid rgba(244, 63, 94, 0.3)',
+                flexShrink: 0
               }}>
                 In Trash
               </span>
@@ -341,7 +682,7 @@ export function FilePreviewModal() {
               <RefreshCw size={14} color="var(--text-secondary)" />
             </button>
 
-            {(activePreview.category === 'image' || activePreview.category === 'video') && (
+            {isMediaLightbox && (
               <button
                 className="btn btn-ghost btn-icon"
                 onClick={() => setShowFilterBar(prev => !prev)}
@@ -418,7 +759,7 @@ export function FilePreviewModal() {
         </div>
 
         {/* Filter Adjustment Bar */}
-        {showFilterBar && (activePreview.category === 'image' || activePreview.category === 'video') && (
+        {showFilterBar && isMediaLightbox && (
           <div style={{
             display: 'flex',
             alignItems: 'center',
@@ -470,15 +811,15 @@ export function FilePreviewModal() {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            padding: (activePreview.category === 'image' || activePreview.category === 'video' || isPdf) ? '0' : '16px',
-            background: (activePreview.category === 'image' || activePreview.category === 'video') ? '#090a0f' : 'var(--bg-secondary)',
+            padding: (isMediaLightbox || isPdf) ? '0' : '16px',
+            background: isMediaLightbox ? '#090a0f' : 'var(--bg-secondary)',
             overflow: 'auto',
             minHeight: 0,
             position: 'relative'
           }}
         >
-          {/* Previous File Floating Button */}
-          {hasPrev && (
+          {/* Floating Arrows strictly for full-bleed Image/Video Lightboxes */}
+          {isMediaLightbox && hasPrev && (
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); handlePrev(); }}
@@ -506,8 +847,7 @@ export function FilePreviewModal() {
             </button>
           )}
 
-          {/* Next File Floating Button */}
-          {hasNext && (
+          {isMediaLightbox && hasNext && (
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); handleNext(); }}
@@ -534,21 +874,14 @@ export function FilePreviewModal() {
               <ChevronRight size={18} />
             </button>
           )}
+
           {loadingPreview ? (
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px', color: 'var(--text-muted)' }}>
               <Loader2 size={28} className="spin" color="var(--accent-primary)" />
-              <span style={{ fontSize: '0.82rem' }}>Loading preview...</span>
+              <span style={{ fontSize: '0.82rem' }}>Fetching cloud preview...</span>
             </div>
           ) : activePreview.category === 'image' && objectUrl ? (
-            <div style={{
-              width: '100%',
-              height: '100%',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: '0',
-              overflow: 'hidden'
-            }}>
+            <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden' }}>
               <img
                 src={objectUrl}
                 alt={activePreview.name}
@@ -567,16 +900,7 @@ export function FilePreviewModal() {
               />
             </div>
           ) : activePreview.category === 'video' && objectUrl ? (
-            <div style={{
-              width: '100%',
-              height: '100%',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: '0',
-              overflow: 'hidden',
-              background: '#090a0f'
-            }}>
+            <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', background: '#090a0f' }}>
               <video
                 src={objectUrl}
                 controls
@@ -599,18 +923,15 @@ export function FilePreviewModal() {
             </div>
           ) : activePreview.category === 'audio' && objectUrl ? (
             <div style={{ textAlign: 'center', padding: '30px' }}>
-              <audio src={objectUrl} controls autoPlay style={{ width: '320px' }} />
+              <audio src={objectUrl} controls autoPlay style={{ width: '320px', maxWidth: '100%' }} />
             </div>
-          ) : isPdf && objectUrl ? (
-            <iframe
-              src={objectUrl}
-              title={activePreview.name}
-              style={{
-                width: '100%',
-                height: '100%',
-                border: 'none',
-                background: '#ffffff'
-              }}
+          ) : isPdf && (previewBlob || objectUrl) ? (
+            <PdfCanvasViewer
+              blob={previewBlob}
+              fileName={activePreview.name}
+              objectUrl={objectUrl}
+              onOpenTab={handleOpenInNewTab}
+              onDownload={handleDownload}
             />
           ) : isWord ? (
             /* Word Document (.docx / .doc / .rtf / .odt) Formatted Paper Sheet View */
@@ -620,7 +941,7 @@ export function FilePreviewModal() {
               overflowY: 'auto',
               display: 'flex',
               justifyContent: 'center',
-              padding: '16px'
+              padding: '12px'
             }}>
               <div style={{
                 width: '100%',
@@ -629,7 +950,7 @@ export function FilePreviewModal() {
                 background: 'var(--bg-surface)',
                 border: '1px solid var(--border-subtle)',
                 borderRadius: '8px',
-                padding: '36px 44px',
+                padding: '32px 38px',
                 color: 'var(--text-primary)',
                 boxShadow: '0 8px 24px rgba(0, 0, 0, 0.25)',
                 height: 'fit-content'
@@ -640,7 +961,9 @@ export function FilePreviewModal() {
                   justifyContent: 'space-between',
                   paddingBottom: '14px',
                   marginBottom: '20px',
-                  borderBottom: '1px solid var(--border-subtle)'
+                  borderBottom: '1px solid var(--border-subtle)',
+                  flexWrap: 'wrap',
+                  gap: '8px'
                 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <FileText size={16} color="#3b82f6" />
@@ -660,17 +983,17 @@ export function FilePreviewModal() {
                 <div
                   style={{ fontSize: '0.94rem', lineHeight: 1.7 }}
                   dangerouslySetInnerHTML={{
-                    __html: docHtml || `<p style="color:var(--text-muted)">Empty document. Click "Edit Word Doc" to write content.</p>`
+                    __html: docHtml || `<p style="color:var(--text-muted)">Empty or cloud-pending document. Click "Open in Word Editor" to write content.</p>`
                   }}
                 />
               </div>
             </div>
           ) : isSheet ? (
-            /* Spreadsheet (.xlsx / .xls / .csv / .tsv) Interactive Table Grid */
+            /* Multi-Sheet Spreadsheet (.xlsx / .xls / .ods / .csv / .tsv) Interactive Table Grid */
             <div style={{
               width: '100%',
               height: '100%',
-              overflow: 'auto',
+              overflow: 'hidden',
               background: 'var(--bg-surface)',
               border: '1px solid var(--border-subtle)',
               borderRadius: '8px',
@@ -683,11 +1006,13 @@ export function FilePreviewModal() {
                 justifyContent: 'space-between',
                 padding: '10px 14px',
                 borderBottom: '1px solid var(--border-subtle)',
-                background: 'var(--bg-input)'
+                background: 'var(--bg-input)',
+                flexWrap: 'wrap',
+                gap: '8px'
               }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
                   <Table size={14} color="#10b981" />
-                  <span>Spreadsheet Grid ({sheetRows.length} rows)</span>
+                  <span>Spreadsheet Grid ({currentSheetRows.length} rows)</span>
                 </div>
                 <button
                   className="btn btn-secondary"
@@ -698,13 +1023,48 @@ export function FilePreviewModal() {
                   <span>Edit Cells</span>
                 </button>
               </div>
+
+              {/* Multi-Sheet Switcher Tabs */}
+              {sheets.length > 1 && (
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  padding: '6px 12px',
+                  borderBottom: '1px solid var(--border-subtle)',
+                  background: 'var(--bg-secondary)',
+                  overflowX: 'auto'
+                }}>
+                  {sheets.map((sh, sIdx) => (
+                    <button
+                      key={sIdx}
+                      type="button"
+                      onClick={() => setActiveSheetIdx(sIdx)}
+                      style={{
+                        padding: '4px 10px',
+                        borderRadius: '5px',
+                        fontSize: '0.73rem',
+                        fontWeight: activeSheetIdx === sIdx ? 600 : 500,
+                        border: activeSheetIdx === sIdx ? '1px solid var(--border-strong)' : '1px solid var(--border-subtle)',
+                        background: activeSheetIdx === sIdx ? 'var(--bg-surface-hover)' : 'transparent',
+                        color: activeSheetIdx === sIdx ? 'var(--text-primary)' : 'var(--text-muted)',
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap'
+                      }}
+                    >
+                      {sh.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <div style={{ flex: 1, overflow: 'auto' }}>
-                {sheetRows.length > 0 ? (
+                {currentSheetRows.length > 0 ? (
                   <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem' }}>
                     <thead>
                       <tr style={{ background: 'var(--bg-secondary)', position: 'sticky', top: 0 }}>
                         <th style={{ padding: '8px 10px', border: '1px solid var(--border-subtle)', color: 'var(--text-muted)', width: '42px', textAlign: 'center' }}>#</th>
-                        {sheetRows[0].map((col, cIdx) => (
+                        {currentSheetRows[0].map((col, cIdx) => (
                           <th key={cIdx} style={{ padding: '8px 12px', border: '1px solid var(--border-subtle)', textAlign: 'left', color: 'var(--text-primary)', fontWeight: 600 }}>
                             {col || `Column ${cIdx + 1}`}
                           </th>
@@ -712,12 +1072,12 @@ export function FilePreviewModal() {
                       </tr>
                     </thead>
                     <tbody>
-                      {sheetRows.slice(1).map((row, rIdx) => (
+                      {currentSheetRows.slice(1).map((row, rIdx) => (
                         <tr key={rIdx}>
                           <td style={{ padding: '6px 10px', border: '1px solid var(--border-subtle)', color: 'var(--text-muted)', textAlign: 'center', background: 'var(--bg-input)' }}>
                             {rIdx + 1}
                           </td>
-                          {sheetRows[0].map((_, cIdx) => (
+                          {currentSheetRows[0].map((_, cIdx) => (
                             <td key={cIdx} style={{ padding: '6px 12px', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}>
                               {row[cIdx] ?? ''}
                             </td>
@@ -733,6 +1093,286 @@ export function FilePreviewModal() {
                 )}
               </div>
             </div>
+          ) : isPptx ? (
+            /* PowerPoint Slide Deck (.pptx / .odp / .ppt) Viewer */
+            <div style={{
+              width: '100%',
+              height: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: '8px',
+              overflow: 'hidden'
+            }}>
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '10px 14px',
+                background: 'var(--bg-input)',
+                borderBottom: '1px solid var(--border-subtle)'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  <Presentation size={15} color="#f97316" />
+                  <span>Presentation Deck ({pptxSlides.length} slide{pptxSlides.length !== 1 ? 's' : ''})</span>
+                </div>
+                {pptxSlides.length > 1 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={activeSlideIdx <= 0}
+                      onClick={() => setActiveSlideIdx(i => Math.max(0, i - 1))}
+                      style={{ height: '28px', padding: '0 8px', fontSize: '0.74rem' }}
+                    >
+                      <ChevronLeft size={13} /> Prev
+                    </button>
+                    <span style={{ fontSize: '0.75rem', color: 'var(--text-primary)', fontWeight: 600 }}>
+                      {activeSlideIdx + 1} / {pptxSlides.length}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={activeSlideIdx >= pptxSlides.length - 1}
+                      onClick={() => setActiveSlideIdx(i => Math.min(pptxSlides.length - 1, i + 1))}
+                      style={{ height: '28px', padding: '0 8px', fontSize: '0.74rem' }}
+                    >
+                      Next <ChevronRight size={13} />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div style={{ flex: 1, overflow: 'auto', padding: '20px', display: 'flex', justifyContent: 'center', alignItems: 'flex-start' }}>
+                {currentSlide ? (
+                  <div style={{
+                    width: '100%',
+                    maxWidth: '820px',
+                    minHeight: '420px',
+                    background: 'var(--bg-secondary)',
+                    border: '1px solid var(--border-strong)',
+                    borderRadius: '10px',
+                    padding: '32px 36px',
+                    boxShadow: '0 12px 32px rgba(0, 0, 0, 0.35)'
+                  }}>
+                    <div style={{ fontSize: '0.68rem', fontWeight: 700, color: '#f97316', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '10px' }}>
+                      Slide {currentSlide.number}
+                    </div>
+                    <h2 style={{ fontSize: '1.35rem', fontWeight: 700, color: 'var(--text-primary)', margin: '0 0 18px 0', lineHeight: 1.3 }}>
+                      {currentSlide.title}
+                    </h2>
+                    {currentSlide.bullets?.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '18px' }}>
+                        {currentSlide.bullets.map((b, bIdx) => (
+                          <div key={bIdx} style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', fontSize: '0.94rem', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                            <span style={{ color: '#f97316', fontWeight: 700 }}>&bull;</span>
+                            <span>{b}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {currentSlide.tables?.map((tbl, tIdx) => (
+                      <div key={tIdx} style={{ overflowX: 'auto', marginTop: '14px' }}>
+                        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem' }}>
+                          <tbody>
+                            {tbl.map((r, rIdx) => (
+                              <tr key={rIdx}>
+                                {r.map((cell, cIdx) => (
+                                  <td key={cIdx} style={{ padding: '7px 10px', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}>
+                                    {cell}
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ))}
+                    {currentSlide.images?.length > 0 && (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px', marginTop: '16px' }}>
+                        {currentSlide.images.map((src, imIdx) => (
+                          <img key={imIdx} src={src} alt={`Slide ${currentSlide.number} graphic`} style={{ width: '100%', maxHeight: '240px', objectFit: 'contain', borderRadius: '6px', background: 'var(--bg-input)' }} />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+                    Could not extract slides from this presentation. Use Download above to open locally.
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : isArchive ? (
+            /* ZIP Archive Contents Inspector */
+            <div style={{
+              width: '100%',
+              height: '100%',
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: '8px',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden'
+            }}>
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '12px 16px',
+                background: 'var(--bg-input)',
+                borderBottom: '1px solid var(--border-subtle)',
+                flexWrap: 'wrap',
+                gap: '10px'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                  <Archive size={16} color="#eab308" />
+                  <span>
+                    {zipInfo
+                      ? `${zipInfo.fileCount} file(s), ${zipInfo.folderCount} folder(s) • ${formatBytes(zipInfo.totalUncompressedBytes)} uncompressed`
+                      : 'Archive Package'}
+                  </span>
+                </div>
+                {unzipFile && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      await unzipFile(activePreview);
+                      setActivePreview(null);
+                    }}
+                    style={{ fontSize: '0.76rem', padding: '5px 12px', borderRadius: '6px', gap: '6px' }}
+                  >
+                    <FolderOutput size={13} />
+                    <span>Extract All to Vault</span>
+                  </button>
+                )}
+              </div>
+
+              <div style={{ flex: 1, overflow: 'auto', padding: '12px' }}>
+                {zipInfo && zipInfo.entries.length > 0 ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                    {zipInfo.entries.slice(0, 250).map((entry, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '10px',
+                          padding: '7px 10px',
+                          borderRadius: '6px',
+                          background: 'var(--bg-secondary)',
+                          border: '1px solid var(--border-subtle)',
+                          fontSize: '0.78rem'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                          {entry.dir ? <Folder size={14} color="var(--accent-primary)" /> : <File size={14} color="var(--text-muted)" />}
+                          <span style={{ color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {entry.path}
+                          </span>
+                        </div>
+                        {!entry.dir && (
+                          <span style={{ color: 'var(--text-muted)', fontSize: '0.72rem', flexShrink: 0 }}>
+                            {formatBytes(entry.uncompressedSize)}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ textAlign: 'center', padding: '32px', color: 'var(--text-muted)', fontSize: '0.84rem' }}>
+                    No archive entries could be listed. Click Download to save locally.
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : isBinaryOrOther ? (
+            /* Binary / Non-Text File Inspector Card */
+            <div style={{
+              maxWidth: '480px',
+              width: '100%',
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: '10px',
+              padding: '28px 24px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '16px',
+              textAlign: 'center'
+            }}>
+              <div style={{
+                width: '48px',
+                height: '48px',
+                borderRadius: '10px',
+                background: 'var(--bg-input)',
+                border: '1px solid var(--border-strong)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                margin: '0 auto',
+                color: 'var(--accent-primary)'
+              }}>
+                <ShieldCheck size={22} />
+              </div>
+              <div>
+                <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, color: 'var(--text-primary)', wordBreak: 'break-word' }}>
+                  {activePreview.name}
+                </h4>
+                <p style={{ margin: '6px 0 0 0', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  {binaryInfo?.detectedFormat || 'Binary Package'} &bull; Inline browser text rendering is disabled for binary executables/compressed formats.
+                </p>
+              </div>
+
+              <div style={{
+                background: 'var(--bg-input)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '8px',
+                padding: '12px 14px',
+                textAlign: 'left',
+                fontSize: '0.75rem',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px',
+                color: 'var(--text-secondary)'
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: 'var(--text-muted)' }}>Size</span>
+                  <strong style={{ color: 'var(--text-primary)' }}>{formatBytes(activePreview.size || 0)}</strong>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: 'var(--text-muted)' }}>Detected Format</span>
+                  <strong style={{ color: 'var(--text-primary)' }}>{binaryInfo?.detectedFormat || activePreview.type || 'Binary'}</strong>
+                </div>
+                {binaryInfo?.signatureHex && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span style={{ color: 'var(--text-muted)' }}>Magic Header</span>
+                    <code style={{ fontFamily: 'monospace', color: 'var(--text-primary)' }}>{binaryInfo.signatureHex}</code>
+                  </div>
+                )}
+                {activePreview.sha256 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px' }}>
+                    <span style={{ color: 'var(--text-muted)' }}>SHA-256</span>
+                    <code style={{ fontFamily: 'monospace', color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {activePreview.sha256.slice(0, 18)}...
+                    </code>
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
+                <button type="button" className="btn btn-primary" onClick={handleDownload} style={{ flex: 1, justifyContent: 'center' }}>
+                  <Download size={14} /> Download File
+                </button>
+                {!activePreview.inTrash && (
+                  <button type="button" className="btn btn-secondary" onClick={() => setActiveShare(activePreview)}>
+                    <Share2 size={14} /> Share
+                  </button>
+                )}
+              </div>
+            </div>
           ) : isHtml ? (
             <div style={{
               width: '100%',
@@ -745,6 +1385,7 @@ export function FilePreviewModal() {
               <iframe
                 title={activePreview.name}
                 srcDoc={textContent}
+                sandbox="allow-scripts"
                 style={{ width: '100%', height: '100%', border: 'none' }}
               />
             </div>
@@ -787,7 +1428,7 @@ export function FilePreviewModal() {
               margin: 0,
               whiteSpace: 'pre-wrap'
             }}>
-              {textContent || 'Click "Edit" in the toolbar above to inspect or edit this document.'}
+              {textContent || (objectUrl ? '(Empty text file)' : 'Cloud binary payload unavailable for this record. Try syncing or re-uploading.')}
             </pre>
           )}
         </div>

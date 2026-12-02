@@ -3,6 +3,14 @@ import { useStorage } from '../context/StorageContext';
 import { RenameModal } from './RenameModal';
 import { ItemMenu } from './ItemMenu';
 import { getFileColorStyle } from '../utils/fileTypeStyles';
+import {
+  renderPdfPageToDataUrl,
+  parseDocxBlob,
+  parseLegacyWordBlob,
+  parseSpreadsheetBlob,
+  parsePptxBlob,
+  parseZipArchiveBlob
+} from '../utils/documentParser';
 
 const MediaEditorModal = lazy(() => import('./MediaEditorModal').then(m => ({ default: m.MediaEditorModal })));
 const DocumentEditorModal = lazy(() => import('./DocumentEditorModal').then(m => ({ default: m.DocumentEditorModal })));
@@ -16,8 +24,12 @@ import {
   MoreVertical,
   Play,
   Check,
-  File
+  File,
+  Search
 } from 'lucide-react';
+
+// Lightweight in-memory card preview cache keyed by id:size:updatedAt
+const cardPreviewCache = new Map();
 
 export function FileGrid() {
   const {
@@ -30,7 +42,9 @@ export function FileGrid() {
     setIsUploadOpen,
     setIsNewFolderOpen,
     uploadFiles,
-    downloadFile
+    downloadFile,
+    searchQuery,
+    setSearchQuery
   } = useStorage();
 
   const [visibleCount, setVisibleCount] = useState(60);
@@ -72,6 +86,51 @@ export function FileGrid() {
   };
 
   if (displayedFolders.length === 0 && displayedFiles.length === 0) {
+    if (searchQuery && searchQuery.trim()) {
+      return (
+        <div style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '56px 20px',
+          textAlign: 'center',
+          background: 'var(--bg-surface)',
+          borderRadius: 'var(--radius-lg)',
+          border: '1px solid var(--border-subtle)'
+        }}>
+          <div style={{
+            width: '54px',
+            height: '54px',
+            borderRadius: '50%',
+            background: 'var(--bg-input)',
+            border: '1px solid var(--border-subtle)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            marginBottom: '14px',
+            color: 'var(--text-muted)'
+          }}>
+            <Search size={24} />
+          </div>
+          <h3 style={{ fontSize: '1.02rem', fontWeight: 600, marginBottom: '6px', color: 'var(--text-primary)' }}>
+            No matching files or folders
+          </h3>
+          <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '360px', marginBottom: '18px' }}>
+            Nothing matched &ldquo;{searchQuery.trim()}&rdquo; in this view.
+          </p>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setSearchQuery('')}
+            style={{ padding: '8px 16px', borderRadius: '8px', fontWeight: 600, fontSize: '0.82rem' }}
+          >
+            Clear Search
+          </button>
+        </div>
+      );
+    }
+
     const isInsideFolder = currentFolderId !== null;
     const currentFolderName = isInsideFolder
       ? (folderPath || []).slice(-1)[0]?.name || 'Folder'
@@ -455,10 +514,17 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
   const fileStyle = getFileColorStyle(file);
 
   const isPdf = ext === 'pdf' || file.type === 'application/pdf';
-  const isDoc = ['doc', 'docx', 'rtf'].includes(ext);
-  const isSheet = ['csv', 'xlsx', 'xls'].includes(ext);
+  const isDoc = ['doc', 'docx', 'rtf', 'odt'].includes(ext);
+  const isSheet = ['csv', 'tsv', 'xlsx', 'xls', 'ods'].includes(ext);
+  const isPptx = ['ppt', 'pptx', 'odp'].includes(ext);
+  const isZipArchive = ext === 'zip' || ext === 'jar' || ext === 'epub';
   const isText = ['txt', 'md', 'markdown', 'log'].includes(ext);
-  const isCode = file.category === 'code' || ['js', 'jsx', 'ts', 'tsx', 'css', 'json', 'py', 'java', 'cpp', 'c', 'php', 'sql', 'sh', 'xml', 'html'].includes(ext);
+  const isCode = file.category === 'code' || ['js', 'jsx', 'ts', 'tsx', 'css', 'scss', 'json', 'py', 'java', 'cpp', 'c', 'h', 'php', 'sql', 'sh', 'xml', 'html', 'htm', 'yaml', 'yml'].includes(ext);
+
+  const [pdfThumbUrl, setPdfThumbUrl] = useState(null);
+  const [sheetPreviewRows, setSheetPreviewRows] = useState(null);
+  const [pptMeta, setPptMeta] = useState(null);
+  const [zipCountLabel, setZipCountLabel] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -482,17 +548,91 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
     };
   }, [file, ensureFileBlob]);
 
+  // Real Document Preview Hydration (PDF page 1, Word, Sheets, PPTX, ZIP, Text, Code)
   useEffect(() => {
-    if (!isPdf && !isDoc && (isText || isCode || ext === 'csv')) {
-      if (typeof file.content === 'string') {
-        setDocSnippet(file.content.slice(0, 180));
-      } else if (file.blob && typeof file.blob.slice === 'function') {
-        file.blob.slice(0, 600).text().then(txt => {
-          setDocSnippet(txt.slice(0, 180));
-        }).catch(() => {});
-      }
+    let cancelled = false;
+    if (file.category === 'image' || file.category === 'video' || file.category === 'audio') return;
+
+    const cacheKey = `${file.id}:${file.size || 0}:${file.updatedAt || ''}`;
+    const cached = cardPreviewCache.get(cacheKey);
+    if (cached) {
+      if (cached.pdfThumbUrl) setPdfThumbUrl(cached.pdfThumbUrl);
+      if (cached.docSnippet) setDocSnippet(cached.docSnippet);
+      if (cached.sheetPreviewRows) setSheetPreviewRows(cached.sheetPreviewRows);
+      if (cached.pptMeta) setPptMeta(cached.pptMeta);
+      if (cached.zipCountLabel) setZipCountLabel(cached.zipCountLabel);
+      return;
     }
-  }, [file, isPdf, isDoc, isText, isCode, ext]);
+
+    const loadCardDocPreview = async () => {
+      let blob = file.blob;
+      const canHydrateFromCloud = (file.size || 0) <= 6 * 1024 * 1024 && (file.telegramFileId || file.parts || file.storagePath);
+      if (!(blob instanceof Blob) && typeof ensureFileBlob === 'function' && canHydrateFromCloud && (isPdf || isDoc || isSheet || isPptx || isText || isCode || isZipArchive)) {
+        blob = await ensureFileBlob(file);
+      }
+      if (cancelled) return;
+
+      if (!(blob instanceof Blob)) {
+        if (typeof file.content === 'string') {
+          const snip = file.content.slice(0, 180);
+          setDocSnippet(snip);
+          cardPreviewCache.set(cacheKey, { docSnippet: snip });
+        }
+        return;
+      }
+
+      if (isPdf) {
+        const rendered = await renderPdfPageToDataUrl(blob, 1, 0.35);
+        if (!cancelled && rendered?.dataUrl) {
+          setPdfThumbUrl(rendered.dataUrl);
+          cardPreviewCache.set(cacheKey, { pdfThumbUrl: rendered.dataUrl });
+        }
+      } else if (isDoc) {
+        const parsed = ext === 'docx'
+          ? await parseDocxBlob(blob)
+          : await parseLegacyWordBlob(blob, ext);
+        if (!cancelled && parsed?.text) {
+          const snip = parsed.text.replace(/\s+/g, ' ').trim().slice(0, 140);
+          setDocSnippet(snip);
+          cardPreviewCache.set(cacheKey, { docSnippet: snip });
+        }
+      } else if (isSheet) {
+        const parsed = await parseSpreadsheetBlob(blob, ext);
+        if (!cancelled && parsed?.rows?.length > 0) {
+          const preview = parsed.rows.slice(0, 4).map(r => r.slice(0, 3));
+          setSheetPreviewRows(preview);
+          cardPreviewCache.set(cacheKey, { sheetPreviewRows: preview });
+        }
+      } else if (isPptx) {
+        const parsed = await parsePptxBlob(blob, ext);
+        if (!cancelled && parsed?.slides?.length > 0) {
+          const meta = { title: parsed.slides[0].title, count: parsed.slides.length };
+          setPptMeta(meta);
+          cardPreviewCache.set(cacheKey, { pptMeta: meta });
+        }
+      } else if (isZipArchive) {
+        const parsed = await parseZipArchiveBlob(blob);
+        if (!cancelled && parsed) {
+          const lbl = `${parsed.fileCount} file${parsed.fileCount !== 1 ? 's' : ''}`;
+          setZipCountLabel(lbl);
+          cardPreviewCache.set(cacheKey, { zipCountLabel: lbl });
+        }
+      } else if (isText || isCode) {
+        const txt = await blob.slice(0, 700).text();
+        if (!cancelled) {
+          const snip = txt.slice(0, 180);
+          setDocSnippet(snip);
+          cardPreviewCache.set(cacheKey, { docSnippet: snip });
+        }
+      }
+    };
+
+    loadCardDocPreview().catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [file.id, file.size, file.updatedAt, file.blob, file.content, file.category, file.telegramFileId, file.parts, file.storagePath, isPdf, isDoc, isSheet, isPptx, isZipArchive, isText, isCode, ext, ensureFileBlob]);
 
   const handleDragStart = (e) => {
     const dragIds = selectedItems.includes(file.id) ? selectedItems : [file.id];
@@ -864,77 +1004,126 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
             </div>
           </div>
         ) : isPdf ? (
-          // Stylized Miniature PDF Document Page with Crimson Accent
-          <div style={{
-            width: '82px',
-            height: '92px',
-            background: 'var(--bg-surface)',
-            borderRadius: '4px',
-            boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
-            border: '1px solid rgba(239, 68, 68, 0.35)',
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden'
-          }}>
-            <div style={{ background: '#ef4444', color: '#fff', fontSize: '0.58rem', fontWeight: 800, padding: '2px 5px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>PDF</span>
-              <FileText size={9} />
+          pdfThumbUrl ? (
+            <img
+              src={pdfThumbUrl}
+              alt={file.name}
+              style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'top', display: 'block', background: '#ffffff' }}
+            />
+          ) : (
+            <div style={{
+              width: '82px',
+              height: '92px',
+              background: 'var(--bg-surface)',
+              borderRadius: '4px',
+              boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
+              border: '1px solid rgba(239, 68, 68, 0.35)',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden'
+            }}>
+              <div style={{ background: '#ef4444', color: '#fff', fontSize: '0.58rem', fontWeight: 800, padding: '2px 5px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>PDF</span>
+                <FileText size={9} />
+              </div>
+              <div style={{ padding: '6px', flex: 1, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <div style={{ height: '4px', background: 'var(--text-muted)', opacity: 0.5, borderRadius: '2px', width: '85%' }} />
+                <div style={{ height: '3px', background: 'var(--text-muted)', opacity: 0.3, borderRadius: '2px', width: '100%' }} />
+                <div style={{ height: '3px', background: 'var(--text-muted)', opacity: 0.3, borderRadius: '2px', width: '92%' }} />
+                <div style={{ height: '3px', background: 'var(--text-muted)', opacity: 0.3, borderRadius: '2px', width: '65%' }} />
+              </div>
             </div>
-            <div style={{ padding: '6px', flex: 1, display: 'flex', flexDirection: 'column', gap: '4px' }}>
-              <div style={{ height: '4px', background: 'var(--text-muted)', opacity: 0.5, borderRadius: '2px', width: '85%' }} />
-              <div style={{ height: '3px', background: 'var(--text-muted)', opacity: 0.3, borderRadius: '2px', width: '100%' }} />
-              <div style={{ height: '3px', background: 'var(--text-muted)', opacity: 0.3, borderRadius: '2px', width: '92%' }} />
-              <div style={{ height: '3px', background: 'var(--text-muted)', opacity: 0.3, borderRadius: '2px', width: '65%' }} />
-            </div>
-          </div>
+          )
         ) : isDoc ? (
-          // Stylized Miniature Word / DOCX Page with Blue Accent
           <div style={{
-            width: '82px',
-            height: '92px',
+            width: '100%',
+            height: '100%',
             background: 'var(--bg-surface)',
-            borderRadius: '4px',
-            boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
-            border: '1px solid rgba(59, 130, 246, 0.35)',
+            padding: '8px 10px',
             display: 'flex',
             flexDirection: 'column',
+            borderLeft: '3px solid #3b82f6',
             overflow: 'hidden'
           }}>
-            <div style={{ background: '#3b82f6', color: '#fff', fontSize: '0.58rem', fontWeight: 800, padding: '2px 5px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>DOCX</span>
-              <FileText size={9} />
+            <div style={{ fontSize: '0.58rem', fontWeight: 700, color: '#3b82f6', marginBottom: '4px', textTransform: 'uppercase', display: 'flex', justifyContent: 'space-between' }}>
+              <span>{ext.toUpperCase()}</span>
+              <FileText size={10} />
             </div>
-            <div style={{ padding: '6px', flex: 1, display: 'flex', flexDirection: 'column', gap: '4px' }}>
-              <div style={{ height: '4px', background: 'var(--text-muted)', opacity: 0.5, borderRadius: '2px', width: '70%' }} />
-              <div style={{ height: '3px', background: 'var(--text-muted)', opacity: 0.3, borderRadius: '2px', width: '95%' }} />
-              <div style={{ height: '3px', background: 'var(--text-muted)', opacity: 0.3, borderRadius: '2px', width: '88%' }} />
+            <div style={{ fontSize: '0.64rem', color: 'var(--text-secondary)', lineHeight: 1.4, overflow: 'hidden' }}>
+              {docSnippet ? docSnippet : file.name}
             </div>
           </div>
         ) : isSheet ? (
-          // Stylized Miniature Spreadsheet Table with Emerald Accent
+          sheetPreviewRows && sheetPreviewRows.length > 0 ? (
+            <div style={{ width: '100%', height: '100%', background: 'var(--bg-surface)', padding: '6px', overflow: 'hidden' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.58rem', tableLayout: 'fixed' }}>
+                <tbody>
+                  {sheetPreviewRows.slice(0, 4).map((r, rIdx) => (
+                    <tr key={rIdx} style={{ background: rIdx === 0 ? 'rgba(16, 185, 129, 0.14)' : 'transparent' }}>
+                      {[0, 1, 2].map(cIdx => (
+                        <td
+                          key={cIdx}
+                          style={{
+                            border: '1px solid var(--border-subtle)',
+                            padding: '2px 4px',
+                            color: rIdx === 0 ? 'var(--text-primary)' : 'var(--text-muted)',
+                            fontWeight: rIdx === 0 ? 600 : 400,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap'
+                          }}
+                        >
+                          {r[cIdx] ?? ''}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div style={{
+              width: '84px',
+              height: '92px',
+              background: 'var(--bg-surface)',
+              borderRadius: '4px',
+              boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
+              border: '1px solid rgba(16, 185, 129, 0.35)',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden'
+            }}>
+              <div style={{ background: '#10b981', color: '#fff', fontSize: '0.58rem', fontWeight: 800, padding: '2px 5px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>{fileStyle.label}</span>
+                <span style={{ fontSize: '0.55rem' }}>DATA</span>
+              </div>
+              <div style={{ padding: '4px', flex: 1, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '2px' }}>
+                {[...Array(6)].map((_, i) => (
+                  <div key={i} style={{ height: '10px', background: 'var(--bg-input)', borderRadius: '1px', opacity: 0.6 }} />
+                ))}
+              </div>
+            </div>
+          )
+        ) : isPptx ? (
           <div style={{
-            width: '84px',
-            height: '92px',
+            width: '100%',
+            height: '100%',
             background: 'var(--bg-surface)',
-            borderRadius: '4px',
-            boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
-            border: '1px solid rgba(16, 185, 129, 0.35)',
+            padding: '8px 10px',
             display: 'flex',
             flexDirection: 'column',
+            justifyContent: 'space-between',
+            borderLeft: '3px solid #f97316',
             overflow: 'hidden'
           }}>
-            <div style={{ background: '#10b981', color: '#fff', fontSize: '0.58rem', fontWeight: 800, padding: '2px 5px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>{fileStyle.label}</span>
-              <span style={{ fontSize: '0.55rem' }}>DATA</span>
+            <div style={{ fontSize: '0.58rem', fontWeight: 700, color: '#f97316', textTransform: 'uppercase' }}>
+              {pptMeta ? `${pptMeta.count} SLIDE${pptMeta.count !== 1 ? 'S' : ''}` : 'PRESENTATION'}
             </div>
-            <div style={{ padding: '4px', flex: 1, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '2px' }}>
-              {[...Array(6)].map((_, i) => (
-                <div key={i} style={{ height: '10px', background: 'var(--bg-input)', borderRadius: '1px', opacity: 0.6 }} />
-              ))}
+            <div style={{ fontSize: '0.68rem', fontWeight: 600, color: 'var(--text-primary)', overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical' }}>
+              {pptMeta?.title || file.name}
             </div>
           </div>
         ) : isCode ? (
-          // Stylized Miniature Code Terminal with Language Color Dot
           <div style={{
             width: '100%',
             height: '100%',
@@ -955,11 +1144,10 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
               <span style={{ marginLeft: 'auto', color: fileStyle.color, fontWeight: 700, fontSize: '0.58rem' }}>{fileStyle.label}</span>
             </div>
             <div style={{ opacity: 0.85, whiteSpace: 'pre-wrap', overflow: 'hidden' }}>
-              {docSnippet ? docSnippet.slice(0, 110) : `// ${file.name}\nexport default function () {\n  return true;\n}`}
+              {docSnippet ? docSnippet.slice(0, 110) : (file.size ? 'Click to preview source code...' : 'Empty source file')}
             </div>
           </div>
         ) : isText ? (
-          // Stylized Miniature Text / Markdown Snippet Page with Violet Accent
           <div style={{
             width: '100%',
             height: '100%',
@@ -976,7 +1164,7 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
             <div style={{ fontSize: '0.6rem', fontWeight: 700, color: fileStyle.color, marginBottom: '3px', textTransform: 'uppercase' }}>
               {fileStyle.label} DOCUMENT
             </div>
-            <div style={{ opacity: 0.8, whiteSpace: 'pre-wrap', overflow: 'hidden' }}>
+            <div style={{ opacity: 0.85, whiteSpace: 'pre-wrap', overflow: 'hidden' }}>
               {docSnippet ? docSnippet.slice(0, 110) : file.name}
             </div>
           </div>
@@ -1003,9 +1191,12 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
             </button>
           </div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px', color: fileStyle.color }}>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '5px', color: fileStyle.color }}>
             <File size={24} />
             <span style={{ fontSize: '0.68rem', fontWeight: 700 }}>{fileStyle.label}</span>
+            {zipCountLabel && (
+              <span style={{ fontSize: '0.62rem', color: 'var(--text-muted)' }}>{zipCountLabel}</span>
+            )}
           </div>
         )}
       </div>

@@ -168,9 +168,10 @@ export function FileList() {
           </thead>
           <tbody>
             {/* Folders */}
-            {displayedFolders.map(folder => {
+            {displayedFolders.map((folder, foldIdx) => {
               const isSelected = selectedItems.includes(folder.id);
               const isDragTarget = dragOverFolderId === folder.id;
+              const flipFolderMenu = filesToRender.length === 0 && displayedFolders.length >= 3 && foldIdx >= displayedFolders.length - 2;
               return (
                 <tr
                   key={folder.id}
@@ -244,6 +245,7 @@ export function FileList() {
                         <ItemMenu
                           item={folder}
                           isFolder={true}
+                          flipUp={flipFolderMenu}
                           onClose={() => setActiveMenuId(null)}
                           onRename={() => setRenameTarget({ item: folder, isFolder: true })}
                           onOpenFolder={() => navigateToFolder(folder.id, folder.name)}
@@ -256,8 +258,9 @@ export function FileList() {
             })}
 
             {/* Files */}
-            {filesToRender.map(file => {
+            {filesToRender.map((file, fileIdx) => {
               const isSelected = selectedItems.includes(file.id);
+              const flipFileMenu = filesToRender.length >= 3 && fileIdx >= filesToRender.length - 2;
               return (
                 <tr
                   key={file.id}
@@ -336,6 +339,7 @@ export function FileList() {
                         <ItemMenu
                           item={file}
                           isFolder={false}
+                          flipUp={flipFileMenu}
                           onClose={() => setActiveMenuId(null)}
                           onRename={() => setRenameTarget({ item: file, isFolder: false })}
                           onPreview={() => setActivePreview(file)}

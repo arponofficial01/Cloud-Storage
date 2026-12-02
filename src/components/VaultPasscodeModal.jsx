@@ -20,6 +20,13 @@ export function VaultPasscodeModal() {
   const activePin = user?.pin || localStorage.getItem('storagebank_vault_pin');
   const isLocked = Boolean(activePin && !unlocked);
 
+  // Always re-engage PIN lock screen when switching authenticated accounts
+  useEffect(() => {
+    setUnlocked(false);
+    setPin('');
+    setError(false);
+  }, [user?.id]);
+
   // Countdown timer when brute-force lockout is active
   useEffect(() => {
     if (!lockoutState.locked) return;

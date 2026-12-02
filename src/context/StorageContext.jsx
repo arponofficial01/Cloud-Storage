@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
 import { useAuth } from './AuthContext';
 import { getPlanQuota } from '../utils/planQuotas';
 import { inspectFileSecurity, computeFileSha256, recordSecurityEvent } from '../utils/securityEngine';
@@ -49,6 +49,7 @@ export function StorageProvider({ children }) {
   const filesRef = React.useRef(files);
   const foldersRef = React.useRef(folders);
   const recentlyDeletedIdsRef = React.useRef(new Set());
+  const inFlightBlobFetchesRef = React.useRef(new Map());
   filesRef.current = files;
   foldersRef.current = folders;
 
@@ -804,6 +805,57 @@ export function StorageProvider({ children }) {
     });
 
     const BATCH_SIZE = 25; // Process in non-blocking batches of 25 for fast bulk streaming
+    const createdFolderMap = new Map();
+    const existingFoldersSnapshot = [...(foldersRef.current || [])];
+
+    const ensureRelativeFolderPath = async (relDirSegments) => {
+      let parentId = targetFolderId || null;
+      const nowIso = new Date().toISOString();
+      for (const rawSeg of relDirSegments) {
+        const seg = (rawSeg || '').trim();
+        if (!seg) continue;
+        const mapKey = `${parentId || 'root'}::${seg.toLowerCase()}`;
+        if (createdFolderMap.has(mapKey)) {
+          parentId = createdFolderMap.get(mapKey);
+          continue;
+        }
+        const existing = existingFoldersSnapshot.find(fd => {
+          if (fd.inTrash) return false;
+          const p = fd.parentId && fd.parentId !== 'null' ? String(fd.parentId) : null;
+          return p === (parentId ? String(parentId) : null) && fd.name.toLowerCase() === seg.toLowerCase();
+        });
+        if (existing) {
+          createdFolderMap.set(mapKey, existing.id);
+          parentId = existing.id;
+          continue;
+        }
+        const newFold = {
+          id: `fold-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
+          userId: user.id,
+          parentId,
+          category: 'all',
+          name: seg,
+          color: '#6366f1',
+          starred: false,
+          inTrash: false,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+        existingFoldersSnapshot.unshift(newFold);
+        createdFolderMap.set(mapKey, newFold.id);
+        setFolders(prev => [newFold, ...prev]);
+        await dbSaveFolder(newFold);
+        syncFolderToSupabase(newFold).then(ok => {
+          if (ok) {
+            const marked = { ...newFold, syncedToCloud: true };
+            dbSaveFolder(marked);
+            setFolders(prev => prev.map(f => f.id === newFold.id ? marked : f));
+          }
+        });
+        parentId = newFold.id;
+      }
+      return parentId;
+    };
 
     for (let i = 0; i < totalFiles; i += BATCH_SIZE) {
       const chunk = newFiles.slice(i, i + BATCH_SIZE);
@@ -823,6 +875,15 @@ export function StorageProvider({ children }) {
           extractedBlob = new Blob([f.content], { type: f.type || 'text/plain' });
         }
 
+        // Preserve directory hierarchy when uploading folders (webkitRelativePath)
+        let resolvedFolderId = targetFolderId;
+        if (f?.webkitRelativePath && f.webkitRelativePath.includes('/')) {
+          const pathParts = f.webkitRelativePath.split('/').filter(Boolean);
+          if (pathParts.length > 1) {
+            resolvedFolderId = await ensureRelativeFolderPath(pathParts.slice(0, -1));
+          }
+        }
+
         const rawFileName = f.name || 'Untitled_File';
         const secCheck = inspectFileSecurity(rawFileName, f.size || extractedBlob?.size || 0);
         const fileName = secCheck.sanitizedName;
@@ -839,7 +900,7 @@ export function StorageProvider({ children }) {
         const fileRecord = {
           id: uniqueId,
           userId: user.id,
-          folderId: targetFolderId,
+          folderId: resolvedFolderId,
           name: fileName,
           type: fileType,
           category,
@@ -941,7 +1002,7 @@ export function StorageProvider({ children }) {
     return 'document';
   };
 
-  const ensureFileBlob = async (file) => {
+  const ensureFileBlob = useCallback(async (file) => {
     if (!file) return null;
     const correctMime = inferMimeType(file.name, file.type);
     if (file.blob instanceof Blob) {
@@ -950,36 +1011,56 @@ export function StorageProvider({ children }) {
       }
       return file.blob;
     }
-    if (file.storageProvider === 'telegram' || file.telegramFileId || file.parts) {
-      try {
-        const tgBlob = await downloadTelegramFileBlob(file);
-        if (tgBlob) {
-          const typedBlob = new Blob([tgBlob], { type: correctMime });
-          const updated = { ...file, type: correctMime, blob: typedBlob };
-          await dbSaveFile(updated);
-          setFiles(prev => prev.map(f => f.id === file.id ? updated : f));
-          return typedBlob;
+
+    if (file.id && inFlightBlobFetchesRef.current.has(file.id)) {
+      return await inFlightBlobFetchesRef.current.get(file.id);
+    }
+
+    const fetchPromise = (async () => {
+      if (file.storageProvider === 'telegram' || file.telegramFileId || file.parts) {
+        try {
+          const tgBlob = await downloadTelegramFileBlob(file);
+          if (tgBlob) {
+            const typedBlob = new Blob([tgBlob], { type: correctMime });
+            const updated = { ...file, type: correctMime, blob: typedBlob };
+            await dbSaveFile(updated);
+            setFiles(prev => prev.map(f => f.id === file.id ? updated : f));
+            setActivePreview(prev => (prev && prev.id === file.id ? { ...prev, ...updated } : prev));
+            return typedBlob;
+          }
+        } catch (tgErr) {
+          console.warn('Failed to fetch blob from Telegram cloud:', tgErr);
         }
-      } catch (tgErr) {
-        console.warn('Failed to fetch blob from Telegram cloud:', tgErr);
+      }
+      if (file.storagePath) {
+        try {
+          const downloadedBlob = await downloadFileBlobFromSupabase(file.storagePath);
+          if (downloadedBlob) {
+            const typedBlob = new Blob([downloadedBlob], { type: correctMime });
+            const updated = { ...file, type: correctMime, blob: typedBlob };
+            await dbSaveFile(updated);
+            setFiles(prev => prev.map(f => f.id === file.id ? updated : f));
+            setActivePreview(prev => (prev && prev.id === file.id ? { ...prev, ...updated } : prev));
+            return typedBlob;
+          }
+        } catch (err) {
+          console.warn('Failed to fetch blob from cloud storage:', err);
+        }
+      }
+      return null;
+    })();
+
+    if (file.id) {
+      inFlightBlobFetchesRef.current.set(file.id, fetchPromise);
+    }
+    try {
+      return await fetchPromise;
+    } finally {
+      if (file.id) {
+        inFlightBlobFetchesRef.current.delete(file.id);
       }
     }
-    if (file.storagePath) {
-      try {
-        const downloadedBlob = await downloadFileBlobFromSupabase(file.storagePath);
-        if (downloadedBlob) {
-          const typedBlob = new Blob([downloadedBlob], { type: correctMime });
-          const updated = { ...file, type: correctMime, blob: typedBlob };
-          await dbSaveFile(updated);
-          setFiles(prev => prev.map(f => f.id === file.id ? updated : f));
-          return typedBlob;
-        }
-      } catch (err) {
-        console.warn('Failed to fetch blob from cloud storage:', err);
-      }
-    }
-    return null;
-  };
+  }, []);
 
   /**
    * Unified download trigger for any file (in-memory, Supabase, or chunked Telegram)

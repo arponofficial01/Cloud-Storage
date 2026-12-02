@@ -42,8 +42,9 @@ export function Navbar({ onOpenAiCopilot, onOpenSubscription }) {
     return () => window.removeEventListener('click', handleGlobalClick);
   }, []);
 
+  const isLightMode = theme === 'light';
   const toggleTheme = () => {
-    changeTheme(theme === 'dark' ? 'light' : 'dark');
+    changeTheme(isLightMode ? 'dark' : 'light');
   };
 
   const formatPlanDisplay = (plan) => {
@@ -181,10 +182,10 @@ export function Navbar({ onOpenAiCopilot, onOpenSubscription }) {
           </button>
         </div>
 
-        {/* AI Copilot Trigger */}
+        {/* AI Copilot Trigger - Desktop Only (Mobile uses Bottom Bar) */}
         <button
           onClick={onOpenAiCopilot}
-          className="btn btn-secondary"
+          className="btn btn-secondary desktop-only"
           style={{
             height: '32px',
             padding: '0 9px',
@@ -196,7 +197,7 @@ export function Navbar({ onOpenAiCopilot, onOpenSubscription }) {
           title="Open Gemini AI Agent"
         >
           <Bot size={14} color="var(--accent-primary)" />
-          <span className="desktop-only">AI Agent</span>
+          <span>AI Agent</span>
         </button>
 
         {/* Activity Log Trigger - Desktop Only */}
@@ -214,9 +215,9 @@ export function Navbar({ onOpenAiCopilot, onOpenSubscription }) {
           className="btn btn-ghost btn-icon"
           onClick={toggleTheme}
           style={{ height: '32px', width: '32px', padding: 0, borderRadius: '7px', border: '1px solid var(--border-subtle)' }}
-          title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+          title={isLightMode ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
         >
-          {theme === 'dark' ? <Sun size={15} color="var(--text-secondary)" /> : <Moon size={15} color="var(--text-secondary)" />}
+          {isLightMode ? <Moon size={15} color="var(--text-secondary)" /> : <Sun size={15} color="var(--text-secondary)" />}
         </button>
 
         {/* User Profile Avatar */}

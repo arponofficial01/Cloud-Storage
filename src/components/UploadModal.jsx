@@ -68,8 +68,8 @@ export function UploadModal() {
   };
 
   return (
-    <div className="modal-overlay">
-      <div className="modal-content" style={{ maxWidth: '620px' }}>
+    <div className="modal-overlay" onClick={() => { if (!isUploading) setIsUploadOpen(false); }}>
+      <div className="modal-content" onClick={e => e.stopPropagation()} style={{ maxWidth: '620px' }}>
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <UploadCloud size={18} color="var(--accent-primary)" />

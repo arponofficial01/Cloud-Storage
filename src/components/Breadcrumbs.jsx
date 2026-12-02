@@ -13,6 +13,7 @@ import {
   Video,
   Music,
   Code2,
+  Archive,
   FolderPlus,
   FilePlus
 } from 'lucide-react';
@@ -70,6 +71,11 @@ export function Breadcrumbs() {
       title: 'Code',
       subtitle: 'Development scripts and configuration',
       icon: <Code2 size={16} color="var(--accent-secondary)" />
+    },
+    archive: {
+      title: 'Archives',
+      subtitle: 'ZIP, RAR, 7-Zip and compressed packages',
+      icon: <Archive size={16} color="var(--accent-amber)" />
     }
   };
 
@@ -98,6 +104,7 @@ export function Breadcrumbs() {
     { key: 'video', label: 'Videos' },
     { key: 'audio', label: 'Audio' },
     { key: 'code', label: 'Code' },
+    { key: 'archive', label: 'Archives' },
     { key: 'starred', label: 'Starred' },
     { key: 'trash', label: 'Trash' },
     { key: 'converter', label: 'Converter' }
@@ -273,7 +280,7 @@ export function Breadcrumbs() {
           <>
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-secondary desktop-only"
               onClick={() => setIsNewFolderOpen('folder')}
               style={{
                 padding: '5px 10px',
@@ -291,7 +298,7 @@ export function Breadcrumbs() {
 
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-secondary desktop-only"
               onClick={() => setIsNewFolderOpen('file')}
               style={{
                 padding: '5px 10px',

@@ -48,7 +48,7 @@ export function WindowsDriveModal() {
 
   const checkAndSyncBridge = useCallback(async () => {
     try {
-      const res = await fetch(`${BRIDGE_API}/api/status`);
+      const res = await fetch(`${BRIDGE_API}/api/status?peek=1`);
       if (!res.ok) throw new Error('Offline');
       setBridgeOnline(true);
 
@@ -62,6 +62,8 @@ export function WindowsDriveModal() {
           category: f.category || 'document',
           folderId: f.folderId || null,
           telegramFileId: f.telegramFileId || null,
+          parts: f.parts || null,
+          isChunked: Boolean(f.isChunked),
           createdAt: f.createdAt,
           updatedAt: f.updatedAt
         }));

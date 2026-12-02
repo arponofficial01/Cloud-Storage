@@ -382,7 +382,8 @@ export function SubscriptionModal({ isOpen, onClose }) {
               <div style={{
                 height: '7px',
                 borderRadius: '999px',
-                background: 'rgba(255, 255, 255, 0.08)',
+                background: 'var(--bg-input)',
+                border: '1px solid var(--border-subtle)',
                 overflow: 'hidden'
               }}>
                 <div style={{

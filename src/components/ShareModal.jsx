@@ -1,9 +1,23 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useStorage } from '../context/StorageContext';
 import { formatBytes } from '../utils/planQuotas';
 import { X, Share2, Copy, Check, Lock, Globe, ExternalLink } from 'lucide-react';
 
-function encodeShareToken(file) {
+async function hashPasscodeSha256(pinStr) {
+  if (!pinStr) return '';
+  try {
+    const data = new TextEncoder().encode(`sbank-share:${pinStr}`);
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('')
+      .slice(0, 24);
+  } catch {
+    return btoa(pinStr);
+  }
+}
+
+function encodeShareToken(file, pinHash = '') {
   try {
     const payload = {
       id: file.id,
@@ -11,7 +25,11 @@ function encodeShareToken(file) {
       s: file.size || 0,
       t: file.type || 'application/octet-stream',
       c: file.category || 'document',
-      tg: file.telegramFileId || null
+      tg: file.telegramFileId || null,
+      ...(file.isChunked && Array.isArray(file.parts) && file.parts.length <= 20
+        ? { ck: true, pts: file.parts.map(p => ({ i: p.partIndex, f: p.fileId, sz: p.size })) }
+        : {}),
+      ...(pinHash ? { ph: pinHash } : {})
     };
     return btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
   } catch {
@@ -24,12 +42,25 @@ export function ShareModal() {
   const [copied, setCopied] = useState(false);
   const [linkAccess, setLinkAccess] = useState('passcode'); // 'public' | 'passcode'
   const [sharePasscode, setSharePasscode] = useState(() => Math.floor(100000 + Math.random() * 900000).toString());
+  const [pinHash, setPinHash] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    if (linkAccess === 'passcode' && sharePasscode) {
+      hashPasscodeSha256(sharePasscode).then(h => {
+        if (!cancelled) setPinHash(h);
+      });
+    } else {
+      setPinHash('');
+    }
+    return () => { cancelled = true; };
+  }, [linkAccess, sharePasscode]);
 
   if (!activeShare) return null;
 
   const realPasscode = linkAccess === 'passcode' ? sharePasscode : '';
-  const token = encodeShareToken(activeShare);
-  const shareUrl = `${window.location.origin}?share=${encodeURIComponent(activeShare.id)}${token ? `&token=${encodeURIComponent(token)}` : ''}${realPasscode ? `&pass=${encodeURIComponent(realPasscode)}` : ''}`;
+  const token = encodeShareToken(activeShare, realPasscode ? pinHash : '');
+  const shareUrl = `${window.location.origin}?share=${encodeURIComponent(activeShare.id)}${token ? `&token=${encodeURIComponent(token)}` : ''}`;
 
   const generateNewPasscode = () => {
     const newPin = Math.floor(100000 + Math.random() * 900000).toString();

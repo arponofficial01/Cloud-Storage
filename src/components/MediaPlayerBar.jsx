@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 
 export function MediaPlayerBar() {
-  const { activeAudioTrack, setActiveAudioTrack } = useStorage();
+  const { activeAudioTrack, setActiveAudioTrack, ensureFileBlob } = useStorage();
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -27,13 +27,34 @@ export function MediaPlayerBar() {
   const animFrameRef = useRef(null);
 
   useEffect(() => {
-    if (activeAudioTrack && activeAudioTrack.blob) {
-      const url = URL.createObjectURL(activeAudioTrack.blob);
-      setAudioUrl(url);
-      setIsPlaying(true);
-      return () => URL.revokeObjectURL(url);
+    let cancelled = false;
+    let url = null;
+    if (!activeAudioTrack) {
+      setAudioUrl(null);
+      setIsPlaying(false);
+      return;
     }
-  }, [activeAudioTrack]);
+
+    const loadAudio = async () => {
+      let blob = activeAudioTrack.blob;
+      if (!(blob instanceof Blob) && typeof ensureFileBlob === 'function') {
+        blob = await ensureFileBlob(activeAudioTrack);
+      }
+      if (cancelled) return;
+      if (blob instanceof Blob) {
+        url = URL.createObjectURL(blob);
+        setAudioUrl(url);
+        setIsPlaying(true);
+      }
+    };
+
+    loadAudio().catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [activeAudioTrack, ensureFileBlob]);
 
   // Connect Web Audio API Frequency Analyser Node
   useEffect(() => {
@@ -51,6 +72,8 @@ export function MediaPlayerBar() {
           source.connect(analyserRef.current);
           analyserRef.current.connect(audioCtxRef.current.destination);
         }
+      } else if (audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
       }
 
       const updateSpectrum = () => {
@@ -146,7 +169,7 @@ export function MediaPlayerBar() {
       />
 
       {/* Album / Track Badge */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: '160px' }}>
+      <div className="media-player-track" style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: '160px' }}>
         <div style={{
           width: '34px',
           height: '34px',
@@ -155,7 +178,8 @@ export function MediaPlayerBar() {
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          color: 'var(--accent-primary)'
+          color: 'var(--accent-primary)',
+          flexShrink: 0
         }}>
           <Music size={16} />
         </div>
@@ -170,7 +194,7 @@ export function MediaPlayerBar() {
       </div>
 
       {/* Dynamic 10-Band Frequency Spectrum Visualizer */}
-      <div style={{ display: 'flex', alignItems: 'flex-end', gap: '2px', height: '22px', padding: '0 4px' }}>
+      <div className="media-player-visualizer" style={{ display: 'flex', alignItems: 'flex-end', gap: '2px', height: '22px', padding: '0 4px' }}>
         {freqBars.map((heightPct, idx) => (
           <div
             key={idx}
@@ -186,7 +210,7 @@ export function MediaPlayerBar() {
       </div>
 
       {/* Main Scrubber Controls */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '3px' }}>
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '3px' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px' }}>
           <button
             className="btn btn-ghost btn-icon"
@@ -211,32 +235,34 @@ export function MediaPlayerBar() {
             max={duration || 100}
             value={currentTime}
             onChange={handleSeek}
-            style={{ flex: 1, accentColor: 'var(--accent-primary)', height: '4px' }}
+            style={{ flex: 1, minWidth: 0, accentColor: 'var(--accent-primary)', height: '4px' }}
           />
           <span>{formatTime(duration)}</span>
         </div>
       </div>
 
       {/* Volume & Close */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-        <button
-          className="btn btn-ghost btn-icon"
-          onClick={() => { setIsMuted(!isMuted); if (audioRef.current) audioRef.current.muted = !isMuted; }}
-          style={{ height: '28px', width: '28px', padding: 0 }}
-          title={isMuted ? "Unmute" : "Mute"}
-        >
-          {isMuted ? <VolumeX size={15} color="var(--accent-rose)" /> : <Volume2 size={15} color="var(--text-secondary)" />}
-        </button>
-        <input
-          type="range"
-          min="0"
-          max="1"
-          step="0.05"
-          value={isMuted ? 0 : volume}
-          onChange={handleVolumeChange}
-          style={{ width: '60px', accentColor: 'var(--accent-primary)', height: '4px', cursor: 'pointer' }}
-          title="Volume"
-        />
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+        <div className="media-player-volume" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <button
+            className="btn btn-ghost btn-icon"
+            onClick={() => { setIsMuted(!isMuted); if (audioRef.current) audioRef.current.muted = !isMuted; }}
+            style={{ height: '28px', width: '28px', padding: 0 }}
+            title={isMuted ? "Unmute" : "Mute"}
+          >
+            {isMuted ? <VolumeX size={15} color="var(--accent-rose)" /> : <Volume2 size={15} color="var(--text-secondary)" />}
+          </button>
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.05"
+            value={isMuted ? 0 : volume}
+            onChange={handleVolumeChange}
+            style={{ width: '60px', accentColor: 'var(--accent-primary)', height: '4px', cursor: 'pointer' }}
+            title="Volume"
+          />
+        </div>
         <button
           className="btn btn-ghost btn-icon"
           onClick={() => setActiveAudioTrack(null)}

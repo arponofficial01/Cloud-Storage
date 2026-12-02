@@ -9,6 +9,20 @@ export function MoveToFolderModal({ isOpen, onClose, targetItemIds }) {
 
   const itemIds = Array.isArray(targetItemIds) ? targetItemIds : (targetItemIds ? [targetItemIds] : []);
 
+  // Exclude self + any nested descendant folder to prevent circular parent loops, and exclude trashed folders
+  const blockedFolderIds = new Set(itemIds.map(String));
+  let addedDescendant = true;
+  while (addedDescendant) {
+    addedDescendant = false;
+    folders.forEach(fd => {
+      if (fd.parentId && blockedFolderIds.has(String(fd.parentId)) && !blockedFolderIds.has(String(fd.id))) {
+        blockedFolderIds.add(String(fd.id));
+        addedDescendant = true;
+      }
+    });
+  }
+  const availableFolders = folders.filter(fd => !fd.inTrash && !blockedFolderIds.has(String(fd.id)));
+
   const handleSelectFolder = async (folderId) => {
     if (folderId === currentFolderId) {
       addToast('Item is already in this folder.', 'info');
@@ -65,8 +79,8 @@ export function MoveToFolderModal({ isOpen, onClose, targetItemIds }) {
               <ArrowRight size={14} color="var(--text-muted)" />
             </div>
 
-            {/* Custom User Folders */}
-            {folders.map(folder => (
+            {/* Custom Active Non-Descendant Folders */}
+            {availableFolders.map(folder => (
               <div
                 key={folder.id}
                 onClick={() => handleSelectFolder(folder.id)}

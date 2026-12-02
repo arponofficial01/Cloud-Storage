@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useStorage } from '../context/StorageContext';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -29,11 +29,55 @@ export function CommandPalette() {
 
   const { theme, changeTheme } = useAuth();
   const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  const isDarkVariant = theme !== 'light';
+
+  const filteredFiles = useMemo(
+    () => files.filter(f => !f.inTrash && f.name.toLowerCase().includes(query.toLowerCase())).slice(0, 5),
+    [files, query]
+  );
+  const filteredFolders = useMemo(
+    () => folders.filter(f => !f.inTrash && f.name.toLowerCase().includes(query.toLowerCase())).slice(0, 3),
+    [folders, query]
+  );
+
+  const commandActions = useMemo(() => [
+    { key: 'upload', run: () => setIsUploadOpen(true) },
+    { key: 'folder', run: () => setIsNewFolderOpen(true) },
+    { key: 'logs', run: () => setIsActivityLogOpen(true) },
+    { key: 'theme', run: () => changeTheme(isDarkVariant ? 'light' : 'dark') },
+    ...filteredFolders.map(fd => ({ key: `fold-${fd.id}`, run: () => navigateToFolder(fd.id, fd.name) })),
+    ...filteredFiles.map(fl => ({ key: `file-${fl.id}`, run: () => setActivePreview(fl) }))
+  ], [filteredFolders, filteredFiles, isDarkVariant, setIsUploadOpen, setIsNewFolderOpen, setIsActivityLogOpen, changeTheme, navigateToFolder, setActivePreview]);
+
+  useEffect(() => {
+    if (!isCommandPaletteOpen) {
+      setQuery('');
+      setActiveIndex(0);
+      return;
+    }
+    const handleKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setIsCommandPaletteOpen(false);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setActiveIndex(i => (commandActions.length ? (i + 1) % commandActions.length : 0));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActiveIndex(i => (commandActions.length ? (i - 1 + commandActions.length) % commandActions.length : 0));
+      } else if (e.key === 'Enter' && commandActions[activeIndex]) {
+        e.preventDefault();
+        commandActions[activeIndex].run();
+        setIsCommandPaletteOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [isCommandPaletteOpen, activeIndex, commandActions, setIsCommandPaletteOpen]);
 
   if (!isCommandPaletteOpen) return null;
-
-  const filteredFiles = files.filter(f => !f.inTrash && f.name.toLowerCase().includes(query.toLowerCase())).slice(0, 5);
-  const filteredFolders = folders.filter(f => !f.inTrash && f.name.toLowerCase().includes(query.toLowerCase())).slice(0, 3);
 
   const handleRunAction = (actionFn) => {
     actionFn();
@@ -123,10 +167,10 @@ export function CommandPalette() {
             onClick={() => handleRunAction(() => setIsActivityLogOpen(true))}
           />
           <CommandItem
-            icon={theme === 'dark' ? <Sun size={14} color="var(--accent-amber)" /> : <Moon size={14} color="var(--accent-primary)" />}
-            title={`Switch to ${theme === 'dark' ? 'Light' : 'Dark'} Mode`}
+            icon={isDarkVariant ? <Sun size={14} color="var(--accent-amber)" /> : <Moon size={14} color="var(--accent-primary)" />}
+            title={`Switch to ${isDarkVariant ? 'Light' : 'Dark'} Mode`}
             category="Theme"
-            onClick={() => handleRunAction(() => changeTheme(theme === 'dark' ? 'light' : 'dark'))}
+            onClick={() => handleRunAction(() => changeTheme(isDarkVariant ? 'light' : 'dark'))}
           />
 
           {/* Folders Search */}
