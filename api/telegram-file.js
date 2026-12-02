@@ -1,16 +1,17 @@
 // Vercel Serverless Function: CORS-Free Telegram Cloud Binary Stream Proxy
-// Endpoint: /api/telegram-file?fileId=<telegram_file_id>&name=<filename>
+// Endpoint: /api/telegram-file?fileId=<telegram_file_id>&name=<filename>[&start=0&end=3999999]
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range, X-Chunked-Range');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, X-Total-Length, Accept-Ranges');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  const { fileId, filePath: directPath } = req.query || {};
+  const { fileId, filePath: directPath, start: qStart, end: qEnd, allowChunked } = req.query || {};
   const botToken = process.env.TELEGRAM_BOT_TOKEN || process.env.VITE_TELEGRAM_BOT_TOKEN || '';
 
   if (!botToken) {
@@ -42,10 +43,59 @@ export default async function handler(req, res) {
 
     const arrayBuffer = await fileRes.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
+    const totalLength = buffer.length;
+    const SAFE_SERVERLESS_SLICE = 3.5 * 1024 * 1024;
 
+    const rangeHeader = req.headers?.range;
+    const hasExplicitRange = Boolean(rangeHeader || qStart !== undefined || qEnd !== undefined);
+
+    if (hasExplicitRange || (allowChunked && totalLength > SAFE_SERVERLESS_SLICE)) {
+      let start = 0;
+      let end = Math.min(totalLength - 1, Math.floor(SAFE_SERVERLESS_SLICE) - 1);
+
+      if (qStart !== undefined) {
+        start = Math.max(0, parseInt(qStart, 10) || 0);
+        const parsedEnd = qEnd !== undefined ? parseInt(qEnd, 10) : start + Math.floor(SAFE_SERVERLESS_SLICE) - 1;
+        end = Math.min(totalLength - 1, Math.min(parsedEnd, start + Math.floor(SAFE_SERVERLESS_SLICE) - 1));
+      } else if (rangeHeader) {
+        const m = String(rangeHeader).match(/bytes=(\d*)-(\d*)/i);
+        if (m) {
+          start = m[1] ? parseInt(m[1], 10) : 0;
+          const requestedEnd = m[2] ? parseInt(m[2], 10) : start + Math.floor(SAFE_SERVERLESS_SLICE) - 1;
+          end = Math.min(totalLength - 1, Math.min(requestedEnd, start + Math.floor(SAFE_SERVERLESS_SLICE) - 1));
+        }
+      }
+
+      if (totalLength === 0) {
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Length', 0);
+        res.setHeader('X-Total-Length', 0);
+        return res.status(200).send(Buffer.alloc(0));
+      }
+
+      if (start >= totalLength || start > end) {
+        res.setHeader('Content-Range', `bytes */${totalLength}`);
+        res.setHeader('X-Total-Length', totalLength);
+        return res.status(416).end();
+      }
+
+      const slice = buffer.subarray(start, end + 1);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalLength}`);
+      res.setHeader('Content-Length', slice.length);
+      res.setHeader('X-Total-Length', totalLength);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      if (req.method === 'HEAD') return res.status(206).end();
+      return res.status(206).send(slice);
+    }
+
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Length', buffer.length);
+    res.setHeader('Content-Length', totalLength);
+    res.setHeader('X-Total-Length', totalLength);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    if (req.method === 'HEAD') return res.status(200).end();
     return res.status(200).send(buffer);
   } catch (err) {
     return res.status(500).json({ error: err?.message || 'Proxy error' });

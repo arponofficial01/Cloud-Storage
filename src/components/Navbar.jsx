@@ -25,9 +25,7 @@ export function Navbar({ onOpenAiCopilot, onOpenSubscription }) {
     setViewMode,
     setIsCommandPaletteOpen,
     setIsActivityLogOpen,
-    setActiveCategory,
-    cloudSyncCount,
-    bridgeConnected
+    setActiveCategory
   } = useStorage();
 
   const { user, theme, changeTheme, signOut } = useAuth();
@@ -131,41 +129,6 @@ export function Navbar({ onOpenAiCopilot, onOpenSubscription }) {
 
       {/* Right Controls - Minimalist Mature Suite (Accessible on Both Desktop & Mobile) */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-
-        {/* Live Cross-Device Sync Status Pill (Desktop Only) */}
-        <button
-          type="button"
-          className="desktop-only"
-          onClick={() => setIsActivityLogOpen(true)}
-          title={cloudSyncCount > 0 ? `${cloudSyncCount} cloud sync operation(s) in progress` : 'Cloud Vault & device sync active'}
-          style={{
-            height: '30px',
-            padding: '0 10px',
-            borderRadius: '999px',
-            background: cloudSyncCount > 0 ? 'rgba(99, 102, 241, 0.12)' : 'rgba(16, 185, 129, 0.09)',
-            border: cloudSyncCount > 0 ? '1px solid rgba(99, 102, 241, 0.3)' : '1px solid rgba(16, 185, 129, 0.25)',
-            color: cloudSyncCount > 0 ? 'var(--accent-primary)' : 'var(--accent-emerald)',
-            fontSize: '0.71rem',
-            fontWeight: 600,
-            alignItems: 'center',
-            gap: '6px',
-            cursor: 'pointer',
-            whiteSpace: 'nowrap'
-          }}
-        >
-          <span
-            className={cloudSyncCount > 0 ? 'sync-pulse-dot' : ''}
-            style={{
-              width: '6px',
-              height: '6px',
-              borderRadius: '50%',
-              background: cloudSyncCount > 0 ? 'var(--accent-primary)' : 'var(--accent-emerald)',
-              display: 'inline-block'
-            }}
-          />
-          <span>{cloudSyncCount > 0 ? `Syncing (${cloudSyncCount})` : bridgeConnected ? 'Synced • Z:' : 'Synced'}</span>
-        </button>
-
         {/* View Mode Switcher (Grid / List) - Now available on both Desktop and Mobile */}
         <div
           style={{

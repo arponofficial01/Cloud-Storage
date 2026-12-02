@@ -334,15 +334,37 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
 
   // 1. Try Serverless / Production API Proxy (/api/telegram-file) — works on Vercel & production domains
   try {
-    const prodProxyRes = await fetch(
-      `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}`
-    );
-    if (prodProxyRes.ok) {
+    const firstUrl = `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&allowChunked=1`;
+    const prodProxyRes = await fetch(firstUrl);
+    if (prodProxyRes.ok || prodProxyRes.status === 206) {
       const ct = prodProxyRes.headers.get('content-type') || '';
       if (!ct.includes('text/html') && !ct.includes('application/json')) {
-        const buf = await prodProxyRes.arrayBuffer();
-        if (buf.byteLength > 0) {
-          return new Blob([buf], { type: resolvedMime });
+        const firstBuf = await prodProxyRes.arrayBuffer();
+        const totalHeader = parseInt(prodProxyRes.headers.get('x-total-length') || '0', 10);
+        if (prodProxyRes.status === 206 && totalHeader > firstBuf.byteLength) {
+          const SLICE_SIZE = Math.floor(3.5 * 1024 * 1024);
+          const remainingRanges = [];
+          for (let offset = firstBuf.byteLength; offset < totalHeader; offset += SLICE_SIZE) {
+            remainingRanges.push({
+              start: offset,
+              end: Math.min(totalHeader - 1, offset + SLICE_SIZE - 1)
+            });
+          }
+          const sliceBuffers = new Array(remainingRanges.length);
+          await runConcurrentPool(remainingRanges.length, 4, async (idx) => {
+            const r = remainingRanges[idx];
+            const sliceRes = await fetch(
+              `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&start=${r.start}&end=${r.end}`
+            );
+            if (!sliceRes.ok && sliceRes.status !== 206) {
+              throw new Error(`HTTP ${sliceRes.status} on range slice`);
+            }
+            sliceBuffers[idx] = await sliceRes.arrayBuffer();
+          });
+          return new Blob([firstBuf, ...sliceBuffers], { type: resolvedMime });
+        }
+        if (firstBuf.byteLength > 0) {
+          return new Blob([firstBuf], { type: resolvedMime });
         }
       }
     }

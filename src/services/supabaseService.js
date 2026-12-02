@@ -329,6 +329,7 @@ export async function fetchActivityLogsFromSupabase(userId) {
         .from('activity_logs')
         .select('*')
         .eq('user_id', userId)
+        .neq('action', 'PC_DRIVE_STATE')
         .order('timestamp', { ascending: false })
         .limit(200),
       2000
@@ -352,7 +353,7 @@ export async function fetchActivityLogsFromSupabase(userId) {
   }
 }
 
-// ── Delete Activity Logs (preserves BKASH_REQUEST rows for admin verification) ─
+// ── Delete Activity Logs (preserves BKASH_REQUEST & PC_DRIVE_STATE rows) ─────
 export async function deleteActivityLogsFromSupabase(userId) {
   if (!userId) return false;
   try {
@@ -361,7 +362,8 @@ export async function deleteActivityLogsFromSupabase(userId) {
         .from('activity_logs')
         .delete()
         .eq('user_id', userId)
-        .neq('action', 'BKASH_REQUEST'),
+        .neq('action', 'BKASH_REQUEST')
+        .neq('action', 'PC_DRIVE_STATE'),
       4000
     );
     if (error) {
@@ -369,6 +371,84 @@ export async function deleteActivityLogsFromSupabase(userId) {
       return false;
     }
     return true;
+  } catch {
+    return false;
+  }
+}
+
+// ── Cross-Device Mounted PC Drive Registry (PC_DRIVE_STATE in activity_logs) ─
+export async function syncDriveStateToSupabase(userId, driveRecord) {
+  if (!userId || !driveRecord?.id) return false;
+  try {
+    const now = new Date().toISOString();
+    const status = driveRecord.status === 'unmounted' ? 'unmounted' : 'mounted';
+    const payload = {
+      ...driveRecord,
+      userId,
+      status,
+      updatedAt: driveRecord.updatedAt || now
+    };
+    const { error } = await withTimeout(
+      supabase.from('activity_logs').upsert({
+        id: driveRecord.id,
+        user_id: userId,
+        action: 'PC_DRIVE_STATE',
+        details: JSON.stringify(payload),
+        timestamp: payload.updatedAt,
+        status
+      }, { onConflict: 'id' }),
+      4000
+    );
+    if (error) {
+      console.warn('[Supabase] syncDriveState error:', error.message);
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchDriveStatesFromSupabase(userId) {
+  if (!userId) return [];
+  try {
+    const { data, error } = await withTimeout(
+      supabase
+        .from('activity_logs')
+        .select('id, details, status, timestamp')
+        .eq('user_id', userId)
+        .eq('action', 'PC_DRIVE_STATE')
+        .order('timestamp', { ascending: false })
+        .limit(50),
+      4000
+    );
+    if (error || !Array.isArray(data)) return [];
+    const results = [];
+    for (const row of data) {
+      try {
+        const parsed = typeof row.details === 'string' ? JSON.parse(row.details) : (row.details || {});
+        results.push({
+          ...parsed,
+          id: row.id,
+          status: row.status || parsed.status || 'mounted',
+          updatedAt: parsed.updatedAt || row.timestamp
+        });
+      } catch {}
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteDriveStateFromSupabase(driveId) {
+  if (!driveId) return false;
+  try {
+    const { error } = await withTimeout(
+      supabase.from('activity_logs').delete().eq('id', driveId),
+      4000
+    );
+    return !error;
   } catch {
     return false;
   }

@@ -20,7 +20,10 @@ export function ActivityLogDrawer() {
   const { isActivityLogOpen, setIsActivityLogOpen, activityLogs, clearActivityLogs, setIsAnalyticsOpen } = useStorage();
   const [filterAction, setFilterAction] = useState('ALL');
 
-  const logs = useMemo(() => activityLogs || [], [activityLogs]);
+  const logs = useMemo(
+    () => (activityLogs || []).filter(l => l?.action !== 'PC_DRIVE_STATE'),
+    [activityLogs]
+  );
 
   // Data Analytics Metrics
   const uploadCount = logs.filter(l => l.action === 'UPLOAD').length;

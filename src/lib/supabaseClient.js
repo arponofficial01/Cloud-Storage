@@ -3,8 +3,11 @@ import { createClient } from '@supabase/supabase-js';
 const DEFAULT_SUPABASE_URL = 'https://nshouyvazixvyvxdbvwc.supabase.co';
 const DEFAULT_SUPABASE_KEY = 'sb_publishable_i6WOKuVsV76wfEa6okBagg_xzEMzBrD';
 
-const rawUrl = import.meta.env.VITE_SUPABASE_URL || import.meta.env.NEXT_PUBLIC_SUPABASE_URL || DEFAULT_SUPABASE_URL;
-const rawKey = import.meta.env.VITE_SUPABASE_ANON_KEY || import.meta.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || DEFAULT_SUPABASE_KEY;
+export const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || import.meta.env.NEXT_PUBLIC_SUPABASE_URL || DEFAULT_SUPABASE_URL;
+export const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || import.meta.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || DEFAULT_SUPABASE_KEY;
+
+const rawUrl = SUPABASE_URL;
+const rawKey = SUPABASE_ANON_KEY;
 
 // Detect if a legitimate custom Supabase project is configured
 export const isLiveSupabase = Boolean(

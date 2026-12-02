@@ -28,12 +28,15 @@ import {
   fetchFilesFromSupabaseWithStatus,
   fetchFoldersFromSupabaseWithStatus,
   fetchActivityLogsFromSupabase,
+  syncDriveStateToSupabase,
+  fetchDriveStatesFromSupabase,
   mapSupabaseFileRow,
   mapSupabaseFolderRow,
   subscribeToSupabaseRealtime,
   uploadFileBlobToSupabase,
   downloadFileBlobFromSupabase
 } from '../services/supabaseService';
+import { supabase, SUPABASE_URL, SUPABASE_ANON_KEY } from '../lib/supabaseClient';
 
 import {
   isTelegramCloudEnabled,
@@ -116,52 +119,105 @@ export function StorageProvider({ children }) {
     setViewModeRaw(mode);
   };
 
-  // Live Windows PC Desktop Drive Mount State
-  const [mountedDrives, setMountedDrives] = useState(() => {
-    const saved = localStorage.getItem('storagebank_mounted_drives');
-    if (saved) return JSON.parse(saved);
-    // Legacy single drive migration if exists
-    const legacy = localStorage.getItem('storagebank_windowsDrive');
-    if (legacy) {
-      const parsed = JSON.parse(legacy);
-      if (parsed.mounted) {
-        return [{
-          id: 'drive-legacy',
-          name: parsed.folderName || 'Windows Vault (Z:)',
-          driveLetter: 'Z:',
-          syncedFilesCount: parsed.syncedFilesCount || 0,
-          syncedBytes: parsed.syncedBytes || 0,
-          mountedAt: parsed.lastSyncTime || 'Active',
-          status: 'Active Live Sync',
-          unlimited: true
-        }];
+  const [localDeviceInfo, setLocalDeviceInfo] = useState(() => {
+    try {
+      let deviceId = localStorage.getItem('storagebank_device_id');
+      if (!deviceId) {
+        deviceId = `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        localStorage.setItem('storagebank_device_id', deviceId);
       }
+      const savedName = localStorage.getItem('storagebank_device_name');
+      const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+      const defaultName = /Windows/i.test(ua)
+        ? 'Windows PC'
+        : /Android/i.test(ua)
+          ? 'Android Device'
+          : /iPhone|iPad/i.test(ua)
+            ? 'iOS Device'
+            : 'Web Browser';
+      return { deviceId, deviceName: savedName || defaultName };
+    } catch {
+      return { deviceId: 'web-local', deviceName: 'This Device' };
     }
+  });
+  const localDeviceInfoRef = React.useRef(localDeviceInfo);
+  localDeviceInfoRef.current = localDeviceInfo;
+  const pendingRemoteUnmountLettersRef = React.useRef(new Set());
+
+  const persistLocalDrivesCache = useCallback((list, targetUserId) => {
+    try {
+      const uid = targetUserId || user?.id;
+      if (uid) localStorage.setItem(`storagebank_mounted_drives_${uid}`, JSON.stringify(list));
+    } catch {}
+  }, [user?.id]);
+  const persistLocalDrivesCacheRef = React.useRef(persistLocalDrivesCache);
+  persistLocalDrivesCacheRef.current = persistLocalDrivesCache;
+
+  // Live Windows PC Desktop Drive Mount State (Cross-Device Synced via Supabase)
+  const [mountedDrives, setMountedDrives] = useState(() => {
+    try {
+      const uid = user?.id;
+      const scoped = uid ? localStorage.getItem(`storagebank_mounted_drives_${uid}`) : null;
+      if (scoped) return JSON.parse(scoped);
+    } catch {}
     return [];
   });
+  const mountedDrivesRef = React.useRef(mountedDrives);
+  mountedDrivesRef.current = mountedDrives;
 
   const [isDriveModalOpen, setIsDriveModalOpen] = useState(false);
 
-  // Instant drive registration & live quota sync
-  const registerDrive = (driveName, driveLetter) => {
+  // Instant drive registration & cross-device quota sync
+  const registerDrive = (driveName, driveLetter, extraInfo = {}) => {
+    const cleanLetter = (driveLetter || 'Z:').replace(':', '').trim().toUpperCase();
+    const fullLetter = `${cleanLetter}:`;
+    const effDeviceId = extraInfo.deviceId || localDeviceInfoRef.current.deviceId;
+    const effDeviceName = extraInfo.deviceName || localDeviceInfoRef.current.deviceName;
+    const canonicalId = user?.id
+      ? `pc_drive_${user.id}_${effDeviceId}_${cleanLetter}`
+      : `drive-${effDeviceId}-${cleanLetter}`;
+    const activeFiles = (filesRef.current || []).filter(f => !f.inTrash);
+    const totalUsed = activeFiles.reduce((a, b) => a + (b.size || 0), 0);
+    const planObj = getPlanQuota(user?.plan);
+    const nowIso = new Date().toISOString();
+
     const driveRecord = {
-      id: `drive-${driveLetter.replace(':', '')}`,
+      id: canonicalId,
+      userId: user?.id || null,
+      deviceId: effDeviceId,
+      deviceName: effDeviceName,
+      platform: 'Windows',
       name: driveName,
-      driveLetter,
-      syncedFilesCount: files.filter(f => !f.inTrash).length,
-      syncedBytes: files.filter(f => !f.inTrash).reduce((a, b) => a + (b.size || 0), 0),
+      driveLetter: fullLetter,
+      syncedFilesCount: activeFiles.length,
+      syncedBytes: totalUsed,
+      usedBytes: totalUsed,
+      quotaBytes: planObj.quotaBytes,
+      planName: planObj.displayName,
       mountedAt: new Date().toLocaleString(),
-      status: 'Connected Cloud Drive',
-      unlimited: true
+      status: 'mounted',
+      bridgeOnline: Boolean(extraInfo.bridgeOnline ?? true),
+      lastHeartbeat: nowIso,
+      updatedAt: nowIso,
+      unlimited: false
     };
     setMountedDrives(prev => {
-      const next = [driveRecord, ...prev.filter(d => d.driveLetter !== driveLetter)];
-      try {
-        localStorage.setItem('storagebank_mounted_drives', JSON.stringify(next));
-      } catch {}
+      const next = [
+        driveRecord,
+        ...prev.filter(
+          d =>
+            d.id !== canonicalId &&
+            !(d.driveLetter === fullLetter && (d.deviceId || effDeviceId) === effDeviceId)
+        )
+      ];
+      mountedDrivesRef.current = next;
+      persistLocalDrivesCache(next, user?.id);
       return next;
     });
-    logActivity('SYSTEM', `Mounted Windows Cloud Drive "${driveName}" (${driveLetter})`, 'success');
+    if (user?.id) {
+      syncDriveStateToSupabase(user.id, driveRecord);
+    }
+    logActivity('SYSTEM', `Mounted Windows Cloud Drive "${driveName}" (${fullLetter}) on ${effDeviceName}`, 'success');
     return driveRecord;
   };
 
@@ -300,20 +356,93 @@ export function StorageProvider({ children }) {
     }
   };
 
-  const unmountDrive = (driveId) => {
+  const unmountDrive = async (driveOrId) => {
+    const driveId = typeof driveOrId === 'string' ? driveOrId : driveOrId?.id;
+    const target = (typeof driveOrId === 'object' && driveOrId)
+      || mountedDrivesRef.current.find(d => d.id === driveId)
+      || null;
+    const nowIso = new Date().toISOString();
+
     setMountedDrives(prev => {
       const next = prev.filter(d => d.id !== driveId);
-      localStorage.setItem('storagebank_mounted_drives', JSON.stringify(next));
+      mountedDrivesRef.current = next;
+      persistLocalDrivesCache(next, user?.id);
       return next;
     });
-    addToast('Unmounted and removed active device from vault sync.', 'info');
+
+    if (target && user?.id) {
+      syncDriveStateToSupabase(user.id, {
+        ...target,
+        id: target.id || driveId,
+        status: 'unmounted',
+        bridgeOnline: false,
+        updatedAt: nowIso
+      });
+    }
+
+    const isLocalDrive = target && (
+      !target.deviceId ||
+      target.deviceId === localDeviceInfoRef.current.deviceId ||
+      target.deviceId === 'local'
+    );
+    if (isLocalDrive && target?.driveLetter) {
+      pendingRemoteUnmountLettersRef.current.add(target.driveLetter);
+      try {
+        const res = await fetch('http://127.0.0.1:8080/api/unmount', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ driveLetter: target.driveLetter })
+        });
+        if (res.ok) {
+          pendingRemoteUnmountLettersRef.current.delete(target.driveLetter);
+        }
+      } catch {}
+    }
+
+    addToast(
+      target
+        ? `Unmounted "${target.name || 'StorageBank'} (${target.driveLetter})" across all devices.`
+        : 'Removed drive from vault sync.',
+      'info'
+    );
   };
 
-  const disconnectWindowsFolder = () => {
+  const disconnectWindowsFolder = async () => {
+    const previousDrives = [...mountedDrivesRef.current];
+    const nowIso = new Date().toISOString();
+
     setMountedDrives([]);
-    localStorage.removeItem('storagebank_mounted_drives');
-    localStorage.removeItem('storagebank_windowsDrive');
-    addToast('Unmounted all active Windows Virtual Drives.', 'info');
+    mountedDrivesRef.current = [];
+    persistLocalDrivesCache([], user?.id);
+    try {
+      localStorage.removeItem('storagebank_mounted_drives');
+      localStorage.removeItem('storagebank_windowsDrive');
+    } catch {}
+
+    if (user?.id) {
+      for (const drv of previousDrives) {
+        if (drv?.driveLetter && (!drv.deviceId || drv.deviceId === localDeviceInfoRef.current.deviceId)) {
+          pendingRemoteUnmountLettersRef.current.add(drv.driveLetter);
+        }
+        syncDriveStateToSupabase(user.id, {
+          ...drv,
+          status: 'unmounted',
+          bridgeOnline: false,
+          updatedAt: nowIso
+        });
+      }
+    }
+
+    try {
+      const res = await fetch('http://127.0.0.1:8080/api/unmount', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ driveLetter: 'ALL' })
+      });
+      if (res.ok) pendingRemoteUnmountLettersRef.current.clear();
+    } catch {}
+
+    addToast('Unmounted all Cloud Drives across devices & File Explorer.', 'info');
   };
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -430,12 +559,65 @@ export function StorageProvider({ children }) {
       setActivityLogs(localLogs);
       setLoading(false);
 
-      // 2. Background Cloud Sync from Supabase (Cross-Device Master Index + Zombie Delete Reconciliation)
-      const [filesRes, foldersRes, remoteLogs] = await Promise.all([
+      // 2. Background Cloud Sync from Supabase (Cross-Device Master Index, Mounted Drives & Zombie Delete Reconciliation)
+      const [filesRes, foldersRes, remoteLogs, remoteDriveStates] = await Promise.all([
         fetchFilesFromSupabaseWithStatus(user.id),
         fetchFoldersFromSupabaseWithStatus(user.id),
-        fetchActivityLogsFromSupabase(user.id)
+        fetchActivityLogsFromSupabase(user.id),
+        fetchDriveStatesFromSupabase(user.id)
       ]);
+
+      // Reconcile cross-device PC drives across all devices signed into this account
+      if (Array.isArray(remoteDriveStates)) {
+        const myDevId = localDeviceInfoRef.current.deviceId;
+        const myDevName = localDeviceInfoRef.current.deviceName;
+        const remoteMap = new Map();
+        const unmountedIds = new Set();
+
+        for (const rd of remoteDriveStates) {
+          if (!rd?.id) continue;
+          if (rd.status === 'unmounted') {
+            unmountedIds.add(rd.id);
+            const belongsHere =
+              !rd.deviceId ||
+              rd.deviceId === myDevId ||
+              (rd.deviceName && rd.deviceName === myDevName);
+            if (belongsHere && rd.driveLetter) {
+              pendingRemoteUnmountLettersRef.current.add(rd.driveLetter);
+            }
+          } else {
+            remoteMap.set(rd.id, rd);
+          }
+        }
+
+        // Preserve unsynced local drives unless remotely unmounted
+        for (const ld of mountedDrivesRef.current) {
+          if (!ld?.id || unmountedIds.has(ld.id)) continue;
+          if (ld.userId && ld.userId !== user.id) continue;
+          if (!remoteMap.has(ld.id)) {
+            remoteMap.set(ld.id, ld);
+          }
+        }
+
+        const reconciledDrives = Array.from(remoteMap.values()).sort(
+          (a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0)
+        );
+        mountedDrivesRef.current = reconciledDrives;
+        setMountedDrives(reconciledDrives);
+        persistLocalDrivesCache(reconciledDrives, user.id);
+
+        if (pendingRemoteUnmountLettersRef.current.size > 0) {
+          for (const ltr of Array.from(pendingRemoteUnmountLettersRef.current)) {
+            fetch('http://127.0.0.1:8080/api/unmount', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ driveLetter: ltr })
+            })
+              .then(r => { if (r.ok) pendingRemoteUnmountLettersRef.current.delete(ltr); })
+              .catch(() => {});
+          }
+        }
+      }
 
       const remoteFiles = filesRes.items || [];
       const remoteFolders = foldersRes.items || [];
@@ -612,8 +794,21 @@ export function StorageProvider({ children }) {
       setFiles([]);
       setFolders([]);
       setActivityLogs([]);
+      mountedDrivesRef.current = [];
+      setMountedDrives([]);
       setLoading(false);
       return;
+    }
+
+    try {
+      const scopedDrivesRaw = localStorage.getItem(`storagebank_mounted_drives_${user.id}`);
+      const scopedDrives = scopedDrivesRaw ? JSON.parse(scopedDrivesRaw) : [];
+      const cleanScoped = Array.isArray(scopedDrives) ? scopedDrives : [];
+      mountedDrivesRef.current = cleanScoped;
+      setMountedDrives(cleanScoped);
+    } catch {
+      mountedDrivesRef.current = [];
+      setMountedDrives([]);
     }
 
     reloadVaultRef.current();
@@ -643,6 +838,13 @@ export function StorageProvider({ children }) {
           dbDeleteFolder(deletedId);
           foldersRef.current = foldersRef.current.filter(f => f.id !== deletedId);
           setFolders(prev => prev.filter(f => f.id !== deletedId));
+        } else if (payload.table === 'activity_logs') {
+          setMountedDrives(prev => {
+            const next = prev.filter(d => d.id !== deletedId);
+            mountedDrivesRef.current = next;
+            persistLocalDrivesCacheRef.current(next, user.id);
+            return next;
+          });
         }
         return;
       }
@@ -709,18 +911,58 @@ export function StorageProvider({ children }) {
         return;
       }
 
-      if (payload.table === 'activity_logs' && payload.new && payload.eventType === 'INSERT') {
+      if (payload.table === 'activity_logs' && payload.new) {
         const row = payload.new;
-        const mappedLog = {
-          id: row.id,
-          userId: row.user_id,
-          action: row.action,
-          details: row.details,
-          timestamp: row.timestamp,
-          status: row.status
-        };
-        logActivityDB(mappedLog);
-        setActivityLogs(prev => prev.some(l => l.id === mappedLog.id) ? prev : [mappedLog, ...prev]);
+        if (row.action === 'PC_DRIVE_STATE') {
+          try {
+            const parsed = typeof row.details === 'string' ? JSON.parse(row.details) : (row.details || {});
+            const driveRec = {
+              ...parsed,
+              id: row.id,
+              status: row.status || parsed.status || 'mounted',
+              updatedAt: parsed.updatedAt || row.timestamp
+            };
+            const myDevId = localDeviceInfoRef.current.deviceId;
+            if (driveRec.status === 'unmounted') {
+              setMountedDrives(prev => {
+                const next = prev.filter(d => d.id !== driveRec.id);
+                mountedDrivesRef.current = next;
+                persistLocalDrivesCacheRef.current(next, user.id);
+                return next;
+              });
+              if ((!driveRec.deviceId || driveRec.deviceId === myDevId) && driveRec.driveLetter) {
+                pendingRemoteUnmountLettersRef.current.add(driveRec.driveLetter);
+                fetch('http://127.0.0.1:8080/api/unmount', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ driveLetter: driveRec.driveLetter })
+                })
+                  .then(r => { if (r.ok) pendingRemoteUnmountLettersRef.current.delete(driveRec.driveLetter); })
+                  .catch(() => {});
+              }
+            } else {
+              setMountedDrives(prev => {
+                const next = [driveRec, ...prev.filter(d => d.id !== driveRec.id)];
+                mountedDrivesRef.current = next;
+                persistLocalDrivesCacheRef.current(next, user.id);
+                return next;
+              });
+            }
+          } catch {}
+          return;
+        }
+        if (payload.eventType === 'INSERT') {
+          const mappedLog = {
+            id: row.id,
+            userId: row.user_id,
+            action: row.action,
+            details: row.details,
+            timestamp: row.timestamp,
+            status: row.status
+          };
+          logActivityDB(mappedLog);
+          setActivityLogs(prev => prev.some(l => l.id === mappedLog.id) ? prev : [mappedLog, ...prev]);
+        }
       }
     });
 
@@ -780,6 +1022,64 @@ export function StorageProvider({ children }) {
         bridgeProbeFailedCountRef.current = 0;
         setBridgeConnected(true);
         const statusData = await statusRes.json();
+
+        // Sync real Windows hostname & persistent deviceId from local bridge
+        if (statusData.deviceId && (
+          localDeviceInfoRef.current.deviceId !== statusData.deviceId ||
+          (statusData.deviceName && localDeviceInfoRef.current.deviceName !== statusData.deviceName)
+        )) {
+          const updatedDev = {
+            deviceId: statusData.deviceId,
+            deviceName: statusData.deviceName || localDeviceInfoRef.current.deviceName
+          };
+          localDeviceInfoRef.current = updatedDev;
+          setLocalDeviceInfo(updatedDev);
+          try {
+            localStorage.setItem('storagebank_device_id', updatedDev.deviceId);
+            localStorage.setItem('storagebank_device_name', updatedDev.deviceName);
+          } catch {}
+        }
+
+        // Adopt active drives discovered directly on this PC bridge (when not marked unmounted)
+        if (Array.isArray(statusData.mountedDrives) && statusData.mountedDrives.length > 0 && (!statusData.userId || statusData.userId === user.id)) {
+          let changedLocal = false;
+          const nextDrives = [...mountedDrivesRef.current];
+          for (const bd of statusData.mountedDrives) {
+            if (!bd || bd.status === 'unmounted' || !bd.driveLetter) continue;
+            if (pendingRemoteUnmountLettersRef.current.has(bd.driveLetter)) continue;
+            const letterClean = bd.driveLetter.replace(':', '').trim().toUpperCase();
+            const devId = statusData.deviceId || bd.deviceId || localDeviceInfoRef.current.deviceId;
+            const canonicalId = `pc_drive_${user.id}_${devId}_${letterClean}`;
+            const normalized = {
+              ...bd,
+              id: canonicalId,
+              userId: user.id,
+              deviceId: devId,
+              deviceName: statusData.deviceName || bd.deviceName || localDeviceInfoRef.current.deviceName,
+              status: 'mounted',
+              bridgeOnline: true
+            };
+            const existingIdx = nextDrives.findIndex(d => d.id === canonicalId || (d.driveLetter === bd.driveLetter && d.deviceId === devId));
+            if (existingIdx < 0) {
+              nextDrives.unshift(normalized);
+              changedLocal = true;
+              syncDriveStateToSupabase(user.id, normalized);
+            } else if (
+              nextDrives[existingIdx].statusSubtitle !== normalized.statusSubtitle ||
+              nextDrives[existingIdx].quotaBytes !== normalized.quotaBytes ||
+              !nextDrives[existingIdx].bridgeOnline
+            ) {
+              nextDrives[existingIdx] = { ...nextDrives[existingIdx], ...normalized };
+              changedLocal = true;
+            }
+          }
+          if (changedLocal) {
+            mountedDrivesRef.current = nextDrives;
+            setMountedDrives(nextDrives);
+            persistLocalDrivesCacheRef.current(nextDrives, user.id);
+          }
+        }
+
         const events = Array.isArray(statusData.explorerEvents) ? statusData.explorerEvents : [];
 
         if (events.length > 0) {
@@ -897,8 +1197,9 @@ export function StorageProvider({ children }) {
         const activeF = (filesRef.current || []).filter(f => !f.inTrash);
         const activeFold = (foldersRef.current || []).filter(fd => !fd.inTrash);
         const totalB = activeF.reduce((acc, f) => acc + (f.size || 0), 0);
+        const unmountLetters = Array.from(pendingRemoteUnmountLettersRef.current);
 
-        let syncSig = `${planObj.quotaBytes}|${totalB}|${planObj.displayName}|${activeFold.length}:${activeF.length}`;
+        let syncSig = `${user.id}|${planObj.quotaBytes}|${totalB}|${planObj.displayName}|${activeFold.length}:${activeF.length}|u:${unmountLetters.join(',')}`;
         for (let i = 0; i < activeFold.length; i++) {
           const fd = activeFold[i];
           syncSig += `|d:${fd.id}:${fd.name}:${fd.parentId || ''}:${fd.updatedAt || ''}`;
@@ -908,15 +1209,36 @@ export function StorageProvider({ children }) {
           syncSig += `|f:${f.id}:${f.name}:${f.folderId || ''}:${f.updatedAt || ''}:${f.telegramFileId ? 1 : 0}`;
         }
 
-        if (syncSig === lastPushedBridgeSigRef.current) {
+        if (syncSig === lastPushedBridgeSigRef.current && unmountLetters.length === 0) {
           isSyncing = false;
           return;
         }
+
+        let sessionTokens = {};
+        try {
+          const { data: sessData } = await supabase.auth.getSession();
+          if (sessData?.session) {
+            sessionTokens = {
+              accessToken: sessData.session.access_token || null,
+              refreshToken: sessData.session.refresh_token || null
+            };
+          }
+        } catch {}
 
         const syncRes = await fetch('http://127.0.0.1:8080/api/sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            userId: user.id,
+            unmountLetters,
+            config: {
+              apiOrigin: typeof window !== 'undefined' ? window.location.origin : '',
+              supabaseUrl: SUPABASE_URL,
+              supabaseAnonKey: SUPABASE_ANON_KEY,
+              userId: user.id,
+              userEmail: user.email || null,
+              ...sessionTokens
+            },
             files: activeF.map(f => ({
               id: f.id,
               name: f.name,
@@ -945,6 +1267,9 @@ export function StorageProvider({ children }) {
         });
         if (syncRes.ok) {
           lastPushedBridgeSigRef.current = syncSig;
+          if (unmountLetters.length > 0) {
+            pendingRemoteUnmountLettersRef.current.clear();
+          }
         }
       } catch {
         // Local bridge daemon not active — back off cleanly so console/network stays quiet
@@ -2315,6 +2640,7 @@ export function StorageProvider({ children }) {
       deletePermanently,
       renameItem,
       mountedDrives,
+      localDeviceInfo,
       unmountDrive,
       registerDrive,
       isDriveModalOpen,

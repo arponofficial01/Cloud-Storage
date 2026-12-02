@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useStorage } from '../context/StorageContext';
 import { useAuth } from '../context/AuthContext';
 import { getPlanQuota, formatBytes } from '../utils/planQuotas';
+import { supabase, SUPABASE_URL, SUPABASE_ANON_KEY } from '../lib/supabaseClient';
 import {
   X,
   Trash2,
@@ -13,7 +14,8 @@ import {
   Cloud,
   RefreshCw,
   Zap,
-  Loader2
+  Loader2,
+  Laptop
 } from 'lucide-react';
 
 const BRIDGE_API = 'http://127.0.0.1:8080';
@@ -23,8 +25,10 @@ export function WindowsDriveModal() {
     isDriveModalOpen,
     setIsDriveModalOpen,
     mountedDrives,
+    localDeviceInfo,
     unmountDrive,
     registerDrive,
+    disconnectWindowsFolder,
     reconnectBridge,
     storageStats,
     files,
@@ -39,6 +43,7 @@ export function WindowsDriveModal() {
   const [bridgeOnline, setBridgeOnline] = useState(false);
   const [mountingLive, setMountingLive] = useState(false);
   const [syncingBridge, setSyncingBridge] = useState(false);
+  const [cleaningDrives, setCleaningDrives] = useState(false);
 
   const planInfo = getPlanQuota(user?.plan);
   const usedBytes = storageStats?.totalBytes || 0;
@@ -46,6 +51,27 @@ export function WindowsDriveModal() {
   const freeBytes = Math.max(0, quotaBytes - usedBytes);
   const activeFilesCount = (files || []).filter(f => !f.inTrash).length;
   const activeFoldersCount = (folders || []).filter(f => !f.inTrash).length;
+
+  const buildBridgeConfig = useCallback(async () => {
+    let accessToken = null;
+    let refreshToken = null;
+    try {
+      const { data } = await supabase.auth.getSession();
+      accessToken = data?.session?.access_token || null;
+      refreshToken = data?.session?.refresh_token || null;
+    } catch {}
+    return {
+      apiOrigin: typeof window !== 'undefined' ? window.location.origin : '',
+      supabaseUrl: SUPABASE_URL,
+      supabaseAnonKey: SUPABASE_ANON_KEY,
+      userId: user?.id || null,
+      userEmail: user?.email || null,
+      accessToken,
+      refreshToken,
+      planName: planInfo.displayName,
+      quotaBytes
+    };
+  }, [user?.id, user?.email, planInfo.displayName, quotaBytes]);
 
   const checkAndSyncBridge = useCallback(async () => {
     try {
@@ -80,10 +106,14 @@ export function WindowsDriveModal() {
           updatedAt: f.updatedAt
         }));
 
+      const config = await buildBridgeConfig();
+
       await fetch(`${BRIDGE_API}/api/sync`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          userId: user?.id || null,
+          config,
           files: cleanFiles,
           folders: cleanFolders,
           quotaBytes,
@@ -94,7 +124,7 @@ export function WindowsDriveModal() {
     } catch {
       setBridgeOnline(false);
     }
-  }, [files, folders, quotaBytes, usedBytes, planInfo.displayName]);
+  }, [files, folders, quotaBytes, usedBytes, planInfo.displayName, user?.id, buildBridgeConfig]);
 
   useEffect(() => {
     if (isDriveModalOpen) {
@@ -106,13 +136,17 @@ export function WindowsDriveModal() {
   if (!isDriveModalOpen) return null;
 
   const driveLetters = ['Z:', 'Y:', 'X:', 'W:', 'V:', 'U:', 'T:', 'S:', 'R:', 'P:', 'O:', 'N:', 'M:', 'L:'];
-  const usedLetters = mountedDrives.map(d => d.driveLetter);
+  const localDrives = mountedDrives.filter(
+    d => !d.deviceId || d.deviceId === localDeviceInfo?.deviceId || d.deviceId === 'local'
+  );
+  const usedLetters = localDrives.map(d => d.driveLetter);
   const isSelectedLetterUsed = usedLetters.includes(selectedLetter);
 
   const handleLiveMountNow = async () => {
     const cleanName = driveName.trim() || 'StorageBank Cloud';
     setMountingLive(true);
     try {
+      const config = await buildBridgeConfig();
       await checkAndSyncBridge();
 
       const activeWithBlobs = (files || [])
@@ -140,19 +174,24 @@ export function WindowsDriveModal() {
           quotaBytes,
           usedBytes,
           planName: planInfo.displayName,
+          config,
           openExplorer: true
         })
       });
 
       if (!res.ok) throw new Error('Bridge mount endpoint did not respond');
-      await res.json();
+      const mountData = await res.json();
 
       if (reconnectBridge) reconnectBridge();
-      registerDrive(cleanName, selectedLetter);
+      registerDrive(cleanName, selectedLetter, {
+        deviceId: mountData?.deviceId || localDeviceInfo?.deviceId,
+        deviceName: mountData?.deviceName || localDeviceInfo?.deviceName,
+        bridgeOnline: true
+      });
       setJustMounted({ name: cleanName, letter: selectedLetter, mode: 'live' });
       addToast(`Mounted "${cleanName} (${selectedLetter})" under This PC > Devices and drives!`, 'success');
     } catch {
-      handleGenerateBat();
+      await handleGenerateBat();
     } finally {
       setMountingLive(false);
     }
@@ -167,16 +206,19 @@ export function WindowsDriveModal() {
   };
 
   const handleUnmountDrive = async (drive) => {
-    if (bridgeOnline) {
+    await unmountDrive(drive);
+  };
+
+  const handleRemoveAllEverywhere = async () => {
+    setCleaningDrives(true);
+    try {
+      await disconnectWindowsFolder();
       try {
-        await fetch(`${BRIDGE_API}/api/unmount`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ driveLetter: drive.driveLetter })
-        });
+        await fetch(`${BRIDGE_API}/api/cleanup`, { method: 'POST' });
       } catch {}
+    } finally {
+      setCleaningDrives(false);
     }
-    unmountDrive(drive.id);
   };
 
   const getClsidForLetter = (letter) => {
@@ -185,14 +227,32 @@ export function WindowsDriveModal() {
     return `{B9E83A14-46C1-4D56-8A33-87E7BC8528${hexCode}}`;
   };
 
-  const buildPs1 = (letter, name) => {
-    const safeName = (name || 'StorageBank Cloud').trim().replace(/'/g, '');
+  const buildPs1 = (letter, name, sessionTokens = {}) => {
+    const safeName = (name || 'StorageBank Cloud').trim().replace(/['"`]/g, '');
     const letterClean = letter.replace(':', '').trim().toUpperCase();
     const clsid = getClsidForLetter(letterClean);
     const statusStr = `${formatBytes(freeBytes)} free of ${formatBytes(quotaBytes)}`;
+    const appOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+    const embeddedConfig = JSON.stringify({
+      apiOrigin: appOrigin,
+      supabaseUrl: SUPABASE_URL,
+      supabaseAnonKey: SUPABASE_ANON_KEY,
+      userId: user?.id || null,
+      userEmail: user?.email || null,
+      accessToken: sessionTokens.accessToken || null,
+      refreshToken: sessionTokens.refreshToken || null,
+      planName: planInfo.displayName,
+      quotaBytes,
+      driveName: safeName,
+      driveLetter: letter
+    });
+    const cfgBytes = new TextEncoder().encode(embeddedConfig);
+    let cfgBin = '';
+    for (let i = 0; i < cfgBytes.length; i++) cfgBin += String.fromCharCode(cfgBytes[i]);
+    const configB64 = btoa(cfgBin);
 
     return [
-      `# StorageBank Cloud Drive Mounter (${letter})`,
+      `# StorageBank Universal Cloud Drive Installer (${letter})`,
       `$ErrorActionPreference = "SilentlyContinue"`,
       `$Letter = "${letter}"`,
       `$LetterClean = "${letterClean}"`,
@@ -200,128 +260,143 @@ export function WindowsDriveModal() {
       `$StorageStatus = "${statusStr}"`,
       `$UncTarget = "\\\\127.0.0.1@8080\\DavWWWRoot\\vault"`,
       `$Clsid = "${clsid}"`,
+      `$AppOrigin = "${appOrigin}"`,
+      `$ConfigB64 = "${configB64}"`,
       ``,
-      `cmd /c "net use $Letter /delete /y >nul 2>&1"`,
-      `cmd /c "subst $Letter /d >nul 2>&1"`,
-      `Remove-Item -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons\\$LetterClean" -Recurse -Force -ErrorAction SilentlyContinue`,
-      `try { Start-Service -Name WebClient -ErrorAction SilentlyContinue } catch {}`,
-      ``,
-      `$bridgeActive = Test-NetConnection -ComputerName 127.0.0.1 -Port 8080 -InformationLevel Quiet -WarningAction SilentlyContinue`,
-      `if (-not $bridgeActive) {`,
-      `    $localBridge = Join-Path $PSScriptRoot "virtual-cloud-bridge.cjs"`,
-      `    $appDataVbs = Join-Path $env:APPDATA "StorageBank\\Start-StorageBank-Bridge.vbs"`,
-      `    if (Test-Path $localBridge) {`,
-      `        Start-Process -FilePath "node" -ArgumentList "\`"$localBridge\`"" -WindowStyle Hidden`,
-      `    } elseif (Test-Path $appDataVbs) {`,
-      `        Start-Process -FilePath "wscript.exe" -ArgumentList "\`"$appDataVbs\`""`,
-      `    }`,
-      `    Start-Sleep -Seconds 2`,
-      `}`,
+      `Write-Host "=========================================================================" -ForegroundColor Cyan`,
+      `Write-Host "  STORAGEBANK CLOUD DRIVE INSTALLER ($DriveName)" -ForegroundColor Cyan`,
+      `Write-Host "  Cloud Plan: ${planInfo.displayName} ($StorageStatus)" -ForegroundColor Green`,
+      `Write-Host "=========================================================================" -ForegroundColor Cyan`,
       ``,
       `$appDir = Join-Path $env:APPDATA "StorageBank"`,
       `if (!(Test-Path $appDir)) { New-Item -ItemType Directory -Path $appDir -Force | Out-Null }`,
-      `$icoFile = Join-Path $appDir "storagebank_logo.ico"`,
-      `try { Invoke-WebRequest -Uri "http://127.0.0.1:8080/logo.ico" -OutFile $icoFile -UseBasicParsing } catch {}`,
-      `$iconTarget = if (Test-Path $icoFile) { $icoFile } else { "$env:SystemRoot\\System32\\imageres.dll,-1043" }`,
       ``,
-      `$clsidPath = "HKCU:\\Software\\Classes\\CLSID\\$Clsid"`,
-      `New-Item -Path $clsidPath -Force | Out-Null`,
-      `Set-ItemProperty -Path $clsidPath -Name "(default)" -Value $DriveName -Force`,
-      `Set-ItemProperty -Path $clsidPath -Name "LocalizedString" -Value $DriveName -Force`,
-      `Set-ItemProperty -Path $clsidPath -Name "TileInfo" -Value "prop:System.ItemAuthors" -Force`,
-      `Set-ItemProperty -Path $clsidPath -Name "System.ItemAuthors" -Value $StorageStatus -Force`,
-      `Set-ItemProperty -Path $clsidPath -Name "InfoTip" -Value "$DriveName • $StorageStatus" -Force`,
-      `New-Item -Path "$clsidPath\\DefaultIcon" -Force | Out-Null`,
-      `Set-ItemProperty -Path "$clsidPath\\DefaultIcon" -Name "(default)" -Value $iconTarget -Force`,
-      `New-Item -Path "$clsidPath\\InprocServer32" -Force | Out-Null`,
-      `Set-ItemProperty -Path "$clsidPath\\InprocServer32" -Name "(default)" -Value "$env:SystemRoot\\system32\\shdocvw.dll" -Force`,
-      `Set-ItemProperty -Path "$clsidPath\\InprocServer32" -Name "ThreadingModel" -Value "Apartment" -Force`,
-      `New-Item -Path "$clsidPath\\Instance" -Force | Out-Null`,
-      `Set-ItemProperty -Path "$clsidPath\\Instance" -Name "CLSID" -Value "{0E5AAE11-A475-4c5b-AB00-C66DE400274E}" -Force`,
-      `New-Item -Path "$clsidPath\\Instance\\InitPropertyBag" -Force | Out-Null`,
-      `Set-ItemProperty -Path "$clsidPath\\Instance\\InitPropertyBag" -Name "TargetFolderPath" -Value $UncTarget -Force`,
-      `New-Item -Path "$clsidPath\\Shell\\Open\\Command" -Force | Out-Null`,
-      `Set-ItemProperty -Path "$clsidPath\\Shell\\Open\\Command" -Name "(default)" -Value "explorer.exe \`"$UncTarget\`"" -Force`,
-      `New-Item -Path "$clsidPath\\ShellFolder" -Force | Out-Null`,
-      `Set-ItemProperty -Path "$clsidPath\\ShellFolder" -Name "Attributes" -Value ([int]0x48800108) -Type DWord -Force`,
-      `Set-ItemProperty -Path "$clsidPath\\ShellFolder" -Name "PinToNameSpaceTree" -Value "" -Force`,
-      `Set-ItemProperty -Path "$clsidPath\\ShellFolder" -Name "QueryForOverlay" -Value "" -Force`,
-      `Set-ItemProperty -Path "$clsidPath\\ShellFolder" -Name "wantsFORPARSING" -Value "" -Force`,
-      `$nsPath = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace\\$Clsid"`,
-      `New-Item -Path $nsPath -Force | Out-Null`,
-      `Set-ItemProperty -Path $nsPath -Name "(default)" -Value $DriveName -Force`,
-      `$wcLimit = (Get-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" -Name "FileSizeLimitInBytes" -ErrorAction SilentlyContinue).FileSizeLimitInBytes`,
-      `if ($null -eq $wcLimit -or [uint32]$wcLimit -lt 100000000) {`,
-      `    try { Start-Process powershell.exe -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-Command","Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters' -Name 'FileSizeLimitInBytes' -Value 0xFFFFFFFF -Type DWord -Force; Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue" -Verb RunAs -Wait } catch {}`,
-      `}`,
-      `Start-Process explorer.exe -ArgumentList "shell:MyComputerFolder"`
-    ].join('\r\n');
-  };
-
-  const buildBat = (letter, name) => {
-    const safeName = (name || 'StorageBank Cloud').trim().replace(/["()]/g, '');
-    const letterClean = letter.replace(':', '').trim().toUpperCase();
-    const clsid = getClsidForLetter(letterClean);
-    const statusStr = `${formatBytes(freeBytes)} free of ${formatBytes(quotaBytes)}`;
-
-    return [
-      `@echo off`,
-      `title ${safeName} (${letter})`,
-      `cls`,
-      `echo =========================================================================`,
-      `echo       STORAGEBANK CLOUD DRIVE (${letter})`,
-      `echo =========================================================================`,
-      `echo  Drive Name   : ${safeName} (${letter})`,
-      `echo  Capacity     : ${statusStr} (${planInfo.displayName})`,
-      `echo  Location     : This PC ^> Devices and drives`,
-      `echo =========================================================================`,
-      `echo.`,
-      `net use ${letter} /delete /y >nul 2>&1`,
-      `subst ${letter} /d >nul 2>&1`,
-      `net start webclient >nul 2>&1`,
-      `netstat -ano | findstr :8080 >nul 2>&1`,
-      `if errorlevel 1 (`,
-      `    if exist "%~dp0virtual-cloud-bridge.cjs" (`,
-      `        start /min "" node "%~dp0virtual-cloud-bridge.cjs"`,
-      `    ) else if exist "%APPDATA%\\StorageBank\\Start-StorageBank-Bridge.vbs" (`,
-      `        start "" wscript.exe "%APPDATA%\\StorageBank\\Start-StorageBank-Bridge.vbs"`,
+      `# Save user cloud credentials & proxy config so Explorer syncs cleanly on ANY PC`,
+      `$cfgPath = Join-Path $appDir "bridge-config.json"`,
+      `$cfgBytes = [System.Convert]::FromBase64String($ConfigB64)`,
+      `[System.IO.File]::WriteAllBytes($cfgPath, $cfgBytes)`,
+      ``,
+      `# Locate or install Node.js LTS cleanly on fresh laptops`,
+      `function Find-NodeExe {`,
+      `    $cmd = Get-Command node -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source`,
+      `    if ($cmd -and (Test-Path $cmd)) { return $cmd }`,
+      `    $cands = @(`,
+      `        "$env:ProgramFiles\\nodejs\\node.exe",`,
+      `        "\${env:ProgramFiles(x86)}\\nodejs\\node.exe",`,
+      `        "$env:LOCALAPPDATA\\Programs\\nodejs\\node.exe"`,
       `    )`,
-      `    timeout /t 2 /nobreak >nul 2>&1`,
-      `)`,
-      `if not exist "%APPDATA%\\StorageBank" mkdir "%APPDATA%\\StorageBank"`,
-      `powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Invoke-WebRequest -Uri 'http://127.0.0.1:8080/logo.ico' -OutFile '$env:APPDATA\\StorageBank\\storagebank_logo.ico' -UseBasicParsing } catch {}" >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}" /ve /d "${safeName} (${letter})" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}" /v "LocalizedString" /d "${safeName} (${letter})" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}" /v "TileInfo" /d "prop:System.ItemAuthors" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}" /v "System.ItemAuthors" /d "${statusStr}" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}" /v "InfoTip" /d "${safeName} (${letter}) • ${statusStr}" /f >nul 2>&1`,
-      `if exist "%APPDATA%\\StorageBank\\storagebank_logo.ico" (`,
-      `    reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\DefaultIcon" /ve /d "%APPDATA%\\StorageBank\\storagebank_logo.ico" /f >nul 2>&1`,
-      `) else (`,
-      `    reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\DefaultIcon" /ve /d "%SystemRoot%\\System32\\imageres.dll,-1043" /f >nul 2>&1`,
-      `)`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\InprocServer32" /ve /d "%SystemRoot%\\system32\\shdocvw.dll" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\InprocServer32" /v "ThreadingModel" /d "Apartment" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\Instance" /v "CLSID" /d "{0E5AAE11-A475-4c5b-AB00-C66DE400274E}" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\Instance\\InitPropertyBag" /v "TargetFolderPath" /d "\\\\127.0.0.1@8080\\DavWWWRoot\\vault" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\Shell\\Open\\Command" /ve /d "explorer.exe \\"\\\\127.0.0.1@8080\\DavWWWRoot\\vault\\"" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\ShellFolder" /v "Attributes" /t REG_DWORD /d 1216348424 /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\ShellFolder" /v "PinToNameSpaceTree" /d "" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\ShellFolder" /v "QueryForOverlay" /d "" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\ShellFolder" /v "wantsFORPARSING" /d "" /f >nul 2>&1`,
-      `reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace\\${clsid}" /ve /d "${safeName} (${letter})" /f >nul 2>&1`,
-      `reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" /v FileSizeLimitInBytes | findstr /i "0xffffffff" >nul 2>&1`,
-      `if errorlevel 1 (`,
-      `    powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-Command','Set-ItemProperty -Path ''HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters'' -Name ''FileSizeLimitInBytes'' -Value 0xFFFFFFFF -Type DWord -Force; Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue' -Verb RunAs -Wait } catch {}" >nul 2>&1`,
-      `)`,
-      `echo SUCCESS: ${safeName} (${letter}) is now available in This PC ^> Devices and drives!`,
-      `start "" explorer.exe "shell:MyComputerFolder"`,
-      `pause`
+      `    foreach ($c in $cands) { if (Test-Path $c) { return $c } }`,
+      `    return $null`,
+      `}`,
+      `$nodeExe = Find-NodeExe`,
+      `if (-not $nodeExe) {`,
+      `    Write-Host "Installing Node.js LTS runtime for StorageBank Cloud Bridge..." -ForegroundColor Yellow`,
+      `    $winget = Get-Command winget -ErrorAction SilentlyContinue`,
+      `    if ($winget) {`,
+      `        & winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements`,
+      `        $nodeExe = Find-NodeExe`,
+      `    }`,
+      `    if (-not $nodeExe) {`,
+      `        Write-Host "Please install Node.js LTS from https://nodejs.org and re-run this installer." -ForegroundColor Red`,
+      `        return`,
+      `    }`,
+      `}`,
+      ``,
+      `# Install or update standalone virtual-cloud-bridge.cjs from StorageBank web app`,
+      `$installedBridge = Join-Path $appDir "virtual-cloud-bridge.cjs"`,
+      `$scriptFolder = if ($env:SB_SCRIPT_DIR) { $env:SB_SCRIPT_DIR.TrimEnd('\\') } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }`,
+      `$localBridge = Join-Path $scriptFolder "virtual-cloud-bridge.cjs"`,
+      `if (Test-Path $localBridge) {`,
+      `    Copy-Item -Path $localBridge -Destination $installedBridge -Force`,
+      `} elseif ($AppOrigin) {`,
+      `    Write-Host "Downloading StorageBank Cloud Bridge engine..." -ForegroundColor Cyan`,
+      `    try {`,
+      `        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12`,
+      `        Invoke-WebRequest -Uri "$AppOrigin/storagebank-bridge.cjs" -OutFile $installedBridge -UseBasicParsing -TimeoutSec 30`,
+      `    } catch {`,
+      `        Write-Host "Could not download bridge from $AppOrigin/storagebank-bridge.cjs : $($_.Exception.Message)" -ForegroundColor Red`,
+      `    }`,
+      `}`,
+      ``,
+      `# Ensure Windows WebClient service + 4 GB limit + fast WebDAV timeouts`,
+      `$wc = Get-Service -Name WebClient -ErrorAction SilentlyContinue`,
+      `$wcLimit = (Get-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" -Name "FileSizeLimitInBytes" -ErrorAction SilentlyContinue).FileSizeLimitInBytes`,
+      `$needsWcSetup = (-not $wc) -or ($wc.Status -ne "Running") -or ($null -eq $wcLimit) -or ([uint32]$wcLimit -lt 100000000)`,
+      `if ($needsWcSetup) {`,
+      `    Write-Host "Configuring Windows WebClient service & 4 GB Cloud Drive support (click Yes on UAC prompt)..." -ForegroundColor Yellow`,
+      `    try {`,
+      `        $wcScript = '$p="HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters"; if(!(Test-Path $p)){New-Item -Path $p -Force|Out-Null}; Set-ItemProperty -Path $p -Name "FileSizeLimitInBytes" -Value 0xFFFFFFFF -Type DWord -Force; Set-ItemProperty -Path $p -Name "FileAttributesLimitInBytes" -Value 0x01000000 -Type DWord -Force; Set-ItemProperty -Path $p -Name "SendReceiveTimeoutInSec" -Value 1800 -Type DWord -Force; Set-ItemProperty -Path $p -Name "LocalServerTimeoutInSec" -Value 60 -Type DWord -Force; Set-ItemProperty -Path $p -Name "ServerNotFoundCacheLifeTimeInSec" -Value 5 -Type DWord -Force; Set-Service -Name WebClient -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service -Name WebClient -ErrorAction SilentlyContinue; Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue'`,
+      `        Start-Process powershell.exe -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-Command",$wcScript -Verb RunAs -Wait`,
+      `    } catch {}`,
+      `}`,
+      ``,
+      `# Restart or launch StorageBank Bridge daemon with fresh cloud config`,
+      `$existingBridgeProcs = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*virtual-cloud-bridge.cjs*' }`,
+      `if ($existingBridgeProcs) {`,
+      `    foreach ($bp in $existingBridgeProcs) { try { Stop-Process -Id $bp.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }`,
+      `    Start-Sleep -Milliseconds 300`,
+      `}`,
+      ``,
+      `$vbsStart = Join-Path $appDir "Start-StorageBank-Bridge.vbs"`,
+      `$vbsBody = "Set objShell = CreateObject(\`"WScript.Shell\`")\`r\`nstrCmd = \`"\`"\`"$nodeExe\`"\`"\`" \`"\`"\`"$installedBridge\`"\`"\`"\`"\`r\`nobjShell.Run strCmd, 0, False"`,
+      `Set-Content -Path $vbsStart -Value $vbsBody -Encoding ASCII -Force`,
+      `$startupDir = Join-Path $env:APPDATA "Microsoft\\Windows\\Start Menu\\Programs\\Startup"`,
+      `if (Test-Path $startupDir) { Set-Content -Path (Join-Path $startupDir "StorageBank-CloudDrive.vbs") -Value $vbsBody -Encoding ASCII -Force }`,
+      `Start-Process -FilePath "wscript.exe" -ArgumentList "\`"$vbsStart\`""`,
+      ``,
+      `Write-Host "Starting StorageBank Cloud Bridge on 127.0.0.1:8080..." -ForegroundColor Cyan`,
+      `$bridgeUp = $false`,
+      `for ($t = 0; $t -lt 30; $t++) {`,
+      `    try {`,
+      `        $r = Invoke-WebRequest -Uri "http://127.0.0.1:8080/api/status?peek=1" -UseBasicParsing -TimeoutSec 2`,
+      `        if ($r.StatusCode -eq 200) { $bridgeUp = $true; break }`,
+      `    } catch {}`,
+      `    Start-Sleep -Milliseconds 250`,
+      `}`,
+      ``,
+      `if ($bridgeUp) {`,
+      `    $mountBody = @{ driveLetter = $Letter; driveName = "${safeName}"; quotaBytes = ${quotaBytes}; usedBytes = ${usedBytes}; planName = "${planInfo.displayName}"; openExplorer = $false } | ConvertTo-Json`,
+      `    try { Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/mount" -Method Post -ContentType "application/json" -Body $mountBody | Out-Null } catch {}`,
+      `} else {`,
+      `    Write-Host "WARNING: Bridge took too long to respond on port 8080." -ForegroundColor Yellow`,
+      `}`,
+      ``,
+      `# Warm WebDAV UNC path before opening Explorer so Windows NEVER opens Documents instead of the Vault`,
+      `$vaultReady = $false`,
+      `for ($w = 0; $w -lt 10; $w++) {`,
+      `    if ([System.IO.Directory]::Exists($UncTarget)) { $vaultReady = $true; break }`,
+      `    Start-Sleep -Milliseconds 300`,
+      `}`,
+      `Start-Process "explorer.exe" "shell:MyComputerFolder"`,
+      `if ($vaultReady) {`,
+      `    Start-Process "explorer.exe" "\`"$UncTarget\`""`,
+      `    Write-Host "SUCCESS: $DriveName mounted and opened directly in Cloud Vault!" -ForegroundColor Green`,
+      `} else {`,
+      `    Write-Host "Drive registered in This PC. Click $DriveName inside This PC once WebClient is active." -ForegroundColor Yellow`,
+      `}`
     ].join('\r\n');
   };
 
-  const downloadBat = (letter, name) => {
-    const content = buildBat(letter, name);
+  const buildBat = (letter, name, sessionTokens = {}) => {
+    const ps1 = buildPs1(letter, name, sessionTokens);
+    return [
+      `<# :`,
+      `@echo off`,
+      `set "SB_SCRIPT_DIR=%~dp0"`,
+      `copy /y "%~f0" "%TEMP%\\sb-mount-${letter.replace(':', '')}.ps1" >nul`,
+      `powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\\sb-mount-${letter.replace(':', '')}.ps1"`,
+      `del "%TEMP%\\sb-mount-${letter.replace(':', '')}.ps1" >nul 2>&1`,
+      `echo.`,
+      `pause`,
+      `exit /b`,
+      `#>`,
+      ps1
+    ].join('\r\n');
+  };
+
+  const downloadBat = async (letter, name) => {
+    const cfg = await buildBridgeConfig();
+    const content = buildBat(letter, name, cfg);
     const blob = new Blob([content], { type: 'application/x-bat' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -331,8 +406,9 @@ export function WindowsDriveModal() {
     URL.revokeObjectURL(url);
   };
 
-  const downloadPs1 = (letter, name) => {
-    const content = buildPs1(letter, name);
+  const downloadPs1 = async (letter, name) => {
+    const cfg = await buildBridgeConfig();
+    const content = buildPs1(letter, name, cfg);
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -342,17 +418,17 @@ export function WindowsDriveModal() {
     URL.revokeObjectURL(url);
   };
 
-  const handleGenerateBat = () => {
+  const handleGenerateBat = async () => {
     const cleanName = driveName.trim() || 'StorageBank Cloud';
-    registerDrive(cleanName, selectedLetter);
-    downloadBat(selectedLetter, cleanName);
+    registerDrive(cleanName, selectedLetter, { bridgeOnline });
+    await downloadBat(selectedLetter, cleanName);
     setJustMounted({ name: cleanName, letter: selectedLetter, mode: 'script' });
   };
 
-  const handleGeneratePs1 = () => {
+  const handleGeneratePs1 = async () => {
     const cleanName = driveName.trim() || 'StorageBank Cloud';
-    registerDrive(cleanName, selectedLetter);
-    downloadPs1(selectedLetter, cleanName);
+    registerDrive(cleanName, selectedLetter, { bridgeOnline });
+    await downloadPs1(selectedLetter, cleanName);
     setJustMounted({ name: cleanName, letter: selectedLetter, mode: 'script' });
   };
 
@@ -660,78 +736,148 @@ export function WindowsDriveModal() {
             </div>
           </div>
 
-          {mountedDrives.length > 0 && (
+          {(mountedDrives.length > 0 || bridgeOnline) && (
             <div>
               <div style={{
-                fontSize: '0.72rem',
-                fontWeight: 600,
-                color: 'var(--text-muted)',
-                textTransform: 'uppercase',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px',
                 marginBottom: '8px'
               }}>
-                Mounted Cloud Drives ({mountedDrives.length})
+                <div style={{
+                  fontSize: '0.72rem',
+                  fontWeight: 600,
+                  color: 'var(--text-muted)',
+                  textTransform: 'uppercase'
+                }}>
+                  Connected Drives Across Your Devices ({mountedDrives.length})
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={handleRemoveAllEverywhere}
+                  disabled={cleaningDrives}
+                  title="Remove all drives across web, devices, and Windows File Explorer"
+                  style={{ padding: '3px 8px', fontSize: '0.7rem', color: 'var(--accent-rose)', gap: '4px' }}
+                >
+                  <Trash2 size={12} />
+                  <span>{cleaningDrives ? 'Cleaning...' : 'Remove All & Clean Explorer'}</span>
+                </button>
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                {mountedDrives.map(drive => (
-                  <div
-                    key={drive.id}
-                    style={{
-                      background: 'var(--bg-surface)',
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: '8px',
-                      padding: '10px 12px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '10px'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-                      <div style={{
-                        width: '30px',
-                        height: '30px',
-                        borderRadius: '7px',
-                        background: 'var(--accent-primary)',
-                        color: '#ffffff',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0
-                      }}>
-                        <Monitor size={14} />
-                      </div>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {drive.name} <span style={{ color: 'var(--accent-primary)' }}>({drive.driveLetter})</span>
-                        </div>
-                        <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-                          {formatBytes(freeBytes)} free of {formatBytes(quotaBytes)}
-                        </div>
-                      </div>
-                    </div>
+              {mountedDrives.length === 0 ? (
+                <div style={{
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--border-subtle)',
+                  fontSize: '0.74rem',
+                  color: 'var(--text-muted)'
+                }}>
+                  No active cloud drives mounted on this account. Use &ldquo;Remove All &amp; Clean Explorer&rdquo; if an inactive shortcut remains in File Explorer.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {mountedDrives.map(drive => {
+                    const isThisPc = !drive.deviceId || drive.deviceId === localDeviceInfo?.deviceId || drive.deviceId === 'local';
+                    const drvQuota = drive.quotaBytes || quotaBytes;
+                    const drvUsed = drive.usedBytes ?? usedBytes;
+                    const drvFree = Math.max(0, drvQuota - drvUsed);
+                    const deviceLabel = drive.deviceName || (isThisPc ? (localDeviceInfo?.deviceName || 'This Windows PC') : 'Remote PC');
+                    const isOnline = isThisPc ? bridgeOnline : Boolean(drive.bridgeOnline);
 
-                    <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={() => downloadBat(drive.driveLetter, drive.name)}
-                        style={{ padding: '4px 8px', fontSize: '0.72rem', borderRadius: '6px' }}
+                    return (
+                      <div
+                        key={drive.id}
+                        style={{
+                          background: 'var(--bg-surface)',
+                          border: '1px solid var(--border-subtle)',
+                          borderRadius: '8px',
+                          padding: '10px 12px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '10px'
+                        }}
                       >
-                        .BAT
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        onClick={() => handleUnmountDrive(drive)}
-                        title="Unmount Drive"
-                        style={{ padding: '4px 8px', fontSize: '0.72rem', color: 'var(--accent-rose)' }}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                          <div style={{
+                            width: '30px',
+                            height: '30px',
+                            borderRadius: '7px',
+                            background: isThisPc ? 'var(--accent-primary)' : 'var(--bg-input)',
+                            border: isThisPc ? 'none' : '1px solid var(--border-subtle)',
+                            color: isThisPc ? '#ffffff' : 'var(--text-primary)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0
+                          }}>
+                            {isThisPc ? <Monitor size={14} /> : <Laptop size={14} />}
+                          </div>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              flexWrap: 'wrap',
+                              fontSize: '0.82rem',
+                              fontWeight: 600,
+                              color: 'var(--text-primary)'
+                            }}>
+                              <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {drive.name} <span style={{ color: 'var(--accent-primary)' }}>({drive.driveLetter})</span>
+                              </span>
+                              <span style={{
+                                fontSize: '0.62rem',
+                                fontWeight: 700,
+                                padding: '1px 6px',
+                                borderRadius: '4px',
+                                background: isThisPc ? 'rgba(99, 102, 241, 0.14)' : 'var(--bg-input)',
+                                color: isThisPc ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                                border: '1px solid var(--border-subtle)'
+                              }}>
+                                {isThisPc ? `This PC • ${deviceLabel}` : deviceLabel}
+                              </span>
+                              <span style={{
+                                fontSize: '0.62rem',
+                                fontWeight: 600,
+                                color: isOnline ? 'var(--accent-emerald)' : 'var(--text-muted)'
+                              }}>
+                                {isOnline ? '● Online' : '○ Standby'}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                              {formatBytes(drvFree)} free of {formatBytes(drvQuota)} &bull; Mounted {drive.mountedAt || 'recently'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            onClick={() => downloadBat(drive.driveLetter, drive.name)}
+                            style={{ padding: '4px 8px', fontSize: '0.72rem', borderRadius: '6px' }}
+                            title="Download universal Windows installer for this drive"
+                          >
+                            .BAT
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            onClick={() => handleUnmountDrive(drive)}
+                            title="Unmount & remove from this PC and all devices"
+                            style={{ padding: '4px 8px', fontSize: '0.72rem', color: 'var(--accent-rose)' }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>
