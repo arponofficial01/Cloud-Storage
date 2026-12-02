@@ -95,6 +95,7 @@ export function AiCopilotDrawer({ isOpen, onClose }) {
     saveFile,
     setActivePreview,
     currentFolderId,
+    ensureFileBlob,
     addToast
   } = useStorage();
   const { user } = useAuth();
@@ -165,30 +166,40 @@ export function AiCopilotDrawer({ isOpen, onClose }) {
       const formattedTotal = formatBytes(totalBytes);
       const formattedQuota = formatBytes(storageStats?.quotaBytes || 1024 * 1024 * 1024 * 1024);
 
-      // Extract readable text from up to 4 relevant documents/code files in the vault so Gemini can read & summarize them
+      // Extract readable text from up to 4 relevant documents/code files in the vault (hydrates cloud-only matches on demand)
       const qLower = query.toLowerCase();
       const candidateDocs = activeFiles
-        .filter(f => (f.category === 'document' || f.category === 'code') && f.blob instanceof Blob)
+        .filter(f => (f.category === 'document' || f.category === 'code') && (f.blob instanceof Blob || ((f.size || 0) <= 2 * 1024 * 1024 && (f.telegramFileId || f.parts || f.storagePath))))
         .sort((a, b) => {
           const aMatch = qLower.includes(a.name.toLowerCase().replace(/\.[^.]+$/, '')) ? 1 : 0;
           const bMatch = qLower.includes(b.name.toLowerCase().replace(/\.[^.]+$/, '')) ? 1 : 0;
-          return bMatch - aMatch;
+          if (aMatch !== bMatch) return bMatch - aMatch;
+          const aLocal = a.blob instanceof Blob ? 1 : 0;
+          const bLocal = b.blob instanceof Blob ? 1 : 0;
+          return bLocal - aLocal;
         })
         .slice(0, 4);
 
       const excerptList = [];
+      let cloudHydratedCount = 0;
       for (const doc of candidateDocs) {
         try {
+          let docBlob = doc.blob;
+          if (!(docBlob instanceof Blob) && typeof ensureFileBlob === 'function' && cloudHydratedCount < 2) {
+            cloudHydratedCount += 1;
+            docBlob = await ensureFileBlob(doc);
+          }
+          if (!(docBlob instanceof Blob)) continue;
           const ext = (doc.name.split('.').pop() || '').toLowerCase();
           let txt = '';
           if (ext === 'docx') {
-            const parsed = await parseDocxBlob(doc.blob);
+            const parsed = await parseDocxBlob(docBlob);
             txt = parsed.text || '';
           } else if (ext === 'pdf') {
-            const parsed = await extractPdfDetails(doc.blob);
+            const parsed = await extractPdfDetails(docBlob);
             txt = parsed.extractedText || '';
           } else if (!['xlsx', 'xls', 'zip'].includes(ext)) {
-            txt = await doc.blob.slice(0, 3000).text();
+            txt = await docBlob.slice(0, 3000).text();
           }
           if (txt && txt.trim()) {
             excerptList.push(`--- File: ${doc.name} ---\n${txt.trim().slice(0, 1200)}`);

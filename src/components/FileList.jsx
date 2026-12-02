@@ -34,6 +34,7 @@ export function FileList() {
     setSortOrder,
     selectedItems,
     toggleSelectItem,
+    selectItemsRange,
     moveItemsToFolder,
     uploadFiles,
     addToast,
@@ -46,6 +47,22 @@ export function FileList() {
   const [docEditorTarget, setDocEditorTarget] = useState(null);
   const [visibleCount, setVisibleCount] = useState(60);
   const [dragOverFolderId, setDragOverFolderId] = useState(null);
+  const lastSelectedIdRef = React.useRef(null);
+
+  const handleRowSelectClick = (id, isShift) => {
+    const orderedIds = [...displayedFolders.map(f => f.id), ...displayedFiles.slice(0, visibleCount).map(f => f.id)];
+    if (isShift && lastSelectedIdRef.current && typeof selectItemsRange === 'function') {
+      const a = orderedIds.indexOf(lastSelectedIdRef.current);
+      const b = orderedIds.indexOf(id);
+      if (a >= 0 && b >= 0) {
+        selectItemsRange(orderedIds.slice(Math.min(a, b), Math.max(a, b) + 1));
+        lastSelectedIdRef.current = id;
+        return;
+      }
+    }
+    toggleSelectItem(id);
+    lastSelectedIdRef.current = id;
+  };
 
   const handleDragStart = (e, item) => {
     const dragIds = selectedItems.includes(item.id) ? selectedItems : [item.id];
@@ -196,7 +213,7 @@ export function FileList() {
                 >
                   <td style={{ padding: '9px 12px' }}>
                     <div
-                      onClick={(e) => { e.stopPropagation(); toggleSelectItem(folder.id); }}
+                      onClick={(e) => { e.stopPropagation(); handleRowSelectClick(folder.id, e.shiftKey); }}
                       style={{
                         width: '16px',
                         height: '16px',
@@ -281,7 +298,7 @@ export function FileList() {
                 >
                   <td style={{ padding: '9px 12px' }}>
                     <div
-                      onClick={(e) => { e.stopPropagation(); toggleSelectItem(file.id); }}
+                      onClick={(e) => { e.stopPropagation(); handleRowSelectClick(file.id, e.shiftKey); }}
                       style={{
                         width: '16px',
                         height: '16px',

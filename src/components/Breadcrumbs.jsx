@@ -30,7 +30,11 @@ export function Breadcrumbs() {
     selectAllDisplayedItems,
     batchDeletePermanently,
     setIsNewFolderOpen,
-    requestConfirm
+    requestConfirm,
+    sortBy,
+    setSortBy,
+    sortOrder,
+    setSortOrder
   } = useStorage();
 
   const totalItems = displayedFolders.length + displayedFiles.length;
@@ -274,8 +278,57 @@ export function Breadcrumbs() {
         )}
       </div>
 
-      {/* Right Controls: New Folder/File, Empty Trash, Select All & Counter */}
+      {/* Right Controls: Quick Sort, New Folder/File, Empty Trash, Select All & Counter */}
       <div className="breadcrumbs-actions" style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0, flexWrap: 'wrap' }}>
+        {totalItems > 0 && (
+          <div
+            className="desktop-only"
+            style={{
+              alignItems: 'center',
+              gap: '2px',
+              background: 'var(--bg-input)',
+              padding: '2px',
+              borderRadius: '6px',
+              border: '1px solid var(--border-subtle)'
+            }}
+          >
+            {[
+              { key: 'name', label: 'Name' },
+              { key: 'date', label: 'Newest' },
+              { key: 'size', label: 'Size' }
+            ].map(s => {
+              const active = sortBy === s.key;
+              return (
+                <button
+                  key={s.key}
+                  type="button"
+                  onClick={() => {
+                    if (active) {
+                      setSortOrder(prev => prev === 'asc' ? 'desc' : 'asc');
+                    } else {
+                      setSortBy(s.key);
+                      setSortOrder(s.key === 'name' ? 'asc' : 'desc');
+                    }
+                  }}
+                  style={{
+                    padding: '3px 8px',
+                    fontSize: '0.7rem',
+                    fontWeight: active ? 600 : 500,
+                    borderRadius: '4px',
+                    border: 'none',
+                    background: active ? 'var(--bg-surface-hover)' : 'transparent',
+                    color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                    cursor: 'pointer'
+                  }}
+                  title={`Sort by ${s.label}`}
+                >
+                  {s.label}{active ? (sortOrder === 'asc' ? ' ↑' : ' ↓') : ''}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {activeCategory !== 'trash' && activeCategory !== 'starred' && (
           <>
             <button

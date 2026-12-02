@@ -632,6 +632,21 @@ export function FilePreviewModal() {
             }}>
               {activePreview.name}
             </h3>
+            {currentIndex >= 0 && Array.isArray(displayedFiles) && displayedFiles.length > 1 && (
+              <span style={{
+                fontSize: '0.68rem',
+                fontWeight: 600,
+                padding: '2px 7px',
+                borderRadius: '999px',
+                background: 'var(--bg-input)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--text-muted)',
+                fontVariantNumeric: 'tabular-nums',
+                flexShrink: 0
+              }}>
+                {currentIndex + 1} / {displayedFiles.length}
+              </span>
+            )}
             {activePreview.inTrash && (
               <span style={{
                 fontSize: '0.66rem',

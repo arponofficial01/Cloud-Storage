@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ShieldCheck,
   X,
@@ -9,7 +9,9 @@ import {
   Loader2,
   CheckCircle2,
   Smartphone,
-  Copy
+  Copy,
+  Clock,
+  AlertCircle
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useStorage } from '../context/StorageContext';
@@ -27,6 +29,76 @@ export function SubscriptionModal({ isOpen, onClose }) {
   const [isProcessing, setIsProcessing] = useState(false);
   const [paymentSuccess, setPaymentSuccess] = useState(false);
   const [formError, setFormError] = useState('');
+  const [recentRequests, setRecentRequests] = useState([]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+
+    const loadRecentRequests = async () => {
+      const mergedMap = new Map();
+      try {
+        const txRaw = localStorage.getItem('storagebank_bkash_transactions');
+        const txList = txRaw ? JSON.parse(txRaw) : [];
+        if (Array.isArray(txList)) {
+          for (const tx of txList) {
+            const belongsToUser =
+              (user?.id && tx.userId === user.id) ||
+              (user?.email && tx.userEmail === user.email) ||
+              (!user?.id && tx.userId === 'local');
+            if (belongsToUser && tx?.id) {
+              mergedMap.set(tx.id, tx);
+            }
+          }
+        }
+      } catch {
+        // Ignore storage read errors
+      }
+
+      if (isLiveSupabase && user?.id) {
+        try {
+          const { data } = await supabase
+            .from('activity_logs')
+            .select('id, details, status, timestamp')
+            .eq('action', 'BKASH_REQUEST')
+            .eq('user_id', user.id)
+            .order('timestamp', { ascending: false })
+            .limit(6);
+
+          if (!cancelled && Array.isArray(data)) {
+            for (const row of data) {
+              try {
+                const parsed = typeof row.details === 'string' ? JSON.parse(row.details) : (row.details || {});
+                const txObj = {
+                  ...parsed,
+                  id: row.id,
+                  status: row.status || parsed.status || 'pending',
+                  timestamp: parsed.timestamp || row.timestamp
+                };
+                mergedMap.set(row.id, txObj);
+              } catch {
+                // Skip malformed log row
+              }
+            }
+          }
+        } catch {
+          // Offline or unauthenticated
+        }
+      }
+
+      if (!cancelled) {
+        const sorted = Array.from(mergedMap.values())
+          .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0))
+          .slice(0, 3);
+        setRecentRequests(sorted);
+      }
+    };
+
+    loadRecentRequests();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, paymentSuccess, user?.id, user?.email]);
 
   if (!isOpen) return null;
 
@@ -212,6 +284,55 @@ export function SubscriptionModal({ isOpen, onClose }) {
               }}>
                 ৳{checkoutPlan.priceBDT}
               </span>
+            </div>
+
+            {/* 3-Step Visual Progress Strip */}
+            <div style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(3, 1fr)',
+              gap: '8px',
+              marginBottom: '14px'
+            }}>
+              {[
+                { num: '1', label: `Send to ${BKASH_MERCHANT_NUMBER}`, active: !paymentSuccess },
+                { num: '2', label: 'Submit TrxID', active: Boolean(trxId.trim()) || paymentSuccess },
+                { num: '3', label: 'Admin Approves', active: paymentSuccess }
+              ].map((step) => (
+                <div
+                  key={step.num}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '7px',
+                    padding: '7px 9px',
+                    borderRadius: '8px',
+                    background: step.active ? 'rgba(225, 29, 72, 0.08)' : 'var(--bg-surface)',
+                    border: step.active ? '1px solid rgba(225, 29, 72, 0.25)' : '1px solid var(--border-subtle)',
+                    fontSize: '0.7rem',
+                    fontWeight: 600,
+                    color: step.active ? 'var(--text-primary)' : 'var(--text-muted)'
+                  }}
+                >
+                  <span style={{
+                    width: '18px',
+                    height: '18px',
+                    borderRadius: '50%',
+                    background: step.active ? 'var(--accent-rose)' : 'var(--bg-input)',
+                    color: step.active ? '#ffffff' : 'var(--text-muted)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: '0.65rem',
+                    fontWeight: 800,
+                    flexShrink: 0
+                  }}>
+                    {step.num}
+                  </span>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {step.label}
+                  </span>
+                </div>
+              ))}
             </div>
 
             {paymentSuccess ? (
@@ -512,6 +633,94 @@ export function SubscriptionModal({ isOpen, onClose }) {
                 );
               })}
             </div>
+
+            {/* Live Recent bKash Requests Strip */}
+            {recentRequests.length > 0 && (
+              <div style={{
+                marginBottom: '16px',
+                padding: '12px 14px',
+                borderRadius: '9px',
+                background: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)'
+              }}>
+                <div style={{
+                  fontSize: '0.72rem',
+                  fontWeight: 700,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.04em',
+                  color: 'var(--text-muted)',
+                  marginBottom: '8px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between'
+                }}>
+                  <span>Your Recent bKash Requests</span>
+                  <span style={{ fontSize: '0.68rem', fontWeight: 500 }}>Auto-syncs with Admin approval</span>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {recentRequests.map((req) => {
+                    const st = String(req.status || 'pending').toLowerCase();
+                    const isApproved = st === 'approved';
+                    const isRejected = st === 'rejected';
+                    const badgeColor = isApproved
+                      ? 'var(--accent-emerald)'
+                      : isRejected
+                        ? 'var(--accent-rose)'
+                        : '#f59e0b';
+                    const badgeBg = isApproved
+                      ? 'rgba(16, 185, 129, 0.12)'
+                      : isRejected
+                        ? 'rgba(244, 63, 94, 0.12)'
+                        : 'rgba(245, 158, 11, 0.12)';
+                    const badgeLabel = isApproved ? 'Approved' : isRejected ? 'Rejected' : 'Pending Verification';
+
+                    return (
+                      <div
+                        key={req.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '10px',
+                          flexWrap: 'wrap',
+                          padding: '7px 10px',
+                          borderRadius: '7px',
+                          background: 'var(--bg-input)',
+                          fontSize: '0.76rem'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 700, color: 'var(--text-primary)' }}>{req.plan}</span>
+                          <span style={{ color: 'var(--text-muted)', fontFamily: 'monospace', fontSize: '0.72rem' }}>
+                            TrxID: {req.trxId}
+                          </span>
+                          {req.amount && (
+                            <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem' }}>
+                              ({req.amount})
+                            </span>
+                          )}
+                        </div>
+                        <span style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          padding: '2px 8px',
+                          borderRadius: '999px',
+                          fontSize: '0.68rem',
+                          fontWeight: 700,
+                          color: badgeColor,
+                          background: badgeBg,
+                          border: `1px solid ${badgeBg}`
+                        }}>
+                          {isApproved ? <CheckCircle2 size={11} /> : isRejected ? <AlertCircle size={11} /> : <Clock size={11} />}
+                          <span>{badgeLabel}</span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div style={{
               display: 'flex',

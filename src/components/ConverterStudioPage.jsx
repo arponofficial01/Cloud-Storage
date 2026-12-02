@@ -5,6 +5,13 @@ import { useStorage } from '../context/StorageContext';
 import { saveConvertedBlob, getConvertedBlob, getAllConvertedBlobs, deleteConvertedBlob } from '../services/dbService';
 import { getFileColorStyle } from '../utils/fileTypeStyles';
 import {
+  parseDocxBlob,
+  parseLegacyWordBlob,
+  parseSpreadsheetBlob,
+  parsePptxBlob,
+  extractPdfDetails
+} from '../utils/documentParser';
+import {
   RefreshCw,
   Upload,
   HardDrive,
@@ -153,9 +160,12 @@ async function convertTextToPdf(baseName, text, options = {}) {
   let y = pageHeight - margin;
   let pageNum = 1;
 
+  const sanitizePdfText = (s = '') => String(s).replace(/[^\x20-\x7E\n\r\t]/g, ' ');
+  const safeBaseName = sanitizePdfText(baseName).trim() || 'Document';
+
   const drawHeader = () => {
     if (options.includeHeader !== false) {
-      page.drawText(baseName, { x: margin, y: pageHeight - 30, size: 9, font: boldFont, color: rgb(0.35, 0.35, 0.45) });
+      page.drawText(safeBaseName, { x: margin, y: pageHeight - 30, size: 9, font: boldFont, color: rgb(0.35, 0.35, 0.45) });
       page.drawLine({
         start: { x: margin, y: pageHeight - 34 },
         end: { x: pageWidth - margin, y: pageHeight - 34 },
@@ -172,10 +182,10 @@ async function convertTextToPdf(baseName, text, options = {}) {
   drawHeader();
 
   // Title Header on Page 1
-  page.drawText(baseName, { x: margin, y, size: 16, font: boldFont, color: rgb(0.1, 0.1, 0.15) });
+  page.drawText(safeBaseName, { x: margin, y, size: 16, font: boldFont, color: rgb(0.1, 0.1, 0.15) });
   y -= 26;
 
-  const rawLines = (text || '').split('\n');
+  const rawLines = sanitizePdfText(text || '').split(/\r?\n/);
   for (const rawLine of rawLines) {
     const words = rawLine.split(' ');
     let currentLine = '';
@@ -402,7 +412,7 @@ function convertMarkdownToHtml(baseName, mdText) {
 
 // ── MAIN COMPONENT ─────────────────────────────────────────────────────────────
 export function ConverterStudioPage() {
-  const { files, uploadFiles, addToast, logActivity } = useStorage();
+  const { files, uploadFiles, addToast, logActivity, ensureFileBlob } = useStorage();
 
   const [selectedFile, setSelectedFile] = useState(null);
   const [targetFormat, setTargetFormat] = useState('pdf');
@@ -461,6 +471,11 @@ export function ConverterStudioPage() {
       type: f.type,
       blob: f.blob,
       content: f.content,
+      telegramFileId: f.telegramFileId || null,
+      parts: f.parts || null,
+      isChunked: Boolean(f.isChunked),
+      storagePath: f.storagePath || null,
+      storageProvider: f.storageProvider || null,
       category: f.category || (f.type?.startsWith('image/') ? 'image' : 'document')
     });
     setLastConvertedItem(null);
@@ -489,27 +504,50 @@ export function ConverterStudioPage() {
     try {
       const fmt = targetFormat.toLowerCase();
       const baseName = selectedFile.name.replace(/\.[^.]+$/, '');
+      const srcExt = (selectedFile.name.split('.').pop() || '').toLowerCase();
       const newName = `${baseName}.${fmt === 'jpeg' ? 'jpg' : fmt}`;
       const mime = MIME_MAP[fmt] || 'application/octet-stream';
       let outBlob;
 
+      let activeBlob = selectedFile.blob;
+      if (!(activeBlob instanceof Blob) && typeof ensureFileBlob === 'function' && (selectedFile.telegramFileId || selectedFile.parts || selectedFile.storagePath)) {
+        activeBlob = await ensureFileBlob(selectedFile);
+      }
+
       const isSourceImage = selectedFile.category === 'image' || selectedFile.type?.startsWith('image/');
       const isTargetImage = ['png', 'jpeg', 'jpg', 'webp'].includes(fmt);
 
-      // Extract text content if available
+      // Extract clean readable text across Word, PDF, Spreadsheets, PowerPoint, and text/code files
       let textContent = '';
       if (!isSourceImage) {
         if (typeof selectedFile.content === 'string') {
           textContent = selectedFile.content;
-        } else if (selectedFile.blob) {
-          textContent = await selectedFile.blob.text();
+        } else if (activeBlob instanceof Blob) {
+          if (srcExt === 'docx') {
+            const parsed = await parseDocxBlob(activeBlob);
+            textContent = parsed.text || '';
+          } else if (['doc', 'rtf', 'odt'].includes(srcExt)) {
+            const parsed = await parseLegacyWordBlob(activeBlob, srcExt);
+            textContent = parsed.text || '';
+          } else if (['xlsx', 'xls', 'ods'].includes(srcExt)) {
+            const parsed = await parseSpreadsheetBlob(activeBlob, srcExt);
+            textContent = parsed.csvText || '';
+          } else if (['pptx', 'odp', 'ppt'].includes(srcExt)) {
+            const parsed = await parsePptxBlob(activeBlob, srcExt);
+            textContent = parsed.text || '';
+          } else if (srcExt === 'pdf') {
+            const parsed = await extractPdfDetails(activeBlob);
+            textContent = parsed.extractedText || '';
+          } else {
+            textContent = await activeBlob.text();
+          }
         }
       }
 
       // Route to real conversion engines
       if (fmt === 'pdf') {
-        if (isSourceImage && selectedFile.blob) {
-          outBlob = await convertImageToPdf(selectedFile.blob, baseName, {
+        if (isSourceImage && activeBlob) {
+          outBlob = await convertImageToPdf(activeBlob, baseName, {
             orientation: pdfOrientation,
             pageSize: pdfPageSize,
             quality: imageQuality
@@ -524,8 +562,8 @@ export function ConverterStudioPage() {
       } else if (fmt === 'docx') {
         outBlob = await generateRealDocx(baseName, textContent);
       } else if (isTargetImage) {
-        if (isSourceImage && selectedFile.blob) {
-          outBlob = await convertImageToImage(selectedFile.blob, fmt, { quality: imageQuality });
+        if (isSourceImage && activeBlob) {
+          outBlob = await convertImageToImage(activeBlob, fmt, { quality: imageQuality });
         } else {
           // Render text content onto canvas
           const canvas = document.createElement('canvas');
@@ -552,9 +590,16 @@ export function ConverterStudioPage() {
           : textContent;
         outBlob = new Blob([csvStr], { type: 'text/csv' });
       } else if (fmt === 'json') {
-        const jsonStr = (selectedFile.name.endsWith('.csv') || textContent.includes(','))
-          ? convertCsvToJson(textContent, csvDelimiter)
-          : (jsonPretty ? JSON.stringify(JSON.parse(textContent || '{}'), null, 2) : textContent);
+        let jsonStr;
+        if (selectedFile.name.endsWith('.csv') || srcExt === 'xlsx' || srcExt === 'xls' || textContent.includes(',')) {
+          jsonStr = convertCsvToJson(textContent, csvDelimiter);
+        } else {
+          try {
+            jsonStr = JSON.stringify(JSON.parse(textContent || '{}'), null, jsonPretty ? 2 : 0);
+          } catch {
+            jsonStr = JSON.stringify({ title: baseName, lines: (textContent || '').split(/\r?\n/) }, null, jsonPretty ? 2 : 0);
+          }
+        }
         outBlob = new Blob([jsonStr], { type: 'application/json' });
       } else if (fmt === 'md' || fmt === 'txt') {
         outBlob = new Blob([textContent], { type: MIME_MAP[fmt] });

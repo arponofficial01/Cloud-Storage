@@ -40,6 +40,7 @@ import {
   uploadFileToTelegram,
   downloadTelegramFileBlob
 } from '../services/telegramStorageService';
+import { hasZipMagicBytes } from '../utils/documentParser';
 
 const StorageContext = createContext(null);
 
@@ -89,6 +90,8 @@ export function StorageProvider({ children }) {
   const cardBlobQueueRef = React.useRef([]);
   const activeCardBlobFetchesRef = React.useRef(0);
   const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
+  const [cloudSyncCount, setCloudSyncCount] = useState(0);
+  const [bridgeConnected, setBridgeConnected] = useState(false);
   filesRef.current = files;
   foldersRef.current = folders;
 
@@ -740,6 +743,7 @@ export function StorageProvider({ children }) {
 
     const handleBridgeUnavailable = () => {
       bridgeProbeFailedCountRef.current += 1;
+      setBridgeConnected(false);
       if (bridgeProbeFailedCountRef.current >= 2 && !stopped) {
         stopped = true;
         if (interval) {
@@ -761,6 +765,7 @@ export function StorageProvider({ children }) {
           return;
         }
         bridgeProbeFailedCountRef.current = 0;
+        setBridgeConnected(true);
         const statusData = await statusRes.json();
         const events = Array.isArray(statusData.explorerEvents) ? statusData.explorerEvents : [];
 
@@ -983,6 +988,7 @@ export function StorageProvider({ children }) {
   // Track active cloud uploads with beforeunload protection so users don't accidentally abort mid-upload
   const trackCloudUpload = (promise, label = 'file') => {
     pendingCloudUploadsRef.current += 1;
+    setCloudSyncCount(pendingCloudUploadsRef.current);
     if (!beforeUnloadHandlerRef.current && typeof window !== 'undefined') {
       const handler = (e) => {
         if (pendingCloudUploadsRef.current > 0) {
@@ -1001,6 +1007,7 @@ export function StorageProvider({ children }) {
       })
       .finally(() => {
         pendingCloudUploadsRef.current = Math.max(0, pendingCloudUploadsRef.current - 1);
+        setCloudSyncCount(pendingCloudUploadsRef.current);
         if (pendingCloudUploadsRef.current === 0 && beforeUnloadHandlerRef.current && typeof window !== 'undefined') {
           window.removeEventListener('beforeunload', beforeUnloadHandlerRef.current);
           beforeUnloadHandlerRef.current = null;
@@ -1692,6 +1699,11 @@ export function StorageProvider({ children }) {
     setSelectedItems(prev => prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]);
   };
 
+  const selectItemsRange = useCallback((ids = []) => {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    setSelectedItems(prev => Array.from(new Set([...prev, ...ids])));
+  }, []);
+
   const clearSelection = () => setSelectedItems([]);
 
   // SUB-SECOND FAST PARALLEL BATCH OPERATIONS (with full folder-tree cascade)
@@ -1846,6 +1858,10 @@ export function StorageProvider({ children }) {
         : await ensureFileBlob(zipFileRecord);
       if (!(archiveBlob instanceof Blob)) {
         addToast('Could not fetch ZIP archive from Cloud Vault.', 'error');
+        return;
+      }
+      if (!(await hasZipMagicBytes(archiveBlob))) {
+        addToast('This file is not a valid ZIP archive.', 'warning');
         return;
       }
       const JSZipModule = (await import('jszip')).default;
@@ -2110,6 +2126,7 @@ export function StorageProvider({ children }) {
       setSortOrder,
       selectedItems,
       toggleSelectItem,
+      selectItemsRange,
       selectAllDisplayedItems,
       clearSelection,
       batchMoveToTrash,
@@ -2181,6 +2198,8 @@ export function StorageProvider({ children }) {
       reloadVault,
       ensureFileBlob,
       ensureCardBlob,
+      cloudSyncCount,
+      bridgeConnected,
       confirmDialog,
       requestConfirm,
       closeConfirmDialog

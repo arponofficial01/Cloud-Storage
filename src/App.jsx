@@ -26,6 +26,7 @@ import { ToastContainer } from './components/Toast';
 import { MoveToFolderModal } from './components/MoveToFolderModal';
 import { ConfirmDialogModal } from './components/ConfirmDialogModal';
 import { MobileBottomBar } from './components/MobileBottomBar';
+import { TransferDock } from './components/TransferDock';
 
 import { UploadCloud, Loader2 } from 'lucide-react';
 
@@ -337,6 +338,7 @@ function AppContent() {
       </Suspense>
       <MoveToFolderModal isOpen={Boolean(moveModalTarget)} onClose={() => setMoveModalTarget(null)} targetItemIds={moveModalTarget} />
       <ConfirmDialogModal />
+      <TransferDock />
       <ToastContainer />
     </div>
     );

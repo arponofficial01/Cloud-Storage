@@ -114,7 +114,7 @@ export function ItemMenu({
 
   const isMedia = item.category === 'image' || item.category === 'video';
   const isDocOrCode = !isFolder && (item.category === 'document' || item.category === 'code');
-  const isZip = !isFolder && (item.name?.endsWith('.zip') || item.category === 'archive');
+  const isZip = !isFolder && /\.(zip|jar|epub)$/i.test(item.name || '');
 
   const btnStyle = {
     width: '100%',

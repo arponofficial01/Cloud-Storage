@@ -25,7 +25,9 @@ import {
   Play,
   Check,
   File,
-  Search
+  Search,
+  UploadCloud,
+  HardDrive
 } from 'lucide-react';
 
 // Lightweight in-memory card preview cache keyed by id:size:updatedAt
@@ -43,11 +45,14 @@ export function FileGrid() {
     folderPath,
     setIsUploadOpen,
     setIsNewFolderOpen,
+    setIsDriveModalOpen,
     uploadFiles,
     downloadFile,
     searchQuery,
     setSearchQuery,
-    selectedItems
+    selectedItems,
+    toggleSelectItem,
+    selectItemsRange
   } = useStorage();
 
   const [visibleCount, setVisibleCount] = useState(60);
@@ -55,8 +60,31 @@ export function FileGrid() {
   const [renameTarget, setRenameTarget] = useState(null);
   const [editorTarget, setEditorTarget] = useState(null);
   const [docEditorTarget, setDocEditorTarget] = useState(null);
+  const lastSelectedIdRef = React.useRef(null);
 
   const selectedItemsSet = useMemo(() => new Set(selectedItems), [selectedItems]);
+  const filesToRender = useMemo(() => displayedFiles.slice(0, visibleCount), [displayedFiles, visibleCount]);
+  const hasMore = displayedFiles.length > visibleCount;
+
+  const orderedItemIds = useMemo(
+    () => [...displayedFolders.map(fd => fd.id), ...filesToRender.map(fl => fl.id)],
+    [displayedFolders, filesToRender]
+  );
+
+  const handleToggleSelectWithShift = useCallback((id, shiftKey) => {
+    if (shiftKey && lastSelectedIdRef.current && typeof selectItemsRange === 'function') {
+      const startIdx = orderedItemIds.indexOf(lastSelectedIdRef.current);
+      const endIdx = orderedItemIds.indexOf(id);
+      if (startIdx !== -1 && endIdx !== -1) {
+        const [from, to] = startIdx <= endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+        selectItemsRange(orderedItemIds.slice(from, to + 1));
+        lastSelectedIdRef.current = id;
+        return;
+      }
+    }
+    toggleSelectItem(id);
+    lastSelectedIdRef.current = id;
+  }, [orderedItemIds, selectItemsRange, toggleSelectItem]);
 
   // Single O(files + folders) pass for all folder child counts
   const folderChildCountMap = useMemo(() => {
@@ -240,13 +268,96 @@ export function FileGrid() {
           </>
         ) : (
           <>
-            <h3 style={{ fontSize: '1.05rem', marginBottom: '6px', fontWeight: 600 }}>No items in this view</h3>
-            <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '360px', marginBottom: activeCategory !== 'trash' && activeCategory !== 'starred' ? '18px' : '0' }}>
+            <h3 style={{ fontSize: '1.05rem', marginBottom: '6px', fontWeight: 600 }}>
+              {activeCategory === 'trash'
+                ? 'Trash is empty'
+                : activeCategory === 'starred'
+                  ? 'No starred items yet'
+                  : 'Your cloud vault is ready'}
+            </h3>
+            <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '400px', marginBottom: activeCategory !== 'trash' && activeCategory !== 'starred' ? '20px' : '0' }}>
               {activeCategory === 'trash'
                 ? 'Trash is completely empty.'
-                : 'Upload a file, create a folder, or start a new document in your cloud vault.'}
+                : activeCategory === 'starred'
+                  ? 'Star important files or folders to access them quickly here.'
+                  : 'Drag and drop files anywhere, or start with a quick action below.'}
             </p>
-            {activeCategory !== 'trash' && activeCategory !== 'starred' && (
+            {activeCategory === 'all' ? (
+              <div style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
+                gap: '10px',
+                width: '100%',
+                maxWidth: '580px'
+              }}>
+                <button
+                  type="button"
+                  onClick={() => setIsUploadOpen(true)}
+                  className="glass-panel"
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'flex-start',
+                    gap: '6px',
+                    padding: '14px',
+                    borderRadius: '10px',
+                    background: 'var(--bg-input)',
+                    border: '1px solid var(--border-subtle)',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                    color: 'var(--text-primary)'
+                  }}
+                >
+                  <UploadCloud size={18} color="var(--accent-primary)" />
+                  <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>Upload Files / Folders</span>
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Instant multi-device sync</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => typeof setIsDriveModalOpen === 'function' && setIsDriveModalOpen(true)}
+                  className="glass-panel"
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'flex-start',
+                    gap: '6px',
+                    padding: '14px',
+                    borderRadius: '10px',
+                    background: 'var(--bg-input)',
+                    border: '1px solid var(--border-subtle)',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                    color: 'var(--text-primary)'
+                  }}
+                >
+                  <HardDrive size={18} color="var(--accent-emerald)" />
+                  <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>Mount Z: Drive</span>
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Use cloud files inside Windows PC</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsNewFolderOpen('file')}
+                  className="glass-panel"
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'flex-start',
+                    gap: '6px',
+                    padding: '14px',
+                    borderRadius: '10px',
+                    background: 'var(--bg-input)',
+                    border: '1px solid var(--border-subtle)',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                    color: 'var(--text-primary)'
+                  }}
+                >
+                  <FilePlus size={18} color="#f59e0b" />
+                  <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>New Document / Folder</span>
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Create docs, code or folders</span>
+                </button>
+              </div>
+            ) : activeCategory !== 'trash' && activeCategory !== 'starred' && (
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
                 <button
                   className="btn btn-secondary"
@@ -272,9 +383,6 @@ export function FileGrid() {
     );
   }
 
-  const filesToRender = displayedFiles.slice(0, visibleCount);
-  const hasMore = displayedFiles.length > visibleCount;
-
   return (
     <>
       <div className="vault-file-grid">
@@ -288,6 +396,7 @@ export function FileGrid() {
             isMenuOpen={activeMenuId === folder.id}
             setActiveMenuId={setActiveMenuId}
             onRename={handleRenameFolder}
+            onToggleSelect={handleToggleSelectWithShift}
           />
         ))}
 
@@ -304,6 +413,7 @@ export function FileGrid() {
             onEditDoc={handleEditDocFile}
             onConvert={handleOpenConverter}
             onDownload={handleDownload}
+            onToggleSelect={handleToggleSelectWithShift}
           />
         ))}
       </div>
@@ -352,7 +462,7 @@ export function FileGrid() {
 const MemoizedFolderCard = React.memo(FolderCard);
 const MemoizedFileGridCard = React.memo(FileGridCard);
 
-function FolderCard({ folder, childCount, isSelected, isMenuOpen, setActiveMenuId, onRename }) {
+function FolderCard({ folder, childCount, isSelected, isMenuOpen, setActiveMenuId, onRename, onToggleSelect }) {
   const { toggleStar, selectedItems, toggleSelectItem, navigateToFolder, uploadFiles, moveItemsToFolder, addToast } = useStorage();
   const [isDragOver, setIsDragOver] = useState(false);
   const totalContents = childCount;
@@ -454,7 +564,7 @@ function FolderCard({ folder, childCount, isSelected, isMenuOpen, setActiveMenuI
       {/* Top Header: Select Checkbox & Actions */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
         <div
-          onClick={(e) => { e.stopPropagation(); toggleSelectItem(folder.id); }}
+          onClick={(e) => { e.stopPropagation(); (onToggleSelect || toggleSelectItem)(folder.id, e.shiftKey); }}
           style={{
             width: '18px',
             height: '18px',
@@ -473,8 +583,9 @@ function FolderCard({ folder, childCount, isSelected, isMenuOpen, setActiveMenuI
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
           {!folder.inTrash && (
             <button
+              className="vault-card-action-btn"
               onClick={(e) => { e.stopPropagation(); toggleStar(folder.id, true); }}
-              style={{ background: 'none', border: 'none', color: folder.starred ? '#f59e0b' : 'var(--text-muted)', cursor: 'pointer', padding: '3px' }}
+              style={{ background: 'none', border: 'none', color: folder.starred ? '#f59e0b' : 'var(--text-muted)', cursor: 'pointer', padding: '3px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
             >
               <Star size={15} fill={folder.starred ? '#f59e0b' : 'none'} />
             </button>
@@ -482,8 +593,9 @@ function FolderCard({ folder, childCount, isSelected, isMenuOpen, setActiveMenuI
 
           <div style={{ position: 'relative' }}>
             <button
+              className="vault-card-action-btn"
               onClick={(e) => { e.stopPropagation(); setActiveMenuId(isMenuOpen ? null : folder.id); }}
-              style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '3px' }}
+              style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '3px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
             >
               <MoreVertical size={16} />
             </button>
@@ -546,9 +658,10 @@ function FolderCard({ folder, childCount, isSelected, isMenuOpen, setActiveMenuI
   );
 }
 
-function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename, onEditMedia, onEditDoc, onConvert: _onConvert, onDownload }) {
+function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename, onEditMedia, onEditDoc, onConvert: _onConvert, onDownload, onToggleSelect }) {
   const { toggleStar, setActivePreview, setActiveShare, setActiveAudioTrack, selectedItems, toggleSelectItem, ensureCardBlob } = useStorage();
   const [thumbUrl, setThumbUrl] = useState(null);
+  const [isHydratingThumb, setIsHydratingThumb] = useState(false);
   const [docSnippet, setDocSnippet] = useState(null);
   const [isInView, setIsInView] = useState(false);
   const cardRef = React.useRef(null);
@@ -598,17 +711,21 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
       if (file.blob instanceof Blob) {
         url = URL.createObjectURL(file.blob);
         setThumbUrl(url);
+        setIsHydratingThumb(false);
       } else if (
         typeof ensureCardBlob === 'function' &&
         (file.size || 0) <= thumbHydrateLimit &&
         (file.telegramFileId || file.parts || file.storagePath)
       ) {
+        setIsHydratingThumb(true);
         ensureCardBlob(file).then(b => {
           if (!cancelled && b instanceof Blob) {
             url = URL.createObjectURL(b);
             setThumbUrl(url);
           }
-        }).catch(() => {});
+        }).catch(() => {}).finally(() => {
+          if (!cancelled) setIsHydratingThumb(false);
+        });
       }
     }
     return () => {
@@ -639,7 +756,12 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
       let blob = currentFile.blob;
       const canHydrateFromCloud = (currentFile.size || 0) <= 2 * 1024 * 1024 && (currentFile.telegramFileId || currentFile.parts || currentFile.storagePath);
       if (!(blob instanceof Blob) && typeof ensureCardBlob === 'function' && canHydrateFromCloud && (isPdf || isDoc || isSheet || isPptx || isText || isCode || isZipArchive)) {
-        blob = await ensureCardBlob(currentFile);
+        if (!cancelled) setIsHydratingThumb(true);
+        try {
+          blob = await ensureCardBlob(currentFile);
+        } finally {
+          if (!cancelled) setIsHydratingThumb(false);
+        }
       }
       if (cancelled) return;
 
@@ -815,6 +937,7 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
               <img
                 src={thumbUrl}
                 alt={file.name}
+                className="vault-fade-in"
                 style={{
                   width: '100%',
                   height: '100%',
@@ -823,6 +946,14 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
                 }}
               />
             )
+          ) : isHydratingThumb ? (
+            <div className="vault-skeleton-shimmer" style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              {isVideoCard ? (
+                <Play size={28} color="var(--text-muted)" opacity={0.35} />
+              ) : (
+                <ImageIcon size={28} color="var(--text-muted)" opacity={0.35} />
+              )}
+            </div>
           ) : (
             <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               {isVideoCard ? (
@@ -848,7 +979,7 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', pointerEvents: 'auto' }}>
             <div
-              onClick={(e) => { e.stopPropagation(); toggleSelectItem(file.id); }}
+              onClick={(e) => { e.stopPropagation(); (onToggleSelect || toggleSelectItem)(file.id, e.shiftKey); }}
               style={{
                 width: '20px',
                 height: '20px',
@@ -882,6 +1013,7 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
           <div style={{ display: 'flex', alignItems: 'center', gap: '4px', pointerEvents: 'auto' }}>
             {!file.inTrash && (
               <button
+                className="vault-card-action-btn"
                 onClick={(e) => { e.stopPropagation(); toggleStar(file.id, false); }}
                 style={{
                   background: 'rgba(0,0,0,0.55)',
@@ -903,6 +1035,7 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
 
             <div style={{ position: 'relative' }}>
               <button
+                className="vault-card-action-btn"
                 onClick={(e) => { e.stopPropagation(); setActiveMenuId(isMenuOpen ? null : file.id); }}
                 style={{
                   background: 'rgba(0,0,0,0.55)',
@@ -985,7 +1118,7 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <div
-            onClick={(e) => { e.stopPropagation(); toggleSelectItem(file.id); }}
+            onClick={(e) => { e.stopPropagation(); (onToggleSelect || toggleSelectItem)(file.id, e.shiftKey); }}
             style={{
               width: '18px',
               height: '18px',
@@ -1017,8 +1150,9 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
           {!file.inTrash && (
             <button
+              className="vault-card-action-btn"
               onClick={(e) => { e.stopPropagation(); toggleStar(file.id, false); }}
-              style={{ background: 'none', border: 'none', color: file.starred ? '#f59e0b' : 'var(--text-muted)', cursor: 'pointer', padding: '2px' }}
+              style={{ background: 'none', border: 'none', color: file.starred ? '#f59e0b' : 'var(--text-muted)', cursor: 'pointer', padding: '2px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
             >
               <Star size={14} fill={file.starred ? '#f59e0b' : 'none'} />
             </button>
@@ -1026,8 +1160,9 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
 
           <div style={{ position: 'relative' }}>
             <button
+              className="vault-card-action-btn"
               onClick={(e) => { e.stopPropagation(); setActiveMenuId(isMenuOpen ? null : file.id); }}
-              style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '2px' }}
+              style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '2px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
             >
               <MoreVertical size={15} />
             </button>
@@ -1086,8 +1221,11 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
             <img
               src={pdfThumbUrl}
               alt={file.name}
+              className="vault-fade-in"
               style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'top', display: 'block', background: '#ffffff' }}
             />
+          ) : isHydratingThumb ? (
+            <div className="vault-skeleton-shimmer" style={{ width: '100%', height: '100%', borderRadius: '6px' }} />
           ) : (
             <div style={{
               width: '82px',

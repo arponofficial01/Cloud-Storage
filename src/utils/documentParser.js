@@ -89,10 +89,32 @@ const escapeHtml = (str = '') =>
     .replace(/"/g, '&quot;');
 
 /**
+ * Inspect first 4 magic bytes before passing any Blob to JSZip (prevents End-of-Central-Directory crashes)
+ */
+export async function hasZipMagicBytes(blob) {
+  if (!(blob instanceof Blob) || blob.size < 22) return false;
+  try {
+    const header = await blob.slice(0, 4).arrayBuffer();
+    const bytes = new Uint8Array(header);
+    return (
+      bytes.length >= 4 &&
+      bytes[0] === 0x50 &&
+      bytes[1] === 0x4b &&
+      (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 1. Parse real OpenXML .docx Blob into structured HTML + Editable Text/Markdown
  */
 export async function parseDocxBlob(blob) {
   try {
+    if (!(await hasZipMagicBytes(blob))) {
+      throw new Error('Not a ZIP OpenXML container');
+    }
     const JSZip = await loadJSZip();
     const zip = await JSZip.loadAsync(blob);
     const docFile = zip.file('word/document.xml');
@@ -376,7 +398,7 @@ export async function buildDocxBlob(title, text) {
  * 3. Parse legacy .rtf / .doc / .odt files cleanly without binary garbage
  */
 export async function parseLegacyWordBlob(blob, ext) {
-  if (ext === 'odt') {
+  if (ext === 'odt' && (await hasZipMagicBytes(blob))) {
     try {
       const JSZip = await loadJSZip();
       const zip = await JSZip.loadAsync(blob);
@@ -477,7 +499,7 @@ function columnRefToIndex(cellRef = '') {
  * 4. Parse Spreadsheet (.xlsx / .xls / .ods / .csv / .tsv) into multi-sheet rows + CSV string
  */
 export async function parseSpreadsheetBlob(blob, ext) {
-  if (ext === 'xlsx') {
+  if (ext === 'xlsx' && (await hasZipMagicBytes(blob))) {
     try {
       const JSZip = await loadJSZip();
       const zip = await JSZip.loadAsync(blob);
@@ -559,7 +581,7 @@ export async function parseSpreadsheetBlob(blob, ext) {
     } catch {}
   }
 
-  if (ext === 'ods') {
+  if (ext === 'ods' && (await hasZipMagicBytes(blob))) {
     try {
       const JSZip = await loadJSZip();
       const zip = await JSZip.loadAsync(blob);
@@ -647,6 +669,9 @@ export async function parseSpreadsheetBlob(blob, ext) {
 export async function parsePptxBlob(blob, ext = 'pptx') {
   try {
     if (ext === 'pptx') {
+      if (!(await hasZipMagicBytes(blob))) {
+        return { slides: [], text: '' };
+      }
       const JSZip = await loadJSZip();
       const zip = await JSZip.loadAsync(blob);
       const slideFiles = Object.values(zip.files)
@@ -732,6 +757,9 @@ export async function parsePptxBlob(blob, ext = 'pptx') {
     }
 
     if (ext === 'odp') {
+      if (!(await hasZipMagicBytes(blob))) {
+        return { slides: [], text: '' };
+      }
       const JSZip = await loadJSZip();
       const zip = await JSZip.loadAsync(blob);
       const contentFile = zip.file('content.xml');
@@ -785,6 +813,9 @@ export async function parsePptxBlob(blob, ext = 'pptx') {
  */
 export async function parseZipArchiveBlob(blob) {
   try {
+    if (!(await hasZipMagicBytes(blob))) {
+      return { entries: [], fileCount: 0, folderCount: 0, totalUncompressedBytes: 0, invalidZip: true };
+    }
     const JSZip = await loadJSZip();
     const zip = await JSZip.loadAsync(blob);
     const entries = Object.values(zip.files).map(entry => ({
