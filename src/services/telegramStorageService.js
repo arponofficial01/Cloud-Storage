@@ -105,6 +105,31 @@ const fetchWithRetry = async (url, options = {}, retries = 3) => {
   return await fetch(url, options);
 };
 
+let prodUploadEndpointAvailable = true;
+let prodFileEndpointAvailable = true;
+const tgFilePathCache = new Map(); // fileId -> { filePath, expiresAt }
+const TG_PATH_TTL_MS = 30 * 60 * 1000;
+
+async function resolveTelegramFilePath(botToken, fileId) {
+  if (!botToken || !fileId) return null;
+  const cached = tgFilePathCache.get(fileId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.filePath;
+  }
+  const res = await fetchWithRetry(`https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`);
+  const data = await res.json();
+  if (!data.ok || !data.result?.file_path) {
+    throw new Error('Could not resolve file path from Cloud Vault.');
+  }
+  const filePath = data.result.file_path;
+  tgFilePathCache.set(fileId, { filePath, expiresAt: Date.now() + TG_PATH_TTL_MS });
+  if (tgFilePathCache.size > 2000) {
+    const firstKey = tgFilePathCache.keys().next().value;
+    tgFilePathCache.delete(firstKey);
+  }
+  return filePath;
+}
+
 async function uploadSliceViaProxy(sliceBlob, sliceName, caption, maxRetries = 3) {
   const headers = {
     'Content-Type': 'application/octet-stream',
@@ -115,24 +140,32 @@ async function uploadSliceViaProxy(sliceBlob, sliceName, caption, maxRetries = 3
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     let waitMs = (attempt + 1) * 1500;
 
-    // 1. Production Vercel serverless proxy (or Vite dev proxy)
-    try {
-      const res = await fetch('/api/telegram-upload', {
-        method: 'POST',
-        headers,
-        body: sliceBlob
-      });
-      if (res.ok) {
-        const ct = res.headers.get('content-type') || '';
-        if (ct.includes('application/json')) {
-          const data = await res.json();
-          if (data?.ok && data?.fileId) return data;
+    // 1. Production Vercel serverless proxy (skipped on retries once proven unavailable on host)
+    if (prodUploadEndpointAvailable) {
+      try {
+        const res = await fetch('/api/telegram-upload', {
+          method: 'POST',
+          headers,
+          body: sliceBlob
+        });
+        if (res.ok) {
+          const ct = res.headers.get('content-type') || '';
+          if (ct.includes('application/json')) {
+            const data = await res.json();
+            if (data?.ok && data?.fileId) return data;
+          } else {
+            prodUploadEndpointAvailable = false;
+          }
+        } else if (res.status === 429) {
+          const errJson = await res.json().catch(() => ({}));
+          waitMs = (errJson.retryAfter || (attempt + 1) * 3) * 1000;
+        } else if (res.status === 404 || res.status === 405) {
+          prodUploadEndpointAvailable = false;
         }
-      } else if (res.status === 429) {
-        const errJson = await res.json().catch(() => ({}));
-        waitMs = (errJson.retryAfter || (attempt + 1) * 3) * 1000;
+      } catch {
+        prodUploadEndpointAvailable = false;
       }
-    } catch {}
+    }
 
     // 2. Local Cloud Drive Bridge upload proxy fallback
     try {
@@ -207,7 +240,7 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
     } else if (!hasDirectCreds) {
       const parts = new Array(totalChunks);
       let completedCount = 0;
-      await runConcurrentPool(totalChunks, 4, async (i) => {
+      await runConcurrentPool(totalChunks, 6, async (i) => {
         const start = i * PROXY_CHUNK_SIZE;
         const end = Math.min(fileSize, start + PROXY_CHUNK_SIZE);
         const chunkBlob = fileOrBlob.slice(start, end);
@@ -270,7 +303,7 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
     const parts = new Array(totalChunks);
     let completedCount = 0;
 
-    await runConcurrentPool(totalChunks, 4, async (i) => {
+    await runConcurrentPool(totalChunks, 6, async (i) => {
       const start = i * DIRECT_CHUNK_SIZE;
       const end = Math.min(fileSize, start + DIRECT_CHUNK_SIZE);
       const chunkBlob = fileOrBlob.slice(start, end);
@@ -333,42 +366,50 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
   const resolvedMime = inferMimeType(fileName, mimeType);
 
   // 1. Try Serverless / Production API Proxy (/api/telegram-file) — works on Vercel & production domains
-  try {
-    const firstUrl = `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&allowChunked=1`;
-    const prodProxyRes = await fetch(firstUrl);
-    if (prodProxyRes.ok || prodProxyRes.status === 206) {
-      const ct = prodProxyRes.headers.get('content-type') || '';
-      if (!ct.includes('text/html') && !ct.includes('application/json')) {
-        const firstBuf = await prodProxyRes.arrayBuffer();
-        const totalHeader = parseInt(prodProxyRes.headers.get('x-total-length') || '0', 10);
-        if (prodProxyRes.status === 206 && totalHeader > firstBuf.byteLength) {
-          const SLICE_SIZE = Math.floor(3.5 * 1024 * 1024);
-          const remainingRanges = [];
-          for (let offset = firstBuf.byteLength; offset < totalHeader; offset += SLICE_SIZE) {
-            remainingRanges.push({
-              start: offset,
-              end: Math.min(totalHeader - 1, offset + SLICE_SIZE - 1)
-            });
-          }
-          const sliceBuffers = new Array(remainingRanges.length);
-          await runConcurrentPool(remainingRanges.length, 4, async (idx) => {
-            const r = remainingRanges[idx];
-            const sliceRes = await fetch(
-              `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&start=${r.start}&end=${r.end}`
-            );
-            if (!sliceRes.ok && sliceRes.status !== 206) {
-              throw new Error(`HTTP ${sliceRes.status} on range slice`);
+  if (prodFileEndpointAvailable) {
+    try {
+      const firstUrl = `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&allowChunked=1`;
+      const prodProxyRes = await fetch(firstUrl);
+      if (prodProxyRes.ok || prodProxyRes.status === 206) {
+        const ct = prodProxyRes.headers.get('content-type') || '';
+        if (!ct.includes('text/html') && !ct.includes('application/json')) {
+          const firstBuf = await prodProxyRes.arrayBuffer();
+          const totalHeader = parseInt(prodProxyRes.headers.get('x-total-length') || '0', 10);
+          if (prodProxyRes.status === 206 && totalHeader > firstBuf.byteLength) {
+            const SLICE_SIZE = Math.floor(3.5 * 1024 * 1024);
+            const remainingRanges = [];
+            for (let offset = firstBuf.byteLength; offset < totalHeader; offset += SLICE_SIZE) {
+              remainingRanges.push({
+                start: offset,
+                end: Math.min(totalHeader - 1, offset + SLICE_SIZE - 1)
+              });
             }
-            sliceBuffers[idx] = await sliceRes.arrayBuffer();
-          });
-          return new Blob([firstBuf, ...sliceBuffers], { type: resolvedMime });
+            const sliceBuffers = new Array(remainingRanges.length);
+            await runConcurrentPool(remainingRanges.length, 6, async (idx) => {
+              const r = remainingRanges[idx];
+              const sliceRes = await fetch(
+                `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&start=${r.start}&end=${r.end}`
+              );
+              if (!sliceRes.ok && sliceRes.status !== 206) {
+                throw new Error(`HTTP ${sliceRes.status} on range slice`);
+              }
+              sliceBuffers[idx] = await sliceRes.arrayBuffer();
+            });
+            return new Blob([firstBuf, ...sliceBuffers], { type: resolvedMime });
+          }
+          if (firstBuf.byteLength > 0) {
+            return new Blob([firstBuf], { type: resolvedMime });
+          }
+        } else {
+          prodFileEndpointAvailable = false;
         }
-        if (firstBuf.byteLength > 0) {
-          return new Blob([firstBuf], { type: resolvedMime });
-        }
+      } else if (prodProxyRes.status === 404 || prodProxyRes.status === 405) {
+        prodFileEndpointAvailable = false;
       }
+    } catch {
+      prodFileEndpointAvailable = false;
     }
-  } catch {}
+  }
 
   // 2. Try Local Node Cloud Bridge (CORS-enabled + RAM cached)
   try {
@@ -383,16 +424,10 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
     }
   } catch {}
 
-  // 2. Resolve file_path from Telegram getFile API (JSON endpoint supports CORS)
-  const res = await fetchWithRetry(`https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`);
-  const data = await res.json();
-  if (!data.ok || !data.result?.file_path) {
-    throw new Error('Could not resolve file path from Cloud Vault.');
-  }
+  // 3. Resolve file_path from Telegram getFile API (cached 30m per fileId)
+  const filePath = await resolveTelegramFilePath(botToken, fileId);
 
-  const filePath = data.result.file_path;
-
-  // 3. Try Vite local proxy (/tg-file/bot...) to avoid browser CORS block on api.telegram.org/file
+  // 4. Try Vite local proxy (/tg-file/bot...) to avoid browser CORS block on api.telegram.org/file
   try {
     const proxyRes = await fetch(`/tg-file/bot${botToken}/${filePath}`);
     if (proxyRes.ok) {
@@ -404,7 +439,7 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
     }
   } catch {}
 
-  // 4. Direct CDN fallback
+  // 5. Direct CDN fallback
   const directRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`);
   if (!directRes.ok) throw new Error(`HTTP error ${directRes.status} downloading file.`);
   const buf = await directRes.arrayBuffer();
@@ -419,10 +454,9 @@ export const getTelegramDownloadUrl = async (fileId) => {
   const { botToken } = config;
 
   try {
-    const res = await fetchWithRetry(`https://api.telegram.org/bot${botToken}/getFile?file_id=${fileId}`);
-    const data = await res.json();
-    if (data.ok && data.result?.file_path) {
-      return `https://api.telegram.org/file/bot${botToken}/${data.result.file_path}`;
+    const filePath = await resolveTelegramFilePath(botToken, fileId);
+    if (filePath) {
+      return `https://api.telegram.org/file/bot${botToken}/${filePath}`;
     }
   } catch (err) {
     console.warn('Failed to retrieve Telegram file path:', err);
@@ -441,12 +475,12 @@ export const downloadTelegramFileBlob = async (fileRecord) => {
     return await fetchTelegramBinaryBlob(fileRecord.telegramFileId, fileRecord.name, resolvedMime);
   }
 
-  // Multi-part reassembly with concurrent worker pool (max 6 concurrent for instant mobile/desktop open)
+  // Multi-part reassembly with concurrent worker pool (8 concurrent streams for maximum speed)
   if (fileRecord.parts && fileRecord.parts.length > 0) {
     const sortedParts = [...fileRecord.parts].sort((a, b) => a.partIndex - b.partIndex);
     const chunkBlobs = new Array(sortedParts.length);
 
-    await runConcurrentPool(sortedParts.length, 6, async (idx) => {
+    await runConcurrentPool(sortedParts.length, 8, async (idx) => {
       const part = sortedParts[idx];
       chunkBlobs[idx] = await fetchTelegramBinaryBlob(part.fileId, '', 'application/octet-stream');
     });

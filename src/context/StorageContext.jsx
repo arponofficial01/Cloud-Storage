@@ -20,7 +20,9 @@ import {
 
 import {
   syncFileToSupabase,
+  syncFilesBulkToSupabase,
   syncFolderToSupabase,
+  syncFoldersBulkToSupabase,
   syncActivityLogToSupabase,
   deleteFileFromSupabase,
   deleteFolderFromSupabase,
@@ -46,6 +48,8 @@ import {
 import { hasZipMagicBytes } from '../utils/documentParser';
 
 const StorageContext = createContext(null);
+const IDB_BLOB_LIMIT = 50 * 1024 * 1024;
+const HASH_SKIP_THRESHOLD = 64 * 1024 * 1024;
 
 function collectFolderSubtree(rootFolderIds, allFolders = [], allFiles = []) {
   const folderIds = new Set(
@@ -95,8 +99,10 @@ export function StorageProvider({ children }) {
   const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
   const [cloudSyncCount, setCloudSyncCount] = useState(0);
   const [bridgeConnected, setBridgeConnected] = useState(false);
+  const bridgeConnectedRef = React.useRef(false);
   filesRef.current = files;
   foldersRef.current = folders;
+  bridgeConnectedRef.current = bridgeConnected;
 
   const reconnectBridge = useCallback(() => {
     bridgeProbeFailedCountRef.current = 0;
@@ -998,6 +1004,7 @@ export function StorageProvider({ children }) {
 
     const handleBridgeUnavailable = () => {
       bridgeProbeFailedCountRef.current += 1;
+      bridgeConnectedRef.current = false;
       setBridgeConnected(false);
       if (bridgeProbeFailedCountRef.current >= 2 && !stopped) {
         stopped = true;
@@ -1020,6 +1027,7 @@ export function StorageProvider({ children }) {
           return;
         }
         bridgeProbeFailedCountRef.current = 0;
+        bridgeConnectedRef.current = true;
         setBridgeConnected(true);
         const statusData = await statusRes.json();
 
@@ -1085,23 +1093,21 @@ export function StorageProvider({ children }) {
         if (events.length > 0) {
           lastExplorerPullAtRef.current = Date.now();
           lastPushedBridgeSigRef.current = '';
+          const nowIso = new Date().toISOString();
+
+          const foldMap = new Map(foldersRef.current.map(fd => [fd.id, fd]));
+          const fileMap = new Map(filesRef.current.map(f => [f.id, f]));
+          const dirtyFolderRecords = new Map();
+          const dirtyFileRecords = new Map();
+          const hardDeletedFolderIds = new Set();
+          const hardDeletedFileIds = new Set();
+
           for (const evt of events) {
             if (evt.type === 'UPSERT_FILE' && evt.file) {
-              const existingLocal = filesRef.current.find(f => f.id === evt.file.id);
-              let blob = existingLocal?.blob instanceof Blob ? existingLocal.blob : null;
-
-              // Fetch live bytes from bridge RAM cache when created/updated from Windows Explorer
-              if (evt.file.size > 0 && (!blob || blob.size !== evt.file.size)) {
-                try {
-                  const cacheRes = await fetch(`http://127.0.0.1:8080/api/cached-file?id=${encodeURIComponent(evt.file.id)}`);
-                  if (cacheRes.ok) {
-                    const arrBuf = await cacheRes.arrayBuffer();
-                    const mime = inferMimeType(evt.file.name, evt.file.type);
-                    blob = new Blob([arrBuf], { type: mime });
-                  }
-                } catch {}
-              }
-
+              const existingLocal = fileMap.get(evt.file.id);
+              const blob = existingLocal?.blob instanceof Blob && (!evt.file.size || existingLocal.blob.size === evt.file.size)
+                ? existingLocal.blob
+                : null;
               const cat = getCategoryFromMime(evt.file.type || '', evt.file.name || '');
               const newRec = {
                 ...(existingLocal || {}),
@@ -1112,75 +1118,102 @@ export function StorageProvider({ children }) {
                 blob
               };
               delete newRec.base64Content;
-
-              await dbSaveFile(newRec);
-              filesRef.current = [newRec, ...filesRef.current.filter(f => f.id !== newRec.id)];
-              setFiles(prev => [newRec, ...prev.filter(f => f.id !== newRec.id)]);
-              syncFileToSupabase(newRec).then(ok => {
-                if (ok) {
-                  const syncedRec = { ...newRec, syncedToCloud: true };
-                  dbSaveFile(syncedRec);
-                  setFiles(prev => prev.map(f => f.id === newRec.id ? syncedRec : f));
-                }
-              });
+              fileMap.set(newRec.id, newRec);
+              dirtyFileRecords.set(newRec.id, newRec);
             } else if ((evt.type === 'CREATE_FOLDER' || evt.type === 'UPDATE_FOLDER') && evt.folder) {
-              const existingFold = foldersRef.current.find(f => f.id === evt.folder.id);
+              const existingFold = foldMap.get(evt.folder.id);
               const newFold = {
                 ...(existingFold || {}),
                 ...evt.folder,
                 userId: user.id
               };
-              await dbSaveFolder(newFold);
-              foldersRef.current = [newFold, ...foldersRef.current.filter(f => f.id !== newFold.id)];
-              setFolders(prev => [newFold, ...prev.filter(f => f.id !== newFold.id)]);
-              syncFolderToSupabase(newFold).then(ok => {
-                if (ok) {
-                  const syncedFold = { ...newFold, syncedToCloud: true };
-                  dbSaveFolder(syncedFold);
-                  setFolders(prev => prev.map(f => f.id === newFold.id ? syncedFold : f));
-                }
-              });
+              foldMap.set(newFold.id, newFold);
+              dirtyFolderRecords.set(newFold.id, newFold);
             } else if (evt.type === 'TRASH_FILE' && evt.id) {
-              const nowIso = new Date().toISOString();
-              const target = filesRef.current.find(f => f.id === evt.id);
+              const target = fileMap.get(evt.id);
               if (target) {
                 const trashed = { ...target, inTrash: true, updatedAt: nowIso };
-                filesRef.current = filesRef.current.map(f => f.id === evt.id ? trashed : f);
-                setFiles(prev => prev.map(f => f.id === evt.id ? trashed : f));
-                await dbSaveFile(trashed);
-                syncFileToSupabase(trashed);
+                fileMap.set(trashed.id, trashed);
+                dirtyFileRecords.set(trashed.id, trashed);
               }
             } else if (evt.type === 'TRASH_FOLDER' && evt.id) {
-              const nowIso = new Date().toISOString();
-              const { folderIds, fileIds } = collectFolderSubtree([evt.id], foldersRef.current, filesRef.current);
-              const targetFolders = foldersRef.current.filter(fd => folderIds.has(String(fd.id)));
-              const targetFiles = filesRef.current.filter(f => fileIds.has(String(f.id)));
-              foldersRef.current = foldersRef.current.map(fd => folderIds.has(String(fd.id)) ? { ...fd, inTrash: true, updatedAt: nowIso } : fd);
-              filesRef.current = filesRef.current.map(f => fileIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: nowIso } : f);
-              setFolders(prev => prev.map(fd => folderIds.has(String(fd.id)) ? { ...fd, inTrash: true, updatedAt: nowIso } : fd));
-              setFiles(prev => prev.map(f => fileIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: nowIso } : f));
-              await Promise.all([
-                ...targetFolders.map(fd => {
+              const { folderIds, fileIds } = collectFolderSubtree(
+                [evt.id],
+                Array.from(foldMap.values()),
+                Array.from(fileMap.values())
+              );
+              for (const fid of folderIds) {
+                const fd = foldMap.get(fid);
+                if (fd) {
                   const u = { ...fd, inTrash: true, updatedAt: nowIso };
-                  return Promise.all([dbSaveFolder(u), syncFolderToSupabase(u)]);
-                }),
-                ...targetFiles.map(f => {
+                  foldMap.set(fid, u);
+                  dirtyFolderRecords.set(fid, u);
+                }
+              }
+              for (const fid of fileIds) {
+                const f = fileMap.get(fid);
+                if (f) {
                   const u = { ...f, inTrash: true, updatedAt: nowIso };
-                  return Promise.all([dbSaveFile(u), syncFileToSupabase(u)]);
-                })
-              ]);
+                  fileMap.set(fid, u);
+                  dirtyFileRecords.set(fid, u);
+                }
+              }
             } else if (evt.type === 'DELETE_FILE' && evt.id) {
               recentlyDeletedIdsRef.current.add(evt.id);
-              await dbDeleteFile(evt.id);
-              setFiles(prev => prev.filter(f => f.id !== evt.id));
-              deleteFileFromSupabase(evt.id);
+              fileMap.delete(evt.id);
+              dirtyFileRecords.delete(evt.id);
+              hardDeletedFileIds.add(evt.id);
             } else if (evt.type === 'DELETE_FOLDER' && evt.id) {
               recentlyDeletedIdsRef.current.add(evt.id);
-              await dbDeleteFolder(evt.id);
-              setFolders(prev => prev.filter(f => f.id !== evt.id));
-              deleteFolderFromSupabase(evt.id);
+              foldMap.delete(evt.id);
+              dirtyFolderRecords.delete(evt.id);
+              hardDeletedFolderIds.add(evt.id);
             }
           }
+
+          const nextFolders = Array.from(foldMap.values());
+          const nextFiles = Array.from(fileMap.values());
+          foldersRef.current = nextFolders;
+          filesRef.current = nextFiles;
+          setFolders(nextFolders);
+          setFiles(nextFiles);
+
+          const foldersToSave = Array.from(dirtyFolderRecords.values());
+          const filesToSave = Array.from(dirtyFileRecords.values()).map(r =>
+            (r.size || 0) > IDB_BLOB_LIMIT ? { ...r, blob: null } : r
+          );
+
+          await Promise.all([
+            foldersToSave.length > 0 ? saveFoldersBulk(foldersToSave) : Promise.resolve(),
+            filesToSave.length > 0 ? saveFilesBulk(filesToSave) : Promise.resolve(),
+            ...Array.from(hardDeletedFileIds).map(id => dbDeleteFile(id)),
+            ...Array.from(hardDeletedFolderIds).map(id => dbDeleteFolder(id))
+          ]);
+
+          // Batch cloud mirror without blocking Web UI responsiveness
+          if (foldersToSave.length > 0) {
+            syncFoldersBulkToSupabase(foldersToSave).then(ok => {
+              if (!ok) return;
+              const syncedFolders = foldersToSave.map(fd => ({ ...fd, syncedToCloud: true }));
+              const syncedIds = new Set(syncedFolders.map(fd => fd.id));
+              foldersRef.current = foldersRef.current.map(fd => syncedIds.has(fd.id) ? { ...fd, syncedToCloud: true } : fd);
+              setFolders(prev => prev.map(fd => syncedIds.has(fd.id) ? { ...fd, syncedToCloud: true } : fd));
+              saveFoldersBulk(syncedFolders);
+            });
+          }
+          if (filesToSave.length > 0) {
+            syncFilesBulkToSupabase(filesToSave).then(ok => {
+              if (!ok) return;
+              const syncedFiles = filesToSave.map(f => ({ ...f, syncedToCloud: true }));
+              const syncedIds = new Set(syncedFiles.map(f => f.id));
+              filesRef.current = filesRef.current.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f);
+              setFiles(prev => prev.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f));
+              saveFilesBulk(syncedFiles);
+            });
+          }
+          for (const id of hardDeletedFileIds) deleteFileFromSupabase(id);
+          for (const id of hardDeletedFolderIds) deleteFolderFromSupabase(id);
+
           if (skipPushIfEvents) {
             isSyncing = false;
             return;
@@ -1285,7 +1318,7 @@ export function StorageProvider({ children }) {
       }
     };
     document.addEventListener('visibilitychange', handleBridgeWake);
-    interval = setInterval(pushAndPullBridge, 2500);
+    interval = setInterval(pushAndPullBridge, 1500);
     pushAndPullBridge();
     return () => {
       cancelled = true;
@@ -1421,7 +1454,6 @@ export function StorageProvider({ children }) {
       totalBytes += f.size || f.blob?.size || 0;
     }
 
-    const IDB_BLOB_LIMIT = 50 * 1024 * 1024;
     const addedRecords = [];
     let loadedBytes = 0;
 
@@ -1477,9 +1509,9 @@ export function StorageProvider({ children }) {
         if (secCheck.isDoubleExtensionSpoof) {
           recordSecurityEvent('Blocked Spoofed Extension', `Neutralized double-extension pattern on "${rawFileName}"`, 'warning');
         }
-        const sha256 = extractedBlob ? await computeFileSha256(extractedBlob) : null;
         const fileType = f.type || extractedBlob?.type || 'application/octet-stream';
         const fileSize = f.size || extractedBlob?.size || 0;
+        const sha256 = extractedBlob && fileSize <= HASH_SKIP_THRESHOLD ? await computeFileSha256(extractedBlob) : null;
         const category = f.category || getCategoryFromMime(fileType, fileName);
         const now = new Date().toISOString();
         const uniqueId = f.id || `file-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 6)}`;
@@ -1535,11 +1567,37 @@ export function StorageProvider({ children }) {
       await new Promise(r => setTimeout(r, 0));
     }
 
-    // Background cloud sync: 3-concurrent file pool streaming unlimited-GB chunks to Telegram Cloud + Supabase
+    // Register all uploaded file metadata in ONE batched Supabase call so other devices & PC Drive see them immediately
+    const initialSyncBatch = addedRecords.map(r => (r.size || 0) > IDB_BLOB_LIMIT ? { ...r, blob: null } : r);
+    const bulkSyncPromise = syncFilesBulkToSupabase(initialSyncBatch).then(ok => {
+      if (!ok) return;
+      const syncedIds = new Set(initialSyncBatch.map(r => r.id));
+      filesRef.current = filesRef.current.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f);
+      setFiles(prev => prev.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f));
+    });
+
+    // Warm-cache small/medium blobs (<= 32 MB) in local PC Drive RAM so Z: opens web uploads in 0ms
+    if (bridgeConnectedRef.current) {
+      for (const r of addedRecords) {
+        if (r.blob && (r.size || 0) > 0 && (r.size || 0) <= 32 * 1024 * 1024) {
+          fetch('http://127.0.0.1:8080/api/cache-file', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-File-Id': encodeURIComponent(r.id),
+              'X-File-Name': encodeURIComponent(r.name)
+            },
+            body: r.blob
+          }).catch(() => {});
+        }
+      }
+    }
+
+    // Background cloud sync: 4-concurrent file pool streaming unlimited-GB chunks to Telegram Cloud + Supabase
     const hasLargeCloudUploads = addedRecords.some(r => (r.size || 0) > 3.5 * 1024 * 1024);
     let nextUploadIdx = 0;
     let lastProgUiAt = 0;
-    const MAX_CONCURRENT_FILE_UPLOADS = 3;
+    const MAX_CONCURRENT_FILE_UPLOADS = 4;
     const workerCount = Math.min(MAX_CONCURRENT_FILE_UPLOADS, addedRecords.length);
 
     const cloudSyncPromises = Array.from({ length: workerCount }, async () => {
@@ -1550,17 +1608,7 @@ export function StorageProvider({ children }) {
           (async () => {
             if (recentlyDeletedIdsRef.current.has(r.id)) return;
             const isOversizeForIdb = (r.size || 0) > IDB_BLOB_LIMIT;
-            const latestBefore = filesRef.current.find(f => f.id === r.id) || r;
-            const recordForStorage = isOversizeForIdb ? { ...latestBefore, blob: null } : latestBefore;
-
-            const syncedInitial = await syncFileToSupabase(recordForStorage);
-            if (syncedInitial && !recentlyDeletedIdsRef.current.has(r.id)) {
-              const latest = filesRef.current.find(f => f.id === r.id) || latestBefore;
-              const marked = isOversizeForIdb ? { ...latest, blob: null, syncedToCloud: true } : { ...latest, syncedToCloud: true };
-              filesRef.current = filesRef.current.map(f => f.id === r.id ? { ...f, syncedToCloud: true } : f);
-              await dbSaveFile(marked);
-              setFiles(prev => prev.map(f => f.id === r.id ? { ...f, syncedToCloud: true } : f));
-            }
+            await bulkSyncPromise;
             if (r.blob && isTelegramCloudEnabled()) {
               const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
                 if (hasLargeCloudUploads && prog) {
@@ -1688,17 +1736,35 @@ export function StorageProvider({ children }) {
     }
 
     const fetchPromise = (async () => {
+      const commitHydratedBlob = async (rawData) => {
+        const typedBlob = new Blob([rawData], { type: correctMime });
+        const updated = { ...file, type: correctMime, blob: typedBlob };
+        if (typedBlob.size <= IDB_BLOB_LIMIT) {
+          await dbSaveFile(updated);
+        }
+        setFiles(prev => prev.map(f => f.id === file.id ? updated : f));
+        setActivePreview(prev => (prev && prev.id === file.id ? { ...prev, ...updated } : prev));
+        return typedBlob;
+      };
+
+      // 0. Check local PC Drive RAM cache first for 0ms instant open of files cached on this Windows machine
+      if (bridgeConnectedRef.current && file.id) {
+        try {
+          const qs = file.telegramFileId
+            ? `id=${encodeURIComponent(file.id)}&tgFileId=${encodeURIComponent(file.telegramFileId)}`
+            : `id=${encodeURIComponent(file.id)}`;
+          const cacheRes = await fetch(`http://127.0.0.1:8080/api/cached-file?${qs}`);
+          if (cacheRes.ok) {
+            const arrBuf = await cacheRes.arrayBuffer();
+            if (arrBuf.byteLength > 0) return await commitHydratedBlob(arrBuf);
+          }
+        } catch {}
+      }
+
       if (file.storageProvider === 'telegram' || file.telegramFileId || file.parts) {
         try {
           const tgBlob = await downloadTelegramFileBlob(file);
-          if (tgBlob) {
-            const typedBlob = new Blob([tgBlob], { type: correctMime });
-            const updated = { ...file, type: correctMime, blob: typedBlob };
-            await dbSaveFile(updated);
-            setFiles(prev => prev.map(f => f.id === file.id ? updated : f));
-            setActivePreview(prev => (prev && prev.id === file.id ? { ...prev, ...updated } : prev));
-            return typedBlob;
-          }
+          if (tgBlob) return await commitHydratedBlob(tgBlob);
         } catch (tgErr) {
           console.warn('Failed to fetch blob from Telegram cloud:', tgErr);
         }
@@ -1706,14 +1772,7 @@ export function StorageProvider({ children }) {
       if (file.storagePath) {
         try {
           const downloadedBlob = await downloadFileBlobFromSupabase(file.storagePath);
-          if (downloadedBlob) {
-            const typedBlob = new Blob([downloadedBlob], { type: correctMime });
-            const updated = { ...file, type: correctMime, blob: typedBlob };
-            await dbSaveFile(updated);
-            setFiles(prev => prev.map(f => f.id === file.id ? updated : f));
-            setActivePreview(prev => (prev && prev.id === file.id ? { ...prev, ...updated } : prev));
-            return typedBlob;
-          }
+          if (downloadedBlob) return await commitHydratedBlob(downloadedBlob);
         } catch (err) {
           console.warn('Failed to fetch blob from cloud storage:', err);
         }

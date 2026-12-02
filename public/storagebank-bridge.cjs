@@ -1,15 +1,18 @@
-// StorageBank Native Windows Cloud Drive Engine (v6.0 — Universal Multi-Device Cloud Drive, Instant Range/HEAD, Self-Cleaning Shell)
+// StorageBank Native Windows Cloud Drive Engine (v6.1 — Turbo Keep-Alive Transfers, Auto-Refresh Shell, Pipelined Streams)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Registers cleanly under "This PC > Devices and drives" with custom Name, Logo & exact User Cloud Quota
 // - Auto-prunes removed/inactive ghost Explorer drives locally & across devices via Supabase
-// - <1ms WebDAV HEAD, 4-concurrent chunked/ranged GET streaming, & bounded RAM LRU (zero C:\ bloat)
+// - Native SHChangeNotify helper + no-cache PROPFIND + TCP_NODELAY + 3x pipelined PUT + 6x ranged GET
 
 const http = require('http');
 const https = require('https');
-const { exec } = require('child_process');
+const { exec, execFile } = require('child_process');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+
+const KEEP_ALIVE_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 48, keepAliveMsecs: 15000 });
+const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 48, keepAliveMsecs: 15000 });
 
 // Load local .env automatically when running inside a dev workspace
 (function loadLocalEnv() {
@@ -459,7 +462,8 @@ function httpRequestBuffer(urlStr, options = {}, bodyBuf = null, redirectsLeft =
         path: `${parsed.pathname}${parsed.search}`,
         method: options.method || 'GET',
         headers,
-        timeout: options.timeout || 30000
+        agent: parsed.protocol === 'https:' ? KEEP_ALIVE_HTTPS_AGENT : KEEP_ALIVE_HTTP_AGENT,
+        timeout: options.timeout || 45000
       },
       (res) => {
         if ([301, 302, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
@@ -682,25 +686,39 @@ async function uploadBufferToTelegramCloud(filename, buffer) {
   };
 }
 
+const bridgeTgPathCache = new Map(); // fileId -> { filePath, expiresAt }
+
 async function fetchBufferFromTelegramCloud(fileId) {
   const tgKey = `tg:${String(fileId || '').toLowerCase()}`;
   const cached = memoryBlobCache.get(tgKey);
   if (cached) return cached;
 
   if (BOT_TOKEN) {
-    const metaRes = await httpRequestBuffer(
-      `https://api.telegram.org/bot${BOT_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`,
-      { timeout: 15000 }
-    );
-    const data = JSON.parse(metaRes.buffer.toString('utf-8'));
-    if (!data.ok || !data.result?.file_path) {
-      throw new Error('Could not resolve cloud file path');
+    let filePath = null;
+    const cachedMeta = bridgeTgPathCache.get(fileId);
+    if (cachedMeta && cachedMeta.expiresAt > Date.now()) {
+      filePath = cachedMeta.filePath;
+    } else {
+      const metaRes = await httpRequestBuffer(
+        `https://api.telegram.org/bot${BOT_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`,
+        { timeout: 15000 }
+      );
+      const data = JSON.parse(metaRes.buffer.toString('utf-8'));
+      if (!data.ok || !data.result?.file_path) {
+        throw new Error('Could not resolve cloud file path');
+      }
+      filePath = data.result.file_path;
+      bridgeTgPathCache.set(fileId, { filePath, expiresAt: Date.now() + 30 * 60 * 1000 });
+      if (bridgeTgPathCache.size > 2500) {
+        bridgeTgPathCache.delete(bridgeTgPathCache.keys().next().value);
+      }
     }
     const fileRes = await httpRequestBuffer(
-      `https://api.telegram.org/file/bot${BOT_TOKEN}/${data.result.file_path}`,
+      `https://api.telegram.org/file/bot${BOT_TOKEN}/${filePath}`,
       { timeout: 60000 }
     );
     if (fileRes.statusCode >= 400) {
+      if (fileRes.statusCode === 404) bridgeTgPathCache.delete(fileId);
       throw new Error(`Telegram file download HTTP ${fileRes.statusCode}`);
     }
     cacheBufferInRam(tgKey, fileRes.buffer);
@@ -727,7 +745,7 @@ async function fetchBufferFromTelegramCloud(fileId) {
       ranges.push({ start: off, end: Math.min(totalLen - 1, off + SLICE - 1) });
     }
     const bufs = new Array(ranges.length);
-    await runConcurrentPool(ranges.length, 4, async (idx) => {
+    await runConcurrentPool(ranges.length, 6, async (idx) => {
       const r = ranges[idx];
       const sl = await httpRequestBuffer(
         `${origin}/api/telegram-file?fileId=${encodeURIComponent(fileId)}&start=${r.start}&end=${r.end}`,
@@ -869,48 +887,158 @@ function inferCategoryFromNameBridge(name = '', mime = '') {
   return 'other';
 }
 
+// Anti-clobber mutation ledger + 180ms debounced Supabase batch mirrors
+const recentExplorerMutations = new Map(); // id -> { kind: 'file'|'folder'|'trash', expiresAt }
+const EXPLORER_MUTATION_GRACE_MS = 25000;
+
+function trackExplorerMutation(id, kind = 'file') {
+  if (!id) return;
+  const now = Date.now();
+  recentExplorerMutations.set(String(id), { kind, expiresAt: now + EXPLORER_MUTATION_GRACE_MS });
+  if (recentExplorerMutations.size > 4000) {
+    for (const [k, v] of recentExplorerMutations.entries()) {
+      if (v.expiresAt <= now) recentExplorerMutations.delete(k);
+    }
+  }
+}
+
+function mergeIncomingWithExplorerGrace(inFiles, inFolders) {
+  const now = Date.now();
+  const expired = [];
+  for (const [k, v] of recentExplorerMutations.entries()) {
+    if (v.expiresAt <= now) expired.push(k);
+  }
+  for (const k of expired) recentExplorerMutations.delete(k);
+
+  if (recentExplorerMutations.size === 0) {
+    return { files: inFiles, folders: inFolders };
+  }
+
+  const trashedIds = new Set();
+  const protectedFileIds = new Set();
+  const protectedFolderIds = new Set();
+  for (const [id, entry] of recentExplorerMutations.entries()) {
+    if (entry.kind === 'trash') trashedIds.add(id);
+    else if (entry.kind === 'file') protectedFileIds.add(id);
+    else if (entry.kind === 'folder') protectedFolderIds.add(id);
+  }
+
+  const incomingFileMap = new Map();
+  for (const f of inFiles) {
+    if (f && f.id && !trashedIds.has(String(f.id))) {
+      incomingFileMap.set(String(f.id), f);
+    }
+  }
+  for (const cur of vaultState.files) {
+    if (!cur?.id || !protectedFileIds.has(String(cur.id))) continue;
+    const inc = incomingFileMap.get(String(cur.id));
+    const curUpdated = cur.updatedAt ? Date.parse(cur.updatedAt) : 0;
+    const incUpdated = inc?.updatedAt ? Date.parse(inc.updatedAt) : 0;
+    if (!inc || curUpdated >= incUpdated || (cur.telegramFileId && !inc.telegramFileId)) {
+      incomingFileMap.set(String(cur.id), cur);
+    }
+  }
+
+  const incomingFolderMap = new Map();
+  for (const fd of inFolders) {
+    if (fd && fd.id && !trashedIds.has(String(fd.id))) {
+      incomingFolderMap.set(String(fd.id), fd);
+    }
+  }
+  for (const cur of vaultState.folders) {
+    if (!cur?.id || !protectedFolderIds.has(String(cur.id))) continue;
+    const inc = incomingFolderMap.get(String(cur.id));
+    const curUpdated = cur.updatedAt ? Date.parse(cur.updatedAt) : 0;
+    const incUpdated = inc?.updatedAt ? Date.parse(inc.updatedAt) : 0;
+    if (!inc || curUpdated >= incUpdated) {
+      incomingFolderMap.set(String(cur.id), cur);
+    }
+  }
+
+  return {
+    files: Array.from(incomingFileMap.values()),
+    folders: Array.from(incomingFolderMap.values())
+  };
+}
+
+const pendingMirrorFiles = new Map();
+const pendingMirrorFolders = new Map();
+let mirrorFlushTimer = null;
+
+function flushPendingSupabaseMirrors() {
+  if (mirrorFlushTimer) {
+    clearTimeout(mirrorFlushTimer);
+    mirrorFlushTimer = null;
+  }
+  if (!bridgeConfig.userId || !bridgeConfig.accessToken) {
+    pendingMirrorFiles.clear();
+    pendingMirrorFolders.clear();
+    return;
+  }
+  if (pendingMirrorFolders.size > 0) {
+    const folderRows = Array.from(pendingMirrorFolders.values());
+    pendingMirrorFolders.clear();
+    for (let i = 0; i < folderRows.length; i += 80) {
+      supabaseRest('POST', 'vault_folders?on_conflict=id', folderRows.slice(i, i + 80), {
+        Prefer: 'resolution=merge-duplicates,return=minimal'
+      }).catch(() => {});
+    }
+  }
+  if (pendingMirrorFiles.size > 0) {
+    const fileRows = Array.from(pendingMirrorFiles.values());
+    pendingMirrorFiles.clear();
+    for (let i = 0; i < fileRows.length; i += 80) {
+      supabaseRest('POST', 'vault_files?on_conflict=id', fileRows.slice(i, i + 80), {
+        Prefer: 'resolution=merge-duplicates,return=minimal'
+      }).catch(() => {});
+    }
+  }
+}
+
+function scheduleMirrorFlush() {
+  if (pendingMirrorFiles.size + pendingMirrorFolders.size >= 60) {
+    flushPendingSupabaseMirrors();
+    return;
+  }
+  if (!mirrorFlushTimer) {
+    mirrorFlushTimer = setTimeout(flushPendingSupabaseMirrors, 180);
+  }
+}
+
 function mirrorFileUpsertToSupabase(fileRecord) {
   if (!bridgeConfig.userId || !bridgeConfig.accessToken || !fileRecord?.id) return;
-  supabaseRest(
-    'POST',
-    'vault_files?on_conflict=id',
-    {
-      id: fileRecord.id,
-      user_id: bridgeConfig.userId,
-      folder_id: fileRecord.folderId || null,
-      name: fileRecord.name,
-      type: fileRecord.type || inferMimeFromName(fileRecord.name),
-      category: fileRecord.category || inferCategoryFromNameBridge(fileRecord.name, fileRecord.type || ''),
-      size: fileRecord.size || 0,
-      storage_path: encodeStoragePathForSupabase(fileRecord),
-      starred: Boolean(fileRecord.starred),
-      in_trash: Boolean(fileRecord.inTrash),
-      created_at: fileRecord.createdAt || new Date().toISOString(),
-      updated_at: fileRecord.updatedAt || new Date().toISOString(),
-      tags: Array.isArray(fileRecord.tags) ? fileRecord.tags : []
-    },
-    { Prefer: 'resolution=merge-duplicates,return=minimal' }
-  ).catch(() => {});
+  pendingMirrorFiles.set(String(fileRecord.id), {
+    id: fileRecord.id,
+    user_id: bridgeConfig.userId,
+    folder_id: fileRecord.folderId || null,
+    name: fileRecord.name,
+    type: fileRecord.type || inferMimeFromName(fileRecord.name),
+    category: fileRecord.category || inferCategoryFromNameBridge(fileRecord.name, fileRecord.type || ''),
+    size: fileRecord.size || 0,
+    storage_path: encodeStoragePathForSupabase(fileRecord),
+    starred: Boolean(fileRecord.starred),
+    in_trash: Boolean(fileRecord.inTrash),
+    created_at: fileRecord.createdAt || new Date().toISOString(),
+    updated_at: fileRecord.updatedAt || new Date().toISOString(),
+    tags: Array.isArray(fileRecord.tags) ? fileRecord.tags : []
+  });
+  scheduleMirrorFlush();
 }
 
 function mirrorFolderUpsertToSupabase(folderRecord) {
   if (!bridgeConfig.userId || !bridgeConfig.accessToken || !folderRecord?.id) return;
-  supabaseRest(
-    'POST',
-    'vault_folders?on_conflict=id',
-    {
-      id: folderRecord.id,
-      user_id: bridgeConfig.userId,
-      parent_id: folderRecord.parentId || null,
-      name: folderRecord.name,
-      color: `${folderRecord.color || '#6366f1'}|${folderRecord.category || 'all'}`,
-      starred: Boolean(folderRecord.starred),
-      in_trash: Boolean(folderRecord.inTrash),
-      created_at: folderRecord.createdAt || new Date().toISOString(),
-      updated_at: folderRecord.updatedAt || new Date().toISOString()
-    },
-    { Prefer: 'resolution=merge-duplicates,return=minimal' }
-  ).catch(() => {});
+  pendingMirrorFolders.set(String(folderRecord.id), {
+    id: folderRecord.id,
+    user_id: bridgeConfig.userId,
+    parent_id: folderRecord.parentId || null,
+    name: folderRecord.name,
+    color: `${folderRecord.color || '#6366f1'}|${folderRecord.category || 'all'}`,
+    starred: Boolean(folderRecord.starred),
+    in_trash: Boolean(folderRecord.inTrash),
+    created_at: folderRecord.createdAt || new Date().toISOString(),
+    updated_at: folderRecord.updatedAt || new Date().toISOString()
+  });
+  scheduleMirrorFlush();
 }
 
 /**
@@ -1048,6 +1176,153 @@ const PS_REFRESH_EXPLORER = [
   '  if ($sbShell) { [void]$sbShell::SHGetSpecialFolderLocation([IntPtr]::Zero, 0x11, [ref]$pidl); if ($pidl -ne [IntPtr]::Zero) { $sbShell::SHChangeNotify(0x00001000, 0x0000, $pidl, [IntPtr]::Zero); $sbShell::CoTaskMemFree($pidl) } }',
   '} catch {}'
 ].join('\r\n');
+
+const SB_NOTIFY_EXE = path.join(STORAGEBANK_DATA_DIR, 'sb-notify.exe');
+let sbNotifyReady = fs.existsSync(SB_NOTIFY_EXE);
+let notifyCompileStarted = false;
+
+function ensureShellNotifyHelper() {
+  if (sbNotifyReady) return;
+  if (notifyCompileStarted || process.platform !== 'win32') return;
+  notifyCompileStarted = true;
+  try {
+    if (!fs.existsSync(STORAGEBANK_DATA_DIR)) {
+      fs.mkdirSync(STORAGEBANK_DATA_DIR, { recursive: true });
+    }
+    const csPath = path.join(STORAGEBANK_DATA_DIR, 'sb-notify.cs');
+    const csSource = [
+      'using System;',
+      'using System.Runtime.InteropServices;',
+      'public class SbNotify {',
+      '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]',
+      '  public static extern void SHChangeNotify(uint wEventId, uint uFlags, string dwItem1, IntPtr dwItem2);',
+      '  [DllImport("shell32.dll")]',
+      '  public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);',
+      '  [DllImport("shell32.dll")]',
+      '  public static extern int SHGetSpecialFolderLocation(IntPtr hwndOwner, int nFolder, out IntPtr ppidl);',
+      '  [DllImport("ole32.dll")]',
+      '  public static extern void CoTaskMemFree(IntPtr pv);',
+      '  public static void Main(string[] args) {',
+      '    if (args == null || args.Length == 0) { args = new string[] { "--drives" }; }',
+      '    foreach (string p in args) {',
+      '      if (string.IsNullOrWhiteSpace(p)) continue;',
+      '      if (p == "--drives") {',
+      '        IntPtr pidl = IntPtr.Zero;',
+      '        if (SHGetSpecialFolderLocation(IntPtr.Zero, 0x11, out pidl) == 0 && pidl != IntPtr.Zero) {',
+      '          SHChangeNotify(0x00001000u, 0x0000u, pidl, IntPtr.Zero);',
+      '          CoTaskMemFree(pidl);',
+      '        }',
+      '        continue;',
+      '      }',
+      '      SHChangeNotify(0x00001000u, 0x1005u, p, IntPtr.Zero);',
+      '    }',
+      '  }',
+      '}'
+    ].join('\r\n');
+    fs.writeFileSync(csPath, csSource, 'utf8');
+
+    const cscCandidates = [
+      'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',
+      'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe'
+    ];
+    const cscExe = cscCandidates.find(p => fs.existsSync(p));
+    if (cscExe) {
+      execFile(
+        cscExe,
+        ['/nologo', '/optimize', '/target:winexe', `/out:${SB_NOTIFY_EXE}`, csPath],
+        { windowsHide: true, timeout: 15000 },
+        (err) => {
+          sbNotifyReady = !err && fs.existsSync(SB_NOTIFY_EXE);
+        }
+      );
+    }
+  } catch {}
+}
+
+function getRelativeWinPathForFolderId(folderId) {
+  if (!folderId || folderId === '__ROOT__') return '';
+  const folderById = new Map();
+  for (const fd of vaultState.folders) {
+    if (fd?.id) folderById.set(String(fd.id), fd);
+  }
+  const parts = [];
+  let currId = String(folderId);
+  let guard = 0;
+  while (currId && guard++ < 32) {
+    const fd = folderById.get(currId);
+    if (!fd) break;
+    parts.unshift(fd.name);
+    currId = fd.parentId ? String(fd.parentId) : '';
+  }
+  return parts.join('\\');
+}
+
+const dirtyNotifyFolderIds = new Set();
+let notifyDebounceTimer = null;
+let notifyMaxWaitTimer = null;
+let notifyInFlight = false;
+
+function flushExplorerDirRefresh() {
+  if (notifyDebounceTimer) {
+    clearTimeout(notifyDebounceTimer);
+    notifyDebounceTimer = null;
+  }
+  if (notifyMaxWaitTimer) {
+    clearTimeout(notifyMaxWaitTimer);
+    notifyMaxWaitTimer = null;
+  }
+  if (dirtyNotifyFolderIds.size === 0 || !sbNotifyReady || process.platform !== 'win32') {
+    dirtyNotifyFolderIds.clear();
+    return;
+  }
+  if (notifyInFlight) {
+    notifyDebounceTimer = setTimeout(flushExplorerDirRefresh, 200);
+    return;
+  }
+
+  const folderIds = Array.from(dirtyNotifyFolderIds).slice(0, 12);
+  dirtyNotifyFolderIds.clear();
+
+  const uncBase = `\\\\127.0.0.1@${PORT}\\DavWWWRoot\\vault`;
+  const activeDrives = (vaultState.mountedDrives || [])
+    .filter(d => d && d.status !== 'unmounted' && d.driveLetter)
+    .map(d => `${String(d.driveLetter).replace(':', '').trim().toUpperCase()}:`);
+
+  const targetPaths = new Set();
+  for (const fid of folderIds) {
+    const relWin = fid === '__ROOT__' ? '' : getRelativeWinPathForFolderId(fid);
+    targetPaths.add(relWin ? `${uncBase}\\${relWin}` : uncBase);
+    for (const ltr of activeDrives) {
+      targetPaths.add(relWin ? `${ltr}\\${relWin}` : `${ltr}\\`);
+    }
+  }
+
+  const args = Array.from(targetPaths).slice(0, 24);
+  if (args.length === 0) return;
+  notifyInFlight = true;
+  execFile(SB_NOTIFY_EXE, args, { windowsHide: true, timeout: 4000 }, () => {
+    notifyInFlight = false;
+    if (dirtyNotifyFolderIds.size > 0 && !notifyDebounceTimer) {
+      notifyDebounceTimer = setTimeout(flushExplorerDirRefresh, 220);
+    }
+  });
+}
+
+function scheduleExplorerDirRefresh(folderIdOrIds) {
+  ensureShellNotifyHelper();
+  const list = Array.isArray(folderIdOrIds) ? folderIdOrIds : [folderIdOrIds];
+  for (const fid of list) {
+    dirtyNotifyFolderIds.add(fid ? String(fid) : '__ROOT__');
+  }
+  if (!dirtyNotifyFolderIds.has('__ROOT__')) {
+    dirtyNotifyFolderIds.add('__ROOT__');
+  }
+  if (notifyDebounceTimer) clearTimeout(notifyDebounceTimer);
+  notifyDebounceTimer = setTimeout(flushExplorerDirRefresh, 260);
+  if (!notifyMaxWaitTimer) {
+    notifyMaxWaitTimer = setTimeout(flushExplorerDirRefresh, 650);
+  }
+}
 
 function buildPruneGhostCmds(allowedLetters = []) {
   const allowedList = allowedLetters.map(l => `'${String(l).replace(':', '').trim().toUpperCase()}'`).join(',');
@@ -1390,6 +1665,9 @@ const escapeXml = (str = '') =>
     .replace(/"/g, '&quot;');
 
 const server = http.createServer(async (req, res) => {
+  if (req.socket && typeof req.socket.setNoDelay === 'function') {
+    req.socket.setNoDelay(true);
+  }
   const method = req.method;
   const rawUrl = req.url || '/';
   let cleanUrl = '/';
@@ -1399,7 +1677,7 @@ const server = http.createServer(async (req, res) => {
     cleanUrl = rawUrl.split('?')[0];
   }
 
-  res.setHeader('Server', 'StorageBank-CloudDrive/6.0');
+  res.setHeader('Server', 'StorageBank-CloudDrive/6.1');
   res.setHeader('DAV', '1, 2');
   res.setHeader('MS-Author-Via', 'DAV');
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -1539,11 +1817,31 @@ const server = http.createServer(async (req, res) => {
           }
 
           if (!hasPending) {
-            if (Array.isArray(payload.files)) vaultState.files = payload.files;
-            if (Array.isArray(payload.folders)) vaultState.folders = payload.folders;
-            if (payload.usedBytes !== undefined) vaultState.usedBytes = Number(payload.usedBytes);
+            const prevFileIds = new Set(vaultState.files.map(f => `${f.id}:${f.folderId || ''}:${f.name}:${f.updatedAt || ''}`));
+            const prevFolderIds = new Set(vaultState.folders.map(fd => `${fd.id}:${fd.parentId || ''}:${fd.name}:${fd.updatedAt || ''}`));
+            const merged = mergeIncomingWithExplorerGrace(inFiles, inFolders);
+            if (Array.isArray(payload.files)) vaultState.files = merged.files;
+            if (Array.isArray(payload.folders)) vaultState.folders = merged.folders;
+            if (merged.files.length !== inFiles.length || payload.usedBytes === undefined) {
+              vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
+            } else {
+              vaultState.usedBytes = Number(payload.usedBytes);
+            }
             lastSyncPayloadSig = incomingSig;
             markVaultIndexDirty();
+
+            const dirtyFolders = [];
+            for (const f of vaultState.files) {
+              const key = `${f.id}:${f.folderId || ''}:${f.name}:${f.updatedAt || ''}`;
+              if (!prevFileIds.has(key)) dirtyFolders.push(f.folderId || '__ROOT__');
+            }
+            for (const fd of vaultState.folders) {
+              const key = `${fd.id}:${fd.parentId || ''}:${fd.name}:${fd.updatedAt || ''}`;
+              if (!prevFolderIds.has(key)) dirtyFolders.push(fd.parentId || '__ROOT__');
+            }
+            if (dirtyFolders.length > 0 || prevFileIds.size !== vaultState.files.length || prevFolderIds.size !== vaultState.folders.length) {
+              scheduleExplorerDirRefresh(dirtyFolders);
+            }
           }
           if (payload.quotaBytes) vaultState.quotaBytes = Number(payload.quotaBytes);
           if (payload.planName) vaultState.planName = payload.planName;
@@ -1590,8 +1888,14 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && cleanUrl === '/api/cached-file') {
       const params = new URLSearchParams(rawUrl.split('?')[1] || '');
-      const key = (params.get('id') || params.get('name') || '').toLowerCase();
-      const buf = memoryBlobCache.get(key);
+      const rawId = params.get('id') || '';
+      const rawTgId = params.get('tgFileId') || '';
+      const rawName = params.get('name') || '';
+      const buf =
+        (rawId && memoryBlobCache.get(rawId.toLowerCase())) ||
+        (rawTgId && memoryBlobCache.get(`tg:${rawTgId.toLowerCase()}`)) ||
+        (rawName && memoryBlobCache.get(rawName.toLowerCase())) ||
+        null;
       if (!buf) {
         res.writeHead(404);
         return res.end(JSON.stringify({ ok: false, error: 'Not cached' }));
@@ -1697,6 +2001,9 @@ const server = http.createServer(async (req, res) => {
   if (method === 'PROPFIND') {
     // Drain request body cleanly so keep-alive sockets never stall Windows WebClient
     req.resume();
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
 
     // Handle server root "/" cleanly for Windows WebClient (mrxdav.sys) discovery handshake
     if (cleanUrl === '/' || cleanUrl === '') {
@@ -1945,8 +2252,8 @@ const server = http.createServer(async (req, res) => {
             res.writeHead(200);
           }
 
-          // Sliding-window 4-concurrent fetcher that streams parts in exact byte order as they finish
-          const PREFETCH = 4;
+          // Sliding-window 6-concurrent fetcher that streams parts in exact byte order as they finish
+          const PREFETCH = 6;
           const activePromises = new Map();
           const startPartFetch = (idx) => {
             if (idx >= needed.length || activePromises.has(idx) || aborted) return;
@@ -1984,7 +2291,7 @@ const server = http.createServer(async (req, res) => {
       if (!buf && targetFile.isChunked && Array.isArray(targetFile.parts) && targetFile.parts.length > 0) {
         const sortedParts = [...targetFile.parts].sort((a, b) => (a.partIndex ?? 0) - (b.partIndex ?? 0));
         const partBuffers = new Array(sortedParts.length);
-        await runConcurrentPool(sortedParts.length, 4, async (idx) => {
+        await runConcurrentPool(sortedParts.length, 6, async (idx) => {
           const p = sortedParts[idx];
           partBuffers[idx] = p.fileId ? await fetchBufferFromTelegramCloud(p.fileId) : Buffer.alloc(0);
         });
@@ -2082,7 +2389,50 @@ const server = http.createServer(async (req, res) => {
     const streamedParts = [];
     let nextPartIdx = 0;
     let streamError = null;
-    let activeFlushPromise = Promise.resolve();
+    const MAX_PUT_SLICE_WORKERS = 3;
+    let activeSliceUploads = 0;
+    const pendingSliceTasks = [];
+    let drainResolvers = [];
+
+    const waitAllSlicesIdle = () => new Promise((resolve) => {
+      if (activeSliceUploads === 0 && pendingSliceTasks.length === 0) return resolve();
+      drainResolvers.push(resolve);
+    });
+
+    const pumpSliceUploads = () => {
+      while (activeSliceUploads < MAX_PUT_SLICE_WORKERS && pendingSliceTasks.length > 0 && !streamError) {
+        const task = pendingSliceTasks.shift();
+        activeSliceUploads++;
+        (async () => {
+          try {
+            const tgRes = await uploadSingleChunkToTelegram(task.partName, task.sliceBuf, task.caption);
+            streamedParts[task.partIdx] = {
+              partIndex: task.partIdx,
+              fileId: tgRes.fileId,
+              messageId: tgRes.messageId,
+              size: task.sliceBuf.length
+            };
+          } catch (err) {
+            if (!streamError) streamError = err;
+          } finally {
+            activeSliceUploads--;
+            if (pendingSliceTasks.length + activeSliceUploads < MAX_PUT_SLICE_WORKERS) {
+              req.resume();
+            }
+            if (activeSliceUploads < MAX_PUT_SLICE_WORKERS && pendingSliceTasks.length > 0 && !streamError) {
+              pumpSliceUploads();
+            } else if (activeSliceUploads === 0 && (pendingSliceTasks.length === 0 || streamError)) {
+              const resolvers = drainResolvers.splice(0, drainResolvers.length);
+              resolvers.forEach(r => r());
+            }
+          }
+        })();
+      }
+      if (activeSliceUploads === 0 && (pendingSliceTasks.length === 0 || streamError)) {
+        const resolvers = drainResolvers.splice(0, drainResolvers.length);
+        resolvers.forEach(r => r());
+      }
+    };
 
     req.on('data', (chunk) => {
       lastExplorerMutationAt = Date.now();
@@ -2092,38 +2442,30 @@ const server = http.createServer(async (req, res) => {
 
       if (pendingBytes >= ROLLING_CHUNK && canStreamCloud && !streamError) {
         streamingMode = true;
-        req.pause();
-        activeFlushPromise = activeFlushPromise.then(async () => {
-          try {
-            while (pendingBytes >= ROLLING_CHUNK) {
-              const joined = Buffer.concat(chunks);
-              const slice = Buffer.from(joined.subarray(0, ROLLING_CHUNK));
-              const rem = joined.subarray(ROLLING_CHUNK);
-              chunks = rem.length > 0 ? [Buffer.from(rem)] : [];
-              pendingBytes = rem.length;
+        const joined = Buffer.concat(chunks);
+        let offset = 0;
+        while (offset + ROLLING_CHUNK <= joined.length) {
+          const sliceBuf = Buffer.from(joined.subarray(offset, offset + ROLLING_CHUNK));
+          offset += ROLLING_CHUNK;
+          const partIdx = nextPartIdx++;
+          const partName = `${baseName}.part_${String(partIdx + 1).padStart(3, '0')}`;
+          const caption = `StorageBank Multi-Part Stream #${partIdx + 1}: ${baseName}`;
+          pendingSliceTasks.push({ partIdx, partName, sliceBuf, caption });
+        }
+        const rem = joined.subarray(offset);
+        chunks = rem.length > 0 ? [Buffer.from(rem)] : [];
+        pendingBytes = rem.length;
 
-              const partIdx = nextPartIdx++;
-              const partName = `${baseName}.part_${String(partIdx + 1).padStart(3, '0')}`;
-              const caption = `StorageBank Multi-Part Stream #${partIdx + 1}: ${baseName}`;
-              const tgRes = await uploadSingleChunkToTelegram(partName, slice, caption);
-              streamedParts.push({
-                partIndex: partIdx,
-                fileId: tgRes.fileId,
-                messageId: tgRes.messageId,
-                size: slice.length
-              });
-            }
-          } catch (err) {
-            streamError = err;
-          } finally {
-            req.resume();
-          }
-        });
+        if (pendingSliceTasks.length + activeSliceUploads >= MAX_PUT_SLICE_WORKERS) {
+          req.pause();
+        }
+        pumpSliceUploads();
       }
     });
 
     req.on('end', async () => {
-      await activeFlushPromise;
+      pumpSliceUploads();
+      await waitAllSlicesIdle();
       if (streamError) {
         res.writeHead(500);
         return res.end(streamError?.message || 'Streaming upload failed');
@@ -2141,14 +2483,15 @@ const server = http.createServer(async (req, res) => {
             const partName = `${baseName}.part_${String(partIdx + 1).padStart(3, '0')}_of_${String(partIdx + 1).padStart(3, '0')}`;
             const caption = `StorageBank Multi-Part Stream #${partIdx + 1} (Final): ${baseName}`;
             const tgRes = await uploadSingleChunkToTelegram(partName, remBuf, caption);
-            streamedParts.push({
+            streamedParts[partIdx] = {
               partIndex: partIdx,
               fileId: tgRes.fileId,
               messageId: tgRes.messageId,
               size: remBuf.length
-            });
+            };
           }
 
+          const finalParts = streamedParts.filter(Boolean);
           const fileRecord = {
             id: fileId,
             userId: bridgeConfig.userId || vaultState.userId || null,
@@ -2158,9 +2501,9 @@ const server = http.createServer(async (req, res) => {
             category: inferCategoryFromNameBridge(baseName, mimeType),
             folderId: parentId,
             storageProvider: 'telegram',
-            telegramFileId: streamedParts[0]?.fileId || null,
-            telegramMessageId: streamedParts[0]?.messageId || null,
-            parts: streamedParts,
+            telegramFileId: finalParts[0]?.fileId || null,
+            telegramMessageId: finalParts[0]?.messageId || null,
+            parts: finalParts,
             isChunked: true,
             inTrash: false,
             starred: false,
@@ -2173,6 +2516,7 @@ const server = http.createServer(async (req, res) => {
           } else {
             vaultState.files.unshift(fileRecord);
           }
+          trackExplorerMutation(fileId, 'file');
           markVaultIndexDirty();
           lastSyncPayloadSig = '';
 
@@ -2185,6 +2529,7 @@ const server = http.createServer(async (req, res) => {
 
           pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...fileRecord } });
           mirrorFileUpsertToSupabase(fileRecord);
+          scheduleExplorerDirRefresh(parentId);
           schedulePersistState();
         } catch (err) {
           res.writeHead(500);
@@ -2221,6 +2566,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         vaultState.files.unshift(fileRecord);
       }
+      trackExplorerMutation(fileId, 'file');
       markVaultIndexDirty();
       lastSyncPayloadSig = '';
 
@@ -2232,9 +2578,10 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(isUpdate ? 204 : 201);
       res.end();
 
-      // Push event to Web App & mirror metadata straight to Supabase
+      // Push event to Web App & mirror metadata straight to Supabase + refresh open Explorer folder
       pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...fileRecord } });
       mirrorFileUpsertToSupabase(fileRecord);
+      scheduleExplorerDirRefresh(parentId);
       schedulePersistState();
 
       // Queue binary upload to Telegram Cloud (via local .env OR app proxy!) with concurrency throttling
@@ -2297,10 +2644,12 @@ const server = http.createServer(async (req, res) => {
         updatedAt: now
       };
       vaultState.folders.unshift(folderRecord);
+      trackExplorerMutation(folderRecord.id, 'folder');
       markVaultIndexDirty();
       lastSyncPayloadSig = '';
       pendingExplorerEvents.push({ type: 'CREATE_FOLDER', folder: folderRecord });
       mirrorFolderUpsertToSupabase(folderRecord);
+      scheduleExplorerDirRefresh(resolved.parentId);
       schedulePersistState();
     }
     res.writeHead(201);
@@ -2362,6 +2711,7 @@ const server = http.createServer(async (req, res) => {
           updatedAt: now
         };
         vaultState.files = vaultState.files.map(f => f.id === resolved.file.id ? updatedFile : f);
+        trackExplorerMutation(updatedFile.id, 'file');
         pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: updatedFile });
         mirrorFileUpsertToSupabase(updatedFile);
       } else {
@@ -2382,12 +2732,14 @@ const server = http.createServer(async (req, res) => {
         vaultState.files.unshift(copiedFile);
         vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
         updateMountedDrivesStorageSubtitle();
+        trackExplorerMutation(copiedFile.id, 'file');
         pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: copiedFile });
         mirrorFileUpsertToSupabase(copiedFile);
       }
       schedulePersistState();
       markVaultIndexDirty();
       lastSyncPayloadSig = '';
+      scheduleExplorerDirRefresh([resolved.parentId, newParentId]);
       res.writeHead(destResolved.type === 'not_found' ? 201 : 204);
       return res.end();
     }
@@ -2401,6 +2753,7 @@ const server = http.createServer(async (req, res) => {
           updatedAt: now
         };
         vaultState.folders = vaultState.folders.map(f => f.id === resolved.folder.id ? updatedFolder : f);
+        trackExplorerMutation(updatedFolder.id, 'folder');
         pendingExplorerEvents.push({ type: 'UPDATE_FOLDER', folder: updatedFolder });
         mirrorFolderUpsertToSupabase(updatedFolder);
       } else {
@@ -2461,10 +2814,12 @@ const server = http.createServer(async (req, res) => {
         updateMountedDrivesStorageSubtitle();
 
         newFoldersToAdd.forEach(cf => {
+          trackExplorerMutation(cf.id, 'folder');
           pendingExplorerEvents.push({ type: 'CREATE_FOLDER', folder: cf });
           mirrorFolderUpsertToSupabase(cf);
         });
         newFilesToAdd.forEach(cf => {
+          trackExplorerMutation(cf.id, 'file');
           pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: cf });
           mirrorFileUpsertToSupabase(cf);
         });
@@ -2472,6 +2827,7 @@ const server = http.createServer(async (req, res) => {
       markVaultIndexDirty();
       lastSyncPayloadSig = '';
       schedulePersistState();
+      scheduleExplorerDirRefresh([resolved.parentId, newParentId]);
       res.writeHead(destResolved.type === 'not_found' ? 201 : 204);
       return res.end();
     }
@@ -2497,6 +2853,7 @@ const server = http.createServer(async (req, res) => {
       memoryBlobCache.delete(target.id.toLowerCase());
       vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
       updateMountedDrivesStorageSubtitle();
+      trackExplorerMutation(target.id, 'trash');
       pendingExplorerEvents.push({ type: 'TRASH_FILE', id: target.id, name: target.name });
       supabaseRest('PATCH', `vault_files?id=eq.${encodeURIComponent(target.id)}`, { in_trash: true, updated_at: nowTrashIso }).catch(() => {});
     } else if (resolved.type === 'folder') {
@@ -2514,17 +2871,28 @@ const server = http.createServer(async (req, res) => {
       }
 
       const filesInTree = vaultState.files.filter(f => f.folderId && idsToDelete.has(String(f.folderId)));
+      const fileIdsToTrash = [];
       filesInTree.forEach(f => {
         memoryBlobCache.delete(f.id.toLowerCase());
+        trackExplorerMutation(f.id, 'trash');
+        fileIdsToTrash.push(f.id);
         pendingExplorerEvents.push({ type: 'TRASH_FILE', id: f.id, name: f.name });
-        supabaseRest('PATCH', `vault_files?id=eq.${encodeURIComponent(f.id)}`, { in_trash: true, updated_at: nowTrashIso }).catch(() => {});
       });
+      for (let i = 0; i < fileIdsToTrash.length; i += 80) {
+        const listParam = fileIdsToTrash.slice(i, i + 80).map(id => encodeURIComponent(id)).join(',');
+        supabaseRest('PATCH', `vault_files?id=in.(${listParam})`, { in_trash: true, updated_at: nowTrashIso }).catch(() => {});
+      }
       vaultState.files = vaultState.files.filter(f => !(f.folderId && idsToDelete.has(String(f.folderId))));
 
-      Array.from(idsToDelete).forEach(fid => {
+      const folderIdsToTrash = Array.from(idsToDelete);
+      folderIdsToTrash.forEach(fid => {
+        trackExplorerMutation(fid, 'trash');
         pendingExplorerEvents.push({ type: 'TRASH_FOLDER', id: fid });
-        supabaseRest('PATCH', `vault_folders?id=eq.${encodeURIComponent(fid)}`, { in_trash: true, updated_at: nowTrashIso }).catch(() => {});
       });
+      for (let i = 0; i < folderIdsToTrash.length; i += 80) {
+        const listParam = folderIdsToTrash.slice(i, i + 80).map(id => encodeURIComponent(id)).join(',');
+        supabaseRest('PATCH', `vault_folders?id=in.(${listParam})`, { in_trash: true, updated_at: nowTrashIso }).catch(() => {});
+      }
       vaultState.folders = vaultState.folders.filter(fd => !idsToDelete.has(String(fd.id)));
 
       vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
@@ -2533,6 +2901,7 @@ const server = http.createServer(async (req, res) => {
 
     markVaultIndexDirty();
     lastSyncPayloadSig = '';
+    scheduleExplorerDirRefresh(resolved.parentId);
     schedulePersistState();
     res.writeHead(204);
     return res.end();
@@ -2639,9 +3008,9 @@ async function runHeadlessSupabaseReconcile() {
       }
     }
 
-    // 2. If browser tab is closed/inactive (> 12s since last /api/sync), keep vault & cloud quota live straight from Supabase!
+    // 2. If browser tab is closed/inactive (> 5s since last /api/sync), keep vault & cloud quota live straight from Supabase!
     const hasPending = pendingExplorerEvents.length > 0 || (Date.now() - lastExplorerMutationAt < 5000);
-    if (!hasPending && Date.now() - lastBrowserSyncAt > 12000) {
+    if (!hasPending && Date.now() - lastBrowserSyncAt > 5000) {
       const [profRes, filesRes, foldersRes] = await Promise.all([
         supabaseRest('GET', `profiles?id=eq.${encodeURIComponent(bridgeConfig.userId)}&select=plan&limit=1`),
         supabaseRest('GET', `vault_files?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&select=*&order=id.asc&limit=2000`),
@@ -2691,12 +3060,30 @@ async function runHeadlessSupabaseReconcile() {
             updatedAt: item.updated_at
           };
         });
-        vaultState.files = mappedFiles;
-        vaultState.folders = mappedFolders;
-        vaultState.usedBytes = mappedFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+        const prevFileKeys = new Set(vaultState.files.map(f => `${f.id}:${f.folderId || ''}:${f.name}:${f.updatedAt || ''}`));
+        const prevFolderKeys = new Set(vaultState.folders.map(fd => `${fd.id}:${fd.parentId || ''}:${fd.name}:${fd.updatedAt || ''}`));
+        const merged = mergeIncomingWithExplorerGrace(mappedFiles, mappedFolders);
+        vaultState.files = merged.files;
+        vaultState.folders = merged.folders;
+        vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
         markVaultIndexDirty();
         updateMountedDrivesStorageSubtitle();
-        schedulePersistState();
+
+        const dirtyFolders = [];
+        for (const f of vaultState.files) {
+          if (!prevFileKeys.has(`${f.id}:${f.folderId || ''}:${f.name}:${f.updatedAt || ''}`)) {
+            dirtyFolders.push(f.folderId || '__ROOT__');
+          }
+        }
+        for (const fd of vaultState.folders) {
+          if (!prevFolderKeys.has(`${fd.id}:${fd.parentId || ''}:${fd.name}:${fd.updatedAt || ''}`)) {
+            dirtyFolders.push(fd.parentId || '__ROOT__');
+          }
+        }
+        if (dirtyFolders.length > 0 || prevFileKeys.size !== vaultState.files.length || prevFolderKeys.size !== vaultState.folders.length) {
+          scheduleExplorerDirRefresh(dirtyFolders);
+          schedulePersistState();
+        }
       }
     }
   } catch {}
@@ -2705,13 +3092,19 @@ async function runHeadlessSupabaseReconcile() {
   }
 }
 
+server.requestTimeout = 0;
+server.timeout = 0;
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 70000;
+
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v6.0] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v6.0] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
-  console.log(`[StorageBank Cloud Drive v6.0] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v6.0] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v6.1] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v6.1] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
+  console.log(`[StorageBank Cloud Drive v6.1] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v6.1] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
+  ensureShellNotifyHelper();
   const activeDrives = (vaultState.mountedDrives || []).filter(d => d && d.status !== 'unmounted' && d.driveLetter);
   if (activeDrives.length > 0) {
     for (const d of activeDrives) {
@@ -2729,15 +3122,17 @@ server.listen(PORT, '127.0.0.1', () => {
     pruneStaleExplorerDrives([], () => {});
   }
 
-  setInterval(runHeadlessSupabaseReconcile, 8000);
-  setTimeout(runHeadlessSupabaseReconcile, 1500);
+  setInterval(runHeadlessSupabaseReconcile, 3500);
+  setTimeout(runHeadlessSupabaseReconcile, 1200);
 });
 
 process.on('SIGINT', () => {
+  flushPendingSupabaseMirrors();
   writePersistedStateSync();
   process.exit(0);
 });
 process.on('SIGTERM', () => {
+  flushPendingSupabaseMirrors();
   writePersistedStateSync();
   process.exit(0);
 });

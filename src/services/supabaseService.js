@@ -10,52 +10,68 @@ const withTimeout = (promise, ms = 4000) =>
     new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT')), ms))
   ]);
 
+const buildSupabaseFileRow = (fileRecord) => {
+  let encodedStoragePath = fileRecord.storagePath || null;
+  if (fileRecord.telegramFileId) {
+    const hasRichMeta = Boolean(
+      (fileRecord.isChunked && Array.isArray(fileRecord.parts)) ||
+      fileRecord.isEncrypted ||
+      fileRecord.originalName ||
+      fileRecord.originalMime ||
+      fileRecord.sha256
+    );
+    encodedStoragePath = hasRichMeta
+      ? JSON.stringify({
+          tg: fileRecord.telegramFileId,
+          msg: fileRecord.telegramMessageId || null,
+          ...(fileRecord.isChunked && Array.isArray(fileRecord.parts) ? { parts: fileRecord.parts } : {}),
+          ...(fileRecord.isEncrypted
+            ? {
+                enc: true,
+                origName: fileRecord.originalName || null,
+                origMime: fileRecord.originalMime || null
+              }
+            : {}),
+          ...(fileRecord.sha256 ? { sha256: fileRecord.sha256 } : {})
+        })
+      : `tg:${fileRecord.telegramFileId}`;
+  }
+
+  return {
+    id:           fileRecord.id,
+    user_id:      fileRecord.userId,
+    folder_id:    fileRecord.folderId  || null,
+    name:         fileRecord.name,
+    type:         fileRecord.type,
+    category:     fileRecord.category,
+    size:         fileRecord.size      || 0,
+    storage_path: encodedStoragePath,
+    starred:      fileRecord.starred   || false,
+    in_trash:     fileRecord.inTrash   || false,
+    created_at:   fileRecord.createdAt,
+    updated_at:   fileRecord.updatedAt,
+    tags:         fileRecord.tags      || []
+  };
+};
+
+const buildSupabaseFolderRow = (folderRecord) => ({
+  id:         folderRecord.id,
+  user_id:    folderRecord.userId,
+  parent_id:  folderRecord.parentId  || null,
+  name:       folderRecord.name,
+  color:      `${folderRecord.color || '#6366f1'}|${folderRecord.category || 'all'}`,
+  starred:    folderRecord.starred   || false,
+  in_trash:   folderRecord.inTrash   || false,
+  created_at: folderRecord.createdAt,
+  updated_at: folderRecord.updatedAt
+});
+
 // ── File Metadata Sync (Includes Telegram Cloud fileId/parts inside storage_path for cross-device sync) ──
 export async function syncFileToSupabase(fileRecord) {
   if (!fileRecord || !fileRecord.id || !fileRecord.userId) return;
   try {
-    let encodedStoragePath = fileRecord.storagePath || null;
-    if (fileRecord.telegramFileId) {
-      const hasRichMeta = Boolean(
-        (fileRecord.isChunked && Array.isArray(fileRecord.parts)) ||
-        fileRecord.isEncrypted ||
-        fileRecord.originalName ||
-        fileRecord.originalMime ||
-        fileRecord.sha256
-      );
-      encodedStoragePath = hasRichMeta
-        ? JSON.stringify({
-            tg: fileRecord.telegramFileId,
-            msg: fileRecord.telegramMessageId || null,
-            ...(fileRecord.isChunked && Array.isArray(fileRecord.parts) ? { parts: fileRecord.parts } : {}),
-            ...(fileRecord.isEncrypted
-              ? {
-                  enc: true,
-                  origName: fileRecord.originalName || null,
-                  origMime: fileRecord.originalMime || null
-                }
-              : {}),
-            ...(fileRecord.sha256 ? { sha256: fileRecord.sha256 } : {})
-          })
-        : `tg:${fileRecord.telegramFileId}`;
-    }
-
     const { error } = await withTimeout(
-      supabase.from('vault_files').upsert({
-        id:           fileRecord.id,
-        user_id:      fileRecord.userId,
-        folder_id:    fileRecord.folderId  || null,
-        name:         fileRecord.name,
-        type:         fileRecord.type,
-        category:     fileRecord.category,
-        size:         fileRecord.size      || 0,
-        storage_path: encodedStoragePath,
-        starred:      fileRecord.starred   || false,
-        in_trash:     fileRecord.inTrash   || false,
-        created_at:   fileRecord.createdAt,
-        updated_at:   fileRecord.updatedAt,
-        tags:         fileRecord.tags      || []
-      }, { onConflict: 'id' }),
+      supabase.from('vault_files').upsert(buildSupabaseFileRow(fileRecord), { onConflict: 'id' }),
       4000
     );
 
@@ -70,23 +86,35 @@ export async function syncFileToSupabase(fileRecord) {
   }
 }
 
+export async function syncFilesBulkToSupabase(fileRecords) {
+  const valid = (Array.isArray(fileRecords) ? fileRecords : []).filter(r => r && r.id && r.userId);
+  if (valid.length === 0) return true;
+  let allOk = true;
+  const BATCH = 100;
+  for (let i = 0; i < valid.length; i += BATCH) {
+    const rows = valid.slice(i, i + BATCH).map(buildSupabaseFileRow);
+    try {
+      const { error } = await withTimeout(
+        supabase.from('vault_files').upsert(rows, { onConflict: 'id' }),
+        8000
+      );
+      if (error) {
+        console.warn('[Supabase] bulkSyncFiles error:', error.message);
+        allOk = false;
+      }
+    } catch {
+      allOk = false;
+    }
+  }
+  return allOk;
+}
+
 // ── Folder Metadata Sync (Encodes color|category for cross-device category preservation) ──
 export async function syncFolderToSupabase(folderRecord) {
   if (!folderRecord || !folderRecord.id || !folderRecord.userId) return false;
   try {
-    const encodedColor = `${folderRecord.color || '#6366f1'}|${folderRecord.category || 'all'}`;
     const { error } = await withTimeout(
-      supabase.from('vault_folders').upsert({
-        id:         folderRecord.id,
-        user_id:    folderRecord.userId,
-        parent_id:  folderRecord.parentId  || null,
-        name:       folderRecord.name,
-        color:      encodedColor,
-        starred:    folderRecord.starred   || false,
-        in_trash:   folderRecord.inTrash   || false,
-        created_at: folderRecord.createdAt,
-        updated_at: folderRecord.updatedAt
-      }, { onConflict: 'id' }),
+      supabase.from('vault_folders').upsert(buildSupabaseFolderRow(folderRecord), { onConflict: 'id' }),
       4000
     );
 
@@ -99,6 +127,29 @@ export async function syncFolderToSupabase(folderRecord) {
     // Offline or timed out - safe to ignore
     return false;
   }
+}
+
+export async function syncFoldersBulkToSupabase(folderRecords) {
+  const valid = (Array.isArray(folderRecords) ? folderRecords : []).filter(r => r && r.id && r.userId);
+  if (valid.length === 0) return true;
+  let allOk = true;
+  const BATCH = 100;
+  for (let i = 0; i < valid.length; i += BATCH) {
+    const rows = valid.slice(i, i + BATCH).map(buildSupabaseFolderRow);
+    try {
+      const { error } = await withTimeout(
+        supabase.from('vault_folders').upsert(rows, { onConflict: 'id' }),
+        8000
+      );
+      if (error) {
+        console.warn('[Supabase] bulkSyncFolders error:', error.message);
+        allOk = false;
+      }
+    } catch {
+      allOk = false;
+    }
+  }
+  return allOk;
 }
 
 // ── Activity Log Sync ─────────────────────────────────────────────────────────
