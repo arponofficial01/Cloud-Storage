@@ -147,9 +147,15 @@ export function initDB() {
 const LS_FILES_KEY = 'aether_ls_vault_files';
 const LS_FOLDERS_KEY = 'aether_ls_vault_folders';
 const LS_LOGS_KEY = 'aether_ls_activity_logs';
+const LS_FILES_CACHE_LIMIT = 1000;
+const LS_DEFAULT_CACHE_LIMIT = 300;
 
 const lsCacheMap = new Map();
 const lsFlushTimers = new Map();
+
+function getLSLimit(key) {
+  return key === LS_FILES_KEY ? LS_FILES_CACHE_LIMIT : LS_DEFAULT_CACHE_LIMIT;
+}
 
 function flushLSKey(key) {
   const timer = lsFlushTimers.get(key);
@@ -160,7 +166,7 @@ function flushLSKey(key) {
   const list = lsCacheMap.get(key);
   if (!Array.isArray(list)) return;
   try {
-    localStorage.setItem(key, JSON.stringify(list.slice(0, 300)));
+    localStorage.setItem(key, JSON.stringify(list.slice(0, getLSLimit(key))));
   } catch {}
 }
 
@@ -198,6 +204,7 @@ function getLS(key) {
 function putLS(key, record) {
   try {
     const items = getLS(key);
+    const limit = getLSLimit(key);
     const { blob: _blob, invalidateBlob: _inv, ...cleanRecord } = record;
     const idx = items.findIndex(i => i.id === cleanRecord.id);
     if (idx >= 0) {
@@ -205,7 +212,7 @@ function putLS(key, record) {
     } else {
       items.unshift(cleanRecord);
     }
-    if (items.length > 300) items.length = 300;
+    if (items.length > limit) items.length = limit;
     lsCacheMap.set(key, items);
     scheduleLSFlush(key);
   } catch {}
@@ -215,6 +222,7 @@ function putLSBulk(key, records) {
   if (!Array.isArray(records) || records.length === 0) return;
   try {
     const items = [...getLS(key)];
+    const limit = getLSLimit(key);
     const indexById = new Map();
     items.forEach((it, idx) => {
       if (it?.id) indexById.set(it.id, idx);
@@ -231,7 +239,7 @@ function putLSBulk(key, records) {
         prepended.unshift(cleanRecord);
       }
     }
-    const merged = [...prepended, ...items].slice(0, 300);
+    const merged = [...prepended, ...items].slice(0, limit);
     lsCacheMap.set(key, merged);
     scheduleLSFlush(key);
   } catch {}

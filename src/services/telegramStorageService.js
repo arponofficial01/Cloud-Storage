@@ -92,7 +92,8 @@ export const autoDetectChatId = async () => ({ ok: false });
  */
 const fetchWithRetry = async (url, options = {}, retries = 3) => {
   for (let attempt = 0; attempt < retries; attempt++) {
-    const res = await fetch(url, options);
+    const reqOpts = options.signal ? options : { ...options, signal: AbortSignal.timeout(60000) };
+    const res = await fetch(url, reqOpts);
     if (res.status === 429) {
       const body = await res.json().catch(() => ({}));
       const waitSec = body.parameters?.retry_after || (attempt + 1) * 2;
@@ -102,7 +103,8 @@ const fetchWithRetry = async (url, options = {}, retries = 3) => {
     }
     return res;
   }
-  return await fetch(url, options);
+  const finalOpts = options.signal ? options : { ...options, signal: AbortSignal.timeout(60000) };
+  return await fetch(url, finalOpts);
 };
 
 let prodUploadEndpointAvailable = true;
@@ -146,7 +148,8 @@ async function uploadSliceViaProxy(sliceBlob, sliceName, caption, maxRetries = 3
         const res = await fetch('/api/telegram-upload', {
           method: 'POST',
           headers,
-          body: sliceBlob
+          body: sliceBlob,
+          signal: AbortSignal.timeout(60000)
         });
         if (res.ok) {
           const ct = res.headers.get('content-type') || '';
@@ -163,7 +166,7 @@ async function uploadSliceViaProxy(sliceBlob, sliceName, caption, maxRetries = 3
           prodUploadEndpointAvailable = false;
         }
       } catch {
-        prodUploadEndpointAvailable = false;
+        // Transient network/timeout errors should not permanently disable prod proxy
       }
     }
 
@@ -172,7 +175,8 @@ async function uploadSliceViaProxy(sliceBlob, sliceName, caption, maxRetries = 3
       const res = await fetch('http://127.0.0.1:8080/api/telegram-upload', {
         method: 'POST',
         headers,
-        body: sliceBlob
+        body: sliceBlob,
+        signal: AbortSignal.timeout(60000)
       });
       if (res.ok) {
         const data = await res.json();

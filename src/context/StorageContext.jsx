@@ -57,6 +57,7 @@ import {
 
 const StorageContext = createContext(null);
 const IDB_BLOB_LIMIT = 50 * 1024 * 1024;
+const IDB_SYNCED_BLOB_LIMIT = 256 * 1024;
 const HASH_SKIP_THRESHOLD = 64 * 1024 * 1024;
 
 function collectFolderSubtree(rootFolderIds, allFolders = [], allFiles = []) {
@@ -688,7 +689,8 @@ export function StorageProvider({ children }) {
           syncedToCloud: true
         };
         fileMap.set(rf.id, merged);
-        filesToPersist.push(remoteChanged ? { ...merged, invalidateBlob: true } : merged);
+        const shouldStripSyncedBlob = (merged.size || 0) > IDB_SYNCED_BLOB_LIMIT && Boolean(merged.telegramFileId || merged.storagePath);
+        filesToPersist.push((remoteChanged || shouldStripSyncedBlob) ? { ...merged, blob: null, invalidateBlob: true } : merged);
       });
       if (filesToPersist.length > 0) {
         saveFilesBulk(filesToPersist);
@@ -1506,7 +1508,7 @@ export function StorageProvider({ children }) {
   };
 
   // Shared batch cloud persistence + local bridge warm-cache helper (used by uploadFiles & unzipFile)
-  const syncFileBatchToCloud = (recordsToSync, onChunkProgress = null) => {
+  const syncFileBatchToCloud = (recordsToSync, onChunkProgress = null, onFileSettled = null) => {
     const initialSyncBatch = recordsToSync.map(r => (r.size || 0) > IDB_BLOB_LIMIT ? { ...r, blob: null } : r);
     const bulkSyncPromise = syncFilesBulkToSupabase(initialSyncBatch).then(ok => {
       if (!ok) return;
@@ -1532,6 +1534,9 @@ export function StorageProvider({ children }) {
     }
 
     let nextUploadIdx = 0;
+    let completedFiles = 0;
+    let syncedBytes = 0;
+    const totalBatchBytes = recordsToSync.reduce((acc, r) => acc + (r.size || 0), 0);
     const MAX_CONCURRENT_FILE_UPLOADS = 4;
     const workerCount = Math.min(MAX_CONCURRENT_FILE_UPLOADS, recordsToSync.length);
 
@@ -1572,11 +1577,12 @@ export function StorageProvider({ children }) {
     const queueFinalPatch = (r, cloudPatch) => {
       if (recentlyDeletedIdsRef.current.has(r.id)) return;
       const isOversizeForIdb = (r.size || 0) > IDB_BLOB_LIMIT;
+      const isSyncedTrimmedForIdb = (r.size || 0) > IDB_SYNCED_BLOB_LIMIT;
       const latest = filesRef.current.find(f => f.id === r.id) || r;
       const idbRecord = {
         ...latest,
         ...cloudPatch,
-        ...(isOversizeForIdb ? { blob: null } : {})
+        ...(isSyncedTrimmedForIdb ? { blob: null, invalidateBlob: true } : {})
       };
       if (isOversizeForIdb) r.blob = null;
       const uiPatch = {
@@ -1597,25 +1603,39 @@ export function StorageProvider({ children }) {
         const r = recordsToSync[rIdx];
         await trackCloudUpload(
           (async () => {
-            if (recentlyDeletedIdsRef.current.has(r.id)) return;
-            await bulkSyncPromise;
-            if (r.blob && isTelegramCloudEnabled()) {
-              const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
-                if (onChunkProgress) onChunkProgress(r, rIdx, prog);
-              });
-              if (tgResult && tgResult.fileId) {
-                queueFinalPatch(r, {
-                  storageProvider: 'telegram',
-                  telegramFileId: tgResult.fileId,
-                  telegramMessageId: tgResult.messageId,
-                  parts: tgResult.parts || null,
-                  isChunked: tgResult.isChunked || false
+            try {
+              if (recentlyDeletedIdsRef.current.has(r.id)) return;
+              await bulkSyncPromise;
+              if (r.blob && isTelegramCloudEnabled()) {
+                const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
+                  if (onChunkProgress) onChunkProgress(r, rIdx, prog);
                 });
+                if (tgResult && tgResult.fileId) {
+                  queueFinalPatch(r, {
+                    storageProvider: 'telegram',
+                    telegramFileId: tgResult.fileId,
+                    telegramMessageId: tgResult.messageId,
+                    parts: tgResult.parts || null,
+                    isChunked: tgResult.isChunked || false
+                  });
+                }
+              } else if (r.blob) {
+                const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
+                if (storagePath) {
+                  queueFinalPatch(r, { storagePath });
+                }
               }
-            } else if (r.blob) {
-              const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
-              if (storagePath) {
-                queueFinalPatch(r, { storagePath });
+            } finally {
+              completedFiles += 1;
+              syncedBytes += (r.size || 0);
+              if (onFileSettled) {
+                onFileSettled({
+                  completedFiles,
+                  totalFiles: recordsToSync.length,
+                  syncedBytes,
+                  totalBatchBytes,
+                  fileName: r.name
+                });
               }
             }
           })(),
@@ -1623,7 +1643,7 @@ export function StorageProvider({ children }) {
         );
       }
     });
-    return workerPromises.concat([Promise.all(workerPromises).then(flushPendingPatches)]);
+    return workerPromises.concat([Promise.allSettled(workerPromises).then(flushPendingPatches)]);
   };
 
   // File Upload Handler — Zero-RAM Blob Streaming + Batch Non-Blocking Upload Engine
@@ -1759,11 +1779,24 @@ export function StorageProvider({ children }) {
       await new Promise(r => setTimeout(r, 0));
     }
 
-    // Background cloud sync: 4-concurrent file pool streaming unlimited-GB chunks to Telegram Cloud + Supabase
-    const hasLargeCloudUploads = addedRecords.some(r => (r.size || 0) > 3.5 * 1024 * 1024);
+    // Background cloud sync: 4-concurrent file pool streaming chunks cleanly to Telegram Cloud + Supabase
     let lastProgUiAt = 0;
-    const cloudSyncPromises = syncFileBatchToCloud(addedRecords, (r, rIdx, prog) => {
-      if (hasLargeCloudUploads && prog) {
+    const initCloudProg = {
+      active: true,
+      fileName: addedRecords[0]?.name || 'Syncing to Cloud Vault...',
+      fileIndex: 0,
+      totalFiles,
+      loadedBytes: 0,
+      totalBytes,
+      percentage: 0
+    };
+    setUploadProgress(initCloudProg);
+    if (onProgress) onProgress(initCloudProg);
+
+    const cloudSyncPromises = syncFileBatchToCloud(
+      addedRecords,
+      (r, rIdx, prog) => {
+        if (!prog) return;
         const nowMs = Date.now();
         if (prog.percentage < 100 && nowMs - lastProgUiAt < 200) return;
         lastProgUiAt = nowMs;
@@ -1774,27 +1807,37 @@ export function StorageProvider({ children }) {
           totalFiles,
           loadedBytes: Math.round((prog.percentage / 100) * (r.size || 0)),
           totalBytes: r.size || 0,
-          percentage: prog.percentage
+          percentage: Math.min(99, prog.percentage || 0)
+        };
+        setUploadProgress(cloudProg);
+        if (onProgress) onProgress(cloudProg);
+      },
+      (settled) => {
+        const nowMs = Date.now();
+        if (settled.completedFiles < settled.totalFiles && nowMs - lastProgUiAt < 180) return;
+        lastProgUiAt = nowMs;
+        const pct = settled.totalBatchBytes > 0
+          ? Math.min(99, Math.round((settled.syncedBytes / settled.totalBatchBytes) * 100))
+          : Math.min(99, Math.round((settled.completedFiles / Math.max(1, settled.totalFiles)) * 100));
+        const cloudProg = {
+          active: true,
+          fileName: `${settled.fileName} (${settled.completedFiles}/${settled.totalFiles})`,
+          fileIndex: settled.completedFiles,
+          totalFiles: settled.totalFiles,
+          loadedBytes: settled.syncedBytes,
+          totalBytes: settled.totalBatchBytes,
+          percentage: pct
         };
         setUploadProgress(cloudProg);
         if (onProgress) onProgress(cloudProg);
       }
-    });
+    );
 
-    if (!hasLargeCloudUploads) {
-      addToast(`Saved ${addedRecords.length} file(s) locally — syncing to Cloud Vault...`, 'info');
-      setTimeout(() => {
-        setUploadProgress(prev => ({ ...prev, active: false }));
-      }, 600);
-    } else {
-      addToast(`Streaming ${addedRecords.length} large file(s) to Cloud Vault...`, 'info');
-    }
+    addToast(`Syncing ${addedRecords.length} file(s) to Cloud Vault...`, 'info');
     logActivity('UPLOAD', `Uploaded ${addedRecords.length} file(s)`, 'success');
 
-    Promise.all(cloudSyncPromises).then(() => {
-      if (hasLargeCloudUploads) {
-        setUploadProgress(prev => ({ ...prev, active: false }));
-      }
+    Promise.allSettled(cloudSyncPromises).then(() => {
+      setUploadProgress(prev => ({ ...prev, active: false, percentage: 100 }));
       addToast(`Synced ${addedRecords.length} file(s) to Cloud Vault!`, 'success');
     });
   };
@@ -2989,6 +3032,7 @@ export function StorageProvider({ children }) {
       setActiveAudioTrack,
       toasts,
       uploadProgress,
+      clearTransferDock: () => setUploadProgress(prev => ({ ...prev, active: false })),
       addToast,
       removeToast,
       uploadFiles,

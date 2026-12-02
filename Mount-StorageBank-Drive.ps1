@@ -1,5 +1,5 @@
-# StorageBank - Windows "This PC > Devices and drives" Cloud Drive Mounter
-# Integrates directly under "Devices and drives" with custom Name, Logo & Web Cloud Storage Quota
+# StorageBank - Native Windows WinFsp Virtual NTFS Cloud Drive Mounter (v7.0)
+# Mounts directly under "This PC > Devices and drives" as a real kernel NTFS disk (Z:)
 
 $ErrorActionPreference = "SilentlyContinue"
 $Letter = "Z:"
@@ -7,10 +7,9 @@ $LetterClean = "Z"
 $DriveName = "StorageBank Cloud ($Letter)"
 $StorageStatus = "1 TB free of 1 TB"
 $UncTarget = "\\127.0.0.1@8080\DavWWWRoot\vault"
-$Clsid = "{B9E83A14-46C1-4D56-8A33-87E7BC85285A}"
 
 Write-Host "=========================================================================" -ForegroundColor Cyan
-Write-Host "      STORAGEBANK CLOUD DRIVE ($Letter)" -ForegroundColor Cyan
+Write-Host "      STORAGEBANK CLOUD DRIVE ($Letter) — NATIVE WinFsp NTFS" -ForegroundColor Cyan
 Write-Host "=========================================================================" -ForegroundColor Cyan
 Write-Host " Drive Name     : $DriveName"
 Write-Host " Cloud Capacity : $StorageStatus" -ForegroundColor Green
@@ -18,30 +17,90 @@ Write-Host " Location       : This PC \ Devices and drives"
 Write-Host "=========================================================================" -ForegroundColor Cyan
 Write-Host ""
 
-# Remove any stale network mapping or legacy StorageBank CLSIDs
+$binDir = Join-Path $env:LOCALAPPDATA "StorageBank\bin"
+if (!(Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
+
+# Clean up any legacy WebDAV mapping or ghost StorageBank CLSIDs
 cmd /c "net use $Letter /delete /y >nul 2>&1"
 cmd /c "subst $Letter /d >nul 2>&1"
-Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$LetterClean" -Recurse -Force -ErrorAction SilentlyContinue
 Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\MyComputer\NameSpace" -ErrorAction SilentlyContinue | ForEach-Object {
-    if ($_.PSChildName -match '^\{B9E83A14-46C1-4D56-8A33-87E7BC8528[0-9A-Fa-f]{2}\}$' -and $_.PSChildName -ne $Clsid) {
+    if ($_.PSChildName -match '^\{B9E83A14-46C1-4D56-8A33-87E7BC8528[0-9A-Fa-f]{2}\}$') {
         Remove-Item $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item "HKCU:\Software\Classes\CLSID\$($_.PSChildName)" -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-# Ensure Windows WebClient service + 4 GB limit + fast timeouts
-$wc = Get-Service -Name WebClient -ErrorAction SilentlyContinue
-$webClientLimit = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -Name "FileSizeLimitInBytes" -ErrorAction SilentlyContinue).FileSizeLimitInBytes
-if ((-not $wc) -or ($wc.Status -ne "Running") -or ($null -eq $webClientLimit) -or ([uint32]$webClientLimit -lt 100000000)) {
-    Write-Host "Configuring Windows WebClient service & 4 GB large-file support (click Yes on prompt)..." -ForegroundColor Yellow
-    try {
-        $wcCmd = '$p="HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters"; if(!(Test-Path $p)){New-Item -Path $p -Force|Out-Null}; Set-ItemProperty -Path $p -Name "FileSizeLimitInBytes" -Value 0xFFFFFFFF -Type DWord -Force; Set-ItemProperty -Path $p -Name "FileAttributesLimitInBytes" -Value 0x04000000 -Type DWord -Force; Set-ItemProperty -Path $p -Name "SendReceiveTimeoutInSec" -Value 86400 -Type DWord -Force; Set-ItemProperty -Path $p -Name "LocalServerTimeoutInSec" -Value 120 -Type DWord -Force; Set-ItemProperty -Path $p -Name "ServerNotFoundCacheLifeTimeInSec" -Value 5 -Type DWord -Force; Set-Service -Name WebClient -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service -Name WebClient -ErrorAction SilentlyContinue; Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue'
-        Start-Process powershell.exe -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", $wcCmd -Verb RunAs -Wait
-    }
-    catch {}
+# 1. Ensure WinFsp signed kernel driver is installed (1-time setup per PC)
+function Find-WinFspDll {
+    $cands = @(
+        "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll",
+        "$env:ProgramFiles\WinFsp\bin\winfsp-x64.dll",
+        "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x86.dll"
+    )
+    foreach ($c in $cands) { if ($c -and (Test-Path $c)) { return $c } }
+    return $null
 }
 
-# Ensure StorageBank Cloud Drive daemon is active
+if (-not (Find-WinFspDll)) {
+    Write-Host "Installing WinFsp native kernel NTFS driver (approve UAC prompt if shown)..." -ForegroundColor Yellow
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if ($winget) {
+        & winget install -e --id WinFsp.WinFsp --accept-package-agreements --accept-source-agreements
+    }
+    if (-not (Find-WinFspDll)) {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/winfsp/winfsp/releases/latest" -UseBasicParsing -TimeoutSec 20
+            $msi = $rel.assets | Where-Object { $_.name -like "*.msi" } | Select-Object -First 1
+            if ($msi) {
+                $msiPath = Join-Path $env:TEMP $msi.name
+                Invoke-WebRequest -Uri $msi.browser_download_url -OutFile $msiPath -UseBasicParsing -TimeoutSec 60
+                Start-Process msiexec.exe -ArgumentList "/i", "`"$msiPath`"", "/qn", "REBOOT=ReallySuppress" -Verb RunAs -Wait
+                Remove-Item $msiPath -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+}
+
+# 2. Ensure Rclone VFS binary is available
+function Find-RcloneExe {
+    $cmd = Get-Command rclone -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+    if ($cmd -and (Test-Path $cmd)) { return $cmd }
+    $cands = @(
+        "$env:LOCALAPPDATA\StorageBank\bin\rclone.exe",
+        "$env:LOCALAPPDATA\Microsoft\WinGet\Links\rclone.exe",
+        "$env:ProgramFiles\rclone\rclone.exe",
+        "$env:ProgramData\chocolatey\bin\rclone.exe"
+    )
+    foreach ($c in $cands) { if (Test-Path $c) { return $c } }
+    $wgPkg = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Rclone.Rclone*" -Filter "rclone.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+    if ($wgPkg -and (Test-Path $wgPkg)) { return $wgPkg }
+    return $null
+}
+
+if (-not (Find-RcloneExe)) {
+    Write-Host "Installing Rclone native VFS streaming engine..." -ForegroundColor Cyan
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if ($winget) {
+        & winget install -e --id Rclone.Rclone --accept-package-agreements --accept-source-agreements
+    }
+    if (-not (Find-RcloneExe)) {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $zipPath = Join-Path $env:TEMP "rclone-win.zip"
+            $extDir = Join-Path $env:TEMP "rclone-extract"
+            Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $zipPath -UseBasicParsing -TimeoutSec 60
+            if (Test-Path $extDir) { Remove-Item $extDir -Recurse -Force }
+            Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
+            $rcBin = Get-ChildItem -Path $extDir -Filter "rclone.exe" -Recurse | Select-Object -First 1
+            if ($rcBin) { Copy-Item $rcBin.FullName -Destination (Join-Path $binDir "rclone.exe") -Force }
+            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+            Remove-Item $extDir -Recurse -Force -ErrorAction SilentlyContinue
+        } catch {}
+    }
+}
+
+# 3. Ensure StorageBank Cloud Drive v7.0 daemon is running
 $bridgeActive = Test-NetConnection -ComputerName 127.0.0.1 -Port 8080 -InformationLevel Quiet -WarningAction SilentlyContinue
 if (-not $bridgeActive) {
     $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -58,20 +117,22 @@ if (-not $bridgeActive) {
 try {
     $mountBody = @{ driveLetter = $Letter; driveName = "StorageBank Cloud"; openExplorer = $false } | ConvertTo-Json
     Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/mount" -Method Post -ContentType "application/json" -Body $mountBody | Out-Null
-}
-catch {}
+} catch {}
 
-# Warm WebDAV share and open Vault directly
-$ready = $false
-for ($w = 0; $w -lt 10; $w++) {
-    if ([System.IO.Directory]::Exists($UncTarget)) { $ready = $true; break }
-    Start-Sleep -Milliseconds 300
+# 4. Wait for real kernel Z:\ drive (or fallback UNC if WinFsp wasn't approved) and open in Explorer
+$nativeReady = $false
+for ($w = 0; $w -lt 24; $w++) {
+    if ([System.IO.Directory]::Exists("$Letter\")) { $nativeReady = $true; break }
+    Start-Sleep -Milliseconds 250
 }
 
 Start-Process "explorer.exe" "shell:MyComputerFolder"
-if ($ready) {
+if ($nativeReady) {
+    Start-Process "explorer.exe" "$Letter\"
+    Write-Host "SUCCESS: $DriveName mounted as real WinFsp NTFS disk ($Letter\)!" -ForegroundColor Green
+} elseif ([System.IO.Directory]::Exists($UncTarget)) {
     Start-Process "explorer.exe" "`"$UncTarget`""
-    Write-Host "SUCCESS: $DriveName mounted and opened directly in Cloud Vault!" -ForegroundColor Green
+    Write-Host "Mounted via WebDAV fallback. Approve WinFsp install for native NTFS speed." -ForegroundColor Yellow
 } else {
-    Write-Host "Drive registered under This PC. Ensure StorageBank Bridge & WebClient are running." -ForegroundColor Yellow
+    Write-Host "Drive registered. Ensure StorageBank Bridge v7.0 & WinFsp are active." -ForegroundColor Yellow
 }

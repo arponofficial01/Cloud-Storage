@@ -33,7 +33,8 @@ import {
   Search,
   UploadCloud,
   HardDrive,
-  ArrowUpRight
+  ArrowUpRight,
+  Loader2
 } from 'lucide-react';
 
 // Lightweight in-memory card preview cache keyed by id:size:updatedAt
@@ -42,14 +43,18 @@ const cardPreviewCache = new Map();
 function getServerThumbUrl(file) {
   if (typeof window === 'undefined') return null;
   if (/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname)) return null;
-  if (
-    file &&
-    file.category === 'image' &&
-    !file.isChunked &&
-    file.telegramFileId &&
-    !(file.blob instanceof Blob)
-  ) {
+  if (!file || file.category !== 'image' || file.blob instanceof Blob) return null;
+  if (!file.isChunked && file.telegramFileId) {
     return `/api/telegram-file?fileId=${encodeURIComponent(file.telegramFileId)}&thumb=1&w=380`;
+  }
+  if (file.isChunked && Array.isArray(file.parts) && file.parts.length > 0 && file.parts.length <= 8) {
+    const partIds = [...file.parts]
+      .sort((a, b) => (a.partIndex ?? 0) - (b.partIndex ?? 0))
+      .map(p => p?.fileId)
+      .filter(Boolean);
+    if (partIds.length > 0) {
+      return `/api/telegram-file?fileIds=${encodeURIComponent(partIds.join(','))}&thumb=1&w=380`;
+    }
   }
   return null;
 }
@@ -105,7 +110,8 @@ export function FileGrid() {
     navigateToFolder,
     moveItemsToFolder,
     addToast,
-    ensureCardBlob
+    ensureCardBlob,
+    initialSyncDone
   } = useStorage();
 
   const [visibleCount, setVisibleCount] = useState(48);
@@ -234,6 +240,31 @@ export function FileGrid() {
   };
 
   if (displayedFolders.length === 0 && displayedFiles.length === 0) {
+    if (!initialSyncDone && (!searchQuery || !searchQuery.trim())) {
+      return (
+        <div style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          minHeight: '340px',
+          padding: '48px 20px',
+          textAlign: 'center',
+          background: 'var(--bg-surface)',
+          borderRadius: 'var(--radius-lg)',
+          border: '1px solid var(--border-subtle)'
+        }}>
+          <Loader2 size={28} color="var(--accent-primary)" className="spin" style={{ marginBottom: '12px' }} />
+          <div style={{ fontSize: '0.92rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+            Syncing your cloud vault...
+          </div>
+          <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+            Loading your folders and files from Cloud Vault
+          </div>
+        </div>
+      );
+    }
+
     if (searchQuery && searchQuery.trim()) {
       return (
         <div style={{
@@ -1148,13 +1179,48 @@ function FileGridCard({
               )}
             </div>
           ) : (
-            <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-              {isVideoCard ? (
-                <Play size={32} color="var(--text-muted)" opacity={0.4} />
-              ) : (
+            isVideoCard ? (
+              <div style={{
+                width: '100%',
+                height: '100%',
+                background: 'linear-gradient(135deg, rgba(99, 102, 241, 0.2) 0%, rgba(168, 85, 247, 0.14) 55%, rgba(15, 23, 42, 0.9) 100%)',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '8px'
+              }}>
+                <div style={{
+                  width: '40px',
+                  height: '40px',
+                  borderRadius: '50%',
+                  background: 'rgba(99, 102, 241, 0.28)',
+                  border: '1px solid rgba(129, 140, 248, 0.45)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  boxShadow: '0 6px 18px rgba(0, 0, 0, 0.35)'
+                }}>
+                  <Play size={17} fill="#ffffff" color="#ffffff" style={{ marginLeft: '2px' }} />
+                </div>
+                <span style={{
+                  fontSize: '0.64rem',
+                  fontWeight: 700,
+                  letterSpacing: '0.05em',
+                  color: '#c7d2fe',
+                  background: 'rgba(15, 23, 42, 0.65)',
+                  border: '1px solid rgba(129, 140, 248, 0.28)',
+                  padding: '2px 8px',
+                  borderRadius: '999px'
+                }}>
+                  VIDEO &bull; {formatSize(file.size)}
+                </span>
+              </div>
+            ) : (
+              <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                 <ImageIcon size={32} color="var(--text-muted)" opacity={0.4} />
-              )}
-            </div>
+              </div>
+            )
           )}
         </div>
 

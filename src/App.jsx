@@ -69,7 +69,9 @@ function AppContent() {
     activePreview,
     initialSyncDone,
     displayedFiles,
-    files
+    displayedFolders,
+    files,
+    folders
   } = useStorage();
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
@@ -87,8 +89,10 @@ function AppContent() {
   const bootSettledRef = React.useRef(false);
   const displayedFilesRef = React.useRef(displayedFiles);
   displayedFilesRef.current = displayedFiles;
+  const vaultItemCountRef = React.useRef(0);
+  vaultItemCountRef.current = (files?.length || 0) + (folders?.length || 0) + (displayedFolders?.length || 0);
 
-  // Hard ceiling (max 2.2s) for initial vault boot overlay per signed-in session
+  // Adaptive safety ceiling: wait up to 5.5s if cloud items haven't arrived yet (never flash empty vault)
   React.useEffect(() => {
     if (!user?.id || shareId) {
       bootSettledRef.current = false;
@@ -101,16 +105,22 @@ function AppContent() {
     setBootState({ phase: 'syncing', progress: 24, label: 'Syncing your cloud vault...' });
 
     let fadeTimer = null;
-    const hardCapTimer = setTimeout(() => {
+    const finishFromCap = () => {
       if (bootSettledRef.current) return;
       bootSettledRef.current = true;
       setBootState({ phase: 'fading', progress: 100, label: 'Vault ready' });
       fadeTimer = setTimeout(() => {
         setBootState(prev => ({ ...prev, phase: 'done', progress: 100 }));
       }, 220);
-    }, 2200);
+    };
+
+    const softCapTimer = setTimeout(() => {
+      if (vaultItemCountRef.current > 0) finishFromCap();
+    }, 2400);
+    const hardCapTimer = setTimeout(finishFromCap, 5500);
 
     return () => {
+      clearTimeout(softCapTimer);
       clearTimeout(hardCapTimer);
       clearTimeout(fadeTimer);
     };
@@ -143,7 +153,7 @@ function AppContent() {
 
     if (firstScreenImages.length === 0) {
       setBootState({ phase: 'warming', progress: 100, label: 'Vault ready' });
-      settleTimer = setTimeout(finishBoot, 220);
+      settleTimer = setTimeout(finishBoot, 200);
       return () => {
         cancelled = true;
         clearTimeout(settleTimer);
@@ -176,15 +186,29 @@ function AppContent() {
       }
     };
 
-    const warmCapMs = Math.max(250, Math.min(1350, 2200 - (Date.now() - bootStartedAtRef.current)));
+    const warmCapMs = Math.max(250, Math.min(1200, 3200 - (Date.now() - bootStartedAtRef.current)));
     capTimer = setTimeout(finishBoot, warmCapMs);
 
     for (const f of firstScreenImages) {
-      if (isProdOrigin && !f.isChunked && f.telegramFileId && !(f.blob instanceof Blob)) {
+      let thumbSrc = null;
+      if (isProdOrigin && !(f.blob instanceof Blob)) {
+        if (!f.isChunked && f.telegramFileId) {
+          thumbSrc = `/api/telegram-file?fileId=${encodeURIComponent(f.telegramFileId)}&thumb=1&w=380`;
+        } else if (f.isChunked && Array.isArray(f.parts) && f.parts.length > 0 && f.parts.length <= 8) {
+          const partIds = [...f.parts]
+            .sort((a, b) => (a.partIndex ?? 0) - (b.partIndex ?? 0))
+            .map(p => p?.fileId)
+            .filter(Boolean);
+          if (partIds.length > 0) {
+            thumbSrc = `/api/telegram-file?fileIds=${encodeURIComponent(partIds.join(','))}&thumb=1&w=380`;
+          }
+        }
+      }
+      if (thumbSrc) {
         const img = new Image();
         img.onload = onOneDone;
         img.onerror = onOneDone;
-        img.src = `/api/telegram-file?fileId=${encodeURIComponent(f.telegramFileId)}&thumb=1&w=380`;
+        img.src = thumbSrc;
       } else {
         getCachedThumbUrlAsync(f).then(onOneDone, onOneDone);
       }
@@ -262,7 +286,7 @@ function AppContent() {
       if (savedTime && !isNaN(parseFloat(savedTime)) && audio.currentTime === 0) {
         audio.currentTime = parseFloat(savedTime);
       }
-    } catch {}
+    } catch { }
 
     if (isMusicPlaying) {
       const attemptPlay = () => {
@@ -274,7 +298,7 @@ function AppContent() {
             // Autoplay blocked by browser policy — trigger immediately on first user micro-interaction
             const unlockAudio = () => {
               if (globalAudioRef.current) {
-                globalAudioRef.current.play().catch(() => {});
+                globalAudioRef.current.play().catch(() => { });
               }
               ['pointerdown', 'click', 'keydown', 'scroll', 'touchstart', 'mousemove'].forEach(evt => {
                 window.removeEventListener(evt, unlockAudio);
@@ -371,168 +395,168 @@ function AppContent() {
         {/* Master PIN Passcode Lock Screen Modal */}
         <VaultPasscodeModal />
 
-      {/* Full Window Drop Overlay (External OS File Uploads Only) */}
-      {windowDragKind === 'external' && (
-        <div style={{
-          position: 'fixed',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          background: 'rgba(99, 102, 241, 0.28)',
-          backdropFilter: 'blur(16px)',
-          zIndex: 9999,
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          border: '4px dashed var(--accent-primary)',
-          animation: 'fadeIn 0.2s ease-out'
-        }}>
-          <UploadCloud size={72} color="var(--accent-primary)" className="pulse" />
-          <h2 style={{ fontSize: '2rem', fontWeight: '800', marginTop: '16px', color: '#ffffff' }}>
-            Drop files anywhere to upload instantly
-          </h2>
-          <p style={{ color: 'var(--text-secondary)', fontSize: '1.05rem', marginTop: '6px' }}>
-            Your files will be encrypted and stored directly in your cloud vault
-          </p>
-        </div>
-      )}
-
-      {windowDragKind === 'internal' && (
-        <div className="internal-drag-hint">
-          <FolderInput size={15} color="var(--accent-primary)" />
-          <span>Drop on a folder or path to move</span>
-        </div>
-      )}
-
-      {/* Left Sidebar */}
-      <Sidebar
-        isOpen={isMobileSidebarOpen}
-        isCollapsed={isSidebarCollapsed}
-        onToggleCollapse={() => setIsSidebarCollapsed(prev => !prev)}
-        onCloseMobile={() => setIsMobileSidebarOpen(false)}
-      />
-
-      {/* Mobile Backdrop */}
-      {isMobileSidebarOpen && (
-        <div
-          onClick={() => setIsMobileSidebarOpen(false)}
-          style={{
+        {/* Full Window Drop Overlay (External OS File Uploads Only) */}
+        {windowDragKind === 'external' && (
+          <div style={{
             position: 'fixed',
             top: 0,
             left: 0,
             right: 0,
             bottom: 0,
-            background: 'rgba(0,0,0,0.6)',
-            zIndex: 400
-          }}
+            background: 'rgba(99, 102, 241, 0.28)',
+            backdropFilter: 'blur(16px)',
+            zIndex: 9999,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            border: '4px dashed var(--accent-primary)',
+            animation: 'fadeIn 0.2s ease-out'
+          }}>
+            <UploadCloud size={72} color="var(--accent-primary)" className="pulse" />
+            <h2 style={{ fontSize: '2rem', fontWeight: '800', marginTop: '16px', color: '#ffffff' }}>
+              Drop files anywhere to upload instantly
+            </h2>
+            <p style={{ color: 'var(--text-secondary)', fontSize: '1.05rem', marginTop: '6px' }}>
+              Your files will be encrypted and stored directly in your cloud vault
+            </p>
+          </div>
+        )}
+
+        {windowDragKind === 'internal' && (
+          <div className="internal-drag-hint">
+            <FolderInput size={15} color="var(--accent-primary)" />
+            <span>Drop on a folder or path to move</span>
+          </div>
+        )}
+
+        {/* Left Sidebar */}
+        <Sidebar
+          isOpen={isMobileSidebarOpen}
+          isCollapsed={isSidebarCollapsed}
+          onToggleCollapse={() => setIsSidebarCollapsed(prev => !prev)}
+          onCloseMobile={() => setIsMobileSidebarOpen(false)}
         />
-      )}
 
-      {/* Main Content Workspace */}
-      <div style={{
-        flex: 1,
-        display: 'flex',
-        flexDirection: 'column',
-        height: '100%',
-        overflow: 'hidden',
-        position: 'relative',
-        zIndex: 1
-      }}>
-        {/* Navbar */}
-        <Navbar
-          onToggleMobileSidebar={() => {
-            if (window.innerWidth <= 768) {
-              setIsMobileSidebarOpen(prev => !prev);
-            } else {
-              setIsSidebarCollapsed(prev => !prev);
-            }
-          }}
-          onOpenAiCopilot={() => setIsAiCopilotOpen(true)}
-          onOpenSubscription={() => setIsSubscriptionOpen(true)}
-        />
+        {/* Mobile Backdrop */}
+        {isMobileSidebarOpen && (
+          <div
+            onClick={() => setIsMobileSidebarOpen(false)}
+            style={{
+              position: 'fixed',
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              background: 'rgba(0,0,0,0.6)',
+              zIndex: 400
+            }}
+          />
+        )}
 
-        {/* Scrollable Main Area */}
-        <main
-          onContextMenu={handleMainContextMenu}
-          style={{
-            flex: 1,
-            padding: '24px',
-            overflowY: 'auto',
-            position: 'relative'
-          }}
-        >
-          <Suspense fallback={<div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '300px' }}><Loader2 size={32} color="var(--accent-primary)" style={{ animation: 'spin 1s linear infinite' }} /></div>}>
-            {activeCategory === 'converter' ? (
-              <ConverterStudioPage />
-            ) : activeCategory === 'profile' ? (
-              <ProfilePage />
-            ) : activeCategory === 'admin' ? (
-              <AdminPanelPage />
-            ) : (
-              <>
-                <Breadcrumbs />
-                {viewMode === 'grid' ? <FileGrid /> : <FileList />}
-              </>
-            )}
-          </Suspense>
-        </main>
-      </div>
+        {/* Main Content Workspace */}
+        <div style={{
+          flex: 1,
+          display: 'flex',
+          flexDirection: 'column',
+          height: '100%',
+          overflow: 'hidden',
+          position: 'relative',
+          zIndex: 1
+        }}>
+          {/* Navbar */}
+          <Navbar
+            onToggleMobileSidebar={() => {
+              if (window.innerWidth <= 768) {
+                setIsMobileSidebarOpen(prev => !prev);
+              } else {
+                setIsSidebarCollapsed(prev => !prev);
+              }
+            }}
+            onOpenAiCopilot={() => setIsAiCopilotOpen(true)}
+            onOpenSubscription={() => setIsSubscriptionOpen(true)}
+          />
 
-      {/* Ultra-Premium Floating Modules & Modals */}
-      <CommandPalette />
-      <ActivityLogDrawer />
-      <MediaPlayerBar />
-      <BatchActionBar />
-      <GridContextMenu position={gridMenu} onClose={() => setGridMenu(null)} />
-      <MobileBottomBar onOpenAiCopilot={() => setIsAiCopilotOpen(true)} />
-      <AiCopilotDrawer isOpen={isAiCopilotOpen} onClose={() => setIsAiCopilotOpen(false)} />
+          {/* Scrollable Main Area */}
+          <main
+            onContextMenu={handleMainContextMenu}
+            style={{
+              flex: 1,
+              padding: '24px',
+              overflowY: 'auto',
+              position: 'relative'
+            }}
+          >
+            <Suspense fallback={<div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '300px' }}><Loader2 size={32} color="var(--accent-primary)" style={{ animation: 'spin 1s linear infinite' }} /></div>}>
+              {activeCategory === 'converter' ? (
+                <ConverterStudioPage />
+              ) : activeCategory === 'profile' ? (
+                <ProfilePage />
+              ) : activeCategory === 'admin' ? (
+                <AdminPanelPage />
+              ) : (
+                <>
+                  <Breadcrumbs />
+                  {viewMode === 'grid' ? <FileGrid /> : <FileList />}
+                </>
+              )}
+            </Suspense>
+          </main>
+        </div>
 
-      {/* Core Modals */}
-      <UploadModal />
-      <NewFolderModal />
-      <FilePreviewModal />
-      <ShareModal />
-      <AuthModal />
-      {/* Lazy Loaded Studio & Utility Modals */}
-      <Suspense fallback={null}>
-        <StorageAnalyticsModal />
-        {isSubscriptionOpen && <SubscriptionModal isOpen={isSubscriptionOpen} onClose={() => setIsSubscriptionOpen(false)} />}
-        <WindowsDriveModal />
-      </Suspense>
-      <MoveToFolderModal isOpen={Boolean(moveModalTarget)} onClose={() => setMoveModalTarget(null)} targetItemIds={moveModalTarget} />
-      <ConfirmDialogModal />
-      <ZipExtractModal />
-      <TransferDock />
-      <ToastContainer />
+        {/* Ultra-Premium Floating Modules & Modals */}
+        <CommandPalette />
+        <ActivityLogDrawer />
+        <MediaPlayerBar />
+        <BatchActionBar />
+        <GridContextMenu position={gridMenu} onClose={() => setGridMenu(null)} />
+        <MobileBottomBar onOpenAiCopilot={() => setIsAiCopilotOpen(true)} />
+        <AiCopilotDrawer isOpen={isAiCopilotOpen} onClose={() => setIsAiCopilotOpen(false)} />
 
-      {/* Fast Vault Boot Preloader Overlay — mounts workspace underneath for instant reveal */}
-      {bootState.phase !== 'done' && (
-        <div
-          className={`vault-boot-overlay${bootState.phase === 'fading' ? ' is-fading' : ''}`}
-          role="status"
-          aria-live="polite"
-        >
-          <div className="vault-boot-card">
-            <div className="vault-boot-emblem">
-              <HardDrive size={26} color="#ffffff" />
-            </div>
-            <div className="vault-boot-title">StorageBank Vault</div>
-            <div className="vault-boot-sub">
-              {bootState.label}
-              {files.length > 0 ? ` • ${files.length} items indexed` : ''}
-            </div>
-            <div className="vault-boot-bar-track">
-              <div
-                className="vault-boot-bar-fill"
-                style={{ width: `${Math.max(8, Math.min(100, bootState.progress))}%` }}
-              />
+        {/* Core Modals */}
+        <UploadModal />
+        <NewFolderModal />
+        <FilePreviewModal />
+        <ShareModal />
+        <AuthModal />
+        {/* Lazy Loaded Studio & Utility Modals */}
+        <Suspense fallback={null}>
+          <StorageAnalyticsModal />
+          {isSubscriptionOpen && <SubscriptionModal isOpen={isSubscriptionOpen} onClose={() => setIsSubscriptionOpen(false)} />}
+          <WindowsDriveModal />
+        </Suspense>
+        <MoveToFolderModal isOpen={Boolean(moveModalTarget)} onClose={() => setMoveModalTarget(null)} targetItemIds={moveModalTarget} />
+        <ConfirmDialogModal />
+        <ZipExtractModal />
+        <TransferDock />
+        <ToastContainer />
+
+        {/* Fast Vault Boot Preloader Overlay — mounts workspace underneath for instant reveal */}
+        {bootState.phase !== 'done' && (
+          <div
+            className={`vault-boot-overlay${bootState.phase === 'fading' ? ' is-fading' : ''}`}
+            role="status"
+            aria-live="polite"
+          >
+            <div className="vault-boot-card">
+              <div className="vault-boot-emblem">
+                <HardDrive size={26} color="#ffffff" />
+              </div>
+              <div className="vault-boot-title">StorageBank Vault</div>
+              <div className="vault-boot-sub">
+                {bootState.label}
+                {files.length > 0 ? ` • ${files.length} items indexed` : ''}
+              </div>
+              <div className="vault-boot-bar-track">
+                <div
+                  className="vault-boot-bar-fill"
+                  style={{ width: `${Math.max(8, Math.min(100, bootState.progress))}%` }}
+                />
+              </div>
             </div>
           </div>
-        </div>
-      )}
-    </div>
+        )}
+      </div>
     );
   };
 
@@ -548,7 +572,7 @@ function AppContent() {
           if (e.target.currentTime > 0) {
             try {
               sessionStorage.setItem('storagebank_music_time', e.target.currentTime.toString());
-            } catch {}
+            } catch { }
           }
         }}
         onEnded={() => { if (!isMusicLooping) setIsMusicPlaying(false); }}

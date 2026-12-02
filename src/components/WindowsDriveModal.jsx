@@ -41,6 +41,7 @@ export function WindowsDriveModal() {
   const [selectedLetter, setSelectedLetter] = useState('Z:');
   const [justMounted, setJustMounted] = useState(null);
   const [bridgeOnline, setBridgeOnline] = useState(false);
+  const [bridgeStatus, setBridgeStatus] = useState(null);
   const [mountingLive, setMountingLive] = useState(false);
   const [syncingBridge, setSyncingBridge] = useState(false);
   const [cleaningDrives, setCleaningDrives] = useState(false);
@@ -77,7 +78,9 @@ export function WindowsDriveModal() {
     try {
       const res = await fetch(`${BRIDGE_API}/api/status?peek=1`);
       if (!res.ok) throw new Error('Offline');
+      const statusData = await res.json().catch(() => null);
       setBridgeOnline(true);
+      if (statusData) setBridgeStatus(statusData);
 
       const cleanFiles = (files || [])
         .filter(f => !f.inTrash)
@@ -286,6 +289,8 @@ export function WindowsDriveModal() {
       `        "$env:LOCALAPPDATA\\Programs\\nodejs\\node.exe"`,
       `    )`,
       `    foreach ($c in $cands) { if (Test-Path $c) { return $c } }`,
+      `    $wgPkg = Get-ChildItem "$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\Rclone.Rclone*" -Filter "rclone.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName`,
+      `    if ($wgPkg -and (Test-Path $wgPkg)) { return $wgPkg }`,
       `    return $null`,
       `}`,
       `$nodeExe = Find-NodeExe`,
@@ -302,14 +307,16 @@ export function WindowsDriveModal() {
       `    }`,
       `}`,
       ``,
-      `# Install or update standalone virtual-cloud-bridge.cjs from StorageBank web app`,
+      `# Install or update standalone virtual-cloud-bridge.cjs (v7.0) from StorageBank web app`,
       `$installedBridge = Join-Path $appDir "virtual-cloud-bridge.cjs"`,
+      `$binDir = Join-Path $env:LOCALAPPDATA "StorageBank\\bin"`,
+      `if (!(Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }`,
       `$scriptFolder = if ($env:SB_SCRIPT_DIR) { $env:SB_SCRIPT_DIR.TrimEnd('\\') } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }`,
       `$localBridge = Join-Path $scriptFolder "virtual-cloud-bridge.cjs"`,
       `if (Test-Path $localBridge) {`,
       `    Copy-Item -Path $localBridge -Destination $installedBridge -Force`,
       `} elseif ($AppOrigin) {`,
-      `    Write-Host "Downloading StorageBank Cloud Bridge engine..." -ForegroundColor Cyan`,
+      `    Write-Host "Downloading StorageBank Cloud Bridge v7.0 engine..." -ForegroundColor Cyan`,
       `    try {`,
       `        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12`,
       `        Invoke-WebRequest -Uri "$AppOrigin/storagebank-bridge.cjs" -OutFile $installedBridge -UseBasicParsing -TimeoutSec 30`,
@@ -318,16 +325,72 @@ export function WindowsDriveModal() {
       `    }`,
       `}`,
       ``,
-      `# Ensure Windows WebClient service + 4 GB limit + fast WebDAV timeouts`,
-      `$wc = Get-Service -Name WebClient -ErrorAction SilentlyContinue`,
-      `$wcLimit = (Get-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" -Name "FileSizeLimitInBytes" -ErrorAction SilentlyContinue).FileSizeLimitInBytes`,
-      `$needsWcSetup = (-not $wc) -or ($wc.Status -ne "Running") -or ($null -eq $wcLimit) -or ([uint32]$wcLimit -lt 100000000)`,
-      `if ($needsWcSetup) {`,
-      `    Write-Host "Configuring Windows WebClient service & 4 GB Cloud Drive support (click Yes on UAC prompt)..." -ForegroundColor Yellow`,
-      `    try {`,
-      `        $wcScript = '$p="HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters"; if(!(Test-Path $p)){New-Item -Path $p -Force|Out-Null}; Set-ItemProperty -Path $p -Name "FileSizeLimitInBytes" -Value 0xFFFFFFFF -Type DWord -Force; Set-ItemProperty -Path $p -Name "FileAttributesLimitInBytes" -Value 0x04000000 -Type DWord -Force; Set-ItemProperty -Path $p -Name "SendReceiveTimeoutInSec" -Value 86400 -Type DWord -Force; Set-ItemProperty -Path $p -Name "LocalServerTimeoutInSec" -Value 120 -Type DWord -Force; Set-ItemProperty -Path $p -Name "ServerNotFoundCacheLifeTimeInSec" -Value 5 -Type DWord -Force; Set-Service -Name WebClient -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service -Name WebClient -ErrorAction SilentlyContinue; Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue'`,
-      `        Start-Process powershell.exe -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-Command",$wcScript -Verb RunAs -Wait`,
-      `    } catch {}`,
+      `# Ensure WinFsp native kernel NTFS driver is installed (1-time setup per PC)`,
+      `function Find-WinFspDll {`,
+      `    $cands = @(`,
+      `        "\${env:ProgramFiles(x86)}\\WinFsp\\bin\\winfsp-x64.dll",`,
+      `        "$env:ProgramFiles\\WinFsp\\bin\\winfsp-x64.dll",`,
+      `        "\${env:ProgramFiles(x86)}\\WinFsp\\bin\\winfsp-x86.dll"`,
+      `    )`,
+      `    foreach ($c in $cands) { if ($c -and (Test-Path $c)) { return $c } }`,
+      `    return $null`,
+      `}`,
+      `if (-not (Find-WinFspDll)) {`,
+      `    Write-Host "Installing WinFsp native Virtual NTFS driver (click Yes on UAC prompt if shown)..." -ForegroundColor Yellow`,
+      `    $winget = Get-Command winget -ErrorAction SilentlyContinue`,
+      `    if ($winget) {`,
+      `        & winget install -e --id WinFsp.WinFsp --accept-package-agreements --accept-source-agreements`,
+      `    }`,
+      `    if (-not (Find-WinFspDll)) {`,
+      `        try {`,
+      `            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12`,
+      `            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/winfsp/winfsp/releases/latest" -UseBasicParsing -TimeoutSec 20`,
+      `            $msi = $rel.assets | Where-Object { $_.name -like "*.msi" } | Select-Object -First 1`,
+      `            if ($msi) {`,
+      `                $msiPath = Join-Path $env:TEMP $msi.name`,
+      `                Invoke-WebRequest -Uri $msi.browser_download_url -OutFile $msiPath -UseBasicParsing -TimeoutSec 60`,
+      `                Start-Process msiexec.exe -ArgumentList "/i", "\`"$msiPath\`"", "/qn", "REBOOT=ReallySuppress" -Verb RunAs -Wait`,
+      `                Remove-Item $msiPath -Force -ErrorAction SilentlyContinue`,
+      `            }`,
+      `        } catch {}`,
+      `    }`,
+      `}`,
+      ``,
+      `# Ensure Rclone VFS streaming engine is installed`,
+      `function Find-RcloneExe {`,
+      `    $cmd = Get-Command rclone -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source`,
+      `    if ($cmd -and (Test-Path $cmd)) { return $cmd }`,
+      `    $cands = @(`,
+      `        "$env:LOCALAPPDATA\\StorageBank\\bin\\rclone.exe",`,
+      `        "$env:LOCALAPPDATA\\Microsoft\\WinGet\\Links\\rclone.exe",`,
+      `        "$env:ProgramFiles\\rclone\\rclone.exe",`,
+      `        "$env:ProgramData\\chocolatey\\bin\\rclone.exe"`,
+      `    )`,
+      `    foreach ($c in $cands) { if (Test-Path $c) { return $c } }`,
+      `    $wgPkg = Get-ChildItem "$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\Rclone.Rclone*" -Filter "rclone.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName`,
+      `    if ($wgPkg -and (Test-Path $wgPkg)) { return $wgPkg }`,
+      `    return $null`,
+      `}`,
+      `if (-not (Find-RcloneExe)) {`,
+      `    Write-Host "Installing Rclone native VFS streaming engine..." -ForegroundColor Cyan`,
+      `    $winget = Get-Command winget -ErrorAction SilentlyContinue`,
+      `    if ($winget) {`,
+      `        & winget install -e --id Rclone.Rclone --accept-package-agreements --accept-source-agreements`,
+      `    }`,
+      `    if (-not (Find-RcloneExe)) {`,
+      `        try {`,
+      `            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12`,
+      `            $zipPath = Join-Path $env:TEMP "rclone-win.zip"`,
+      `            $extDir = Join-Path $env:TEMP "rclone-extract"`,
+      `            Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $zipPath -UseBasicParsing -TimeoutSec 60`,
+      `            if (Test-Path $extDir) { Remove-Item $extDir -Recurse -Force }`,
+      `            Expand-Archive -Path $zipPath -DestinationPath $extDir -Force`,
+      `            $rcBin = Get-ChildItem -Path $extDir -Filter "rclone.exe" -Recurse | Select-Object -First 1`,
+      `            if ($rcBin) { Copy-Item $rcBin.FullName -Destination (Join-Path $binDir "rclone.exe") -Force }`,
+      `            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue`,
+      `            Remove-Item $extDir -Recurse -Force -ErrorAction SilentlyContinue`,
+      `        } catch {}`,
+      `    }`,
       `}`,
       ``,
       `# Restart or launch StorageBank Bridge daemon with fresh cloud config`,
@@ -361,18 +424,28 @@ export function WindowsDriveModal() {
       `    Write-Host "WARNING: Bridge took too long to respond on port 8080." -ForegroundColor Yellow`,
       `}`,
       ``,
-      `# Warm WebDAV UNC path before opening Explorer so Windows NEVER opens Documents instead of the Vault`,
-      `$vaultReady = $false`,
-      `for ($w = 0; $w -lt 10; $w++) {`,
-      `    if ([System.IO.Directory]::Exists($UncTarget)) { $vaultReady = $true; break }`,
-      `    Start-Sleep -Milliseconds 300`,
+      `# Wait for real kernel drive Z:\\ (or fallback UNC if WinFsp wasn't approved) and open Vault directly`,
+      `$nativeReady = $false`,
+      `for ($w = 0; $w -lt 24; $w++) {`,
+      `    if ([System.IO.Directory]::Exists("$Letter\\")) { $nativeReady = $true; break }`,
+      `    Start-Sleep -Milliseconds 250`,
       `}`,
       `Start-Process "explorer.exe" "shell:MyComputerFolder"`,
-      `if ($vaultReady) {`,
-      `    Start-Process "explorer.exe" "\`"$UncTarget\`""`,
-      `    Write-Host "SUCCESS: $DriveName mounted and opened directly in Cloud Vault!" -ForegroundColor Green`,
+      `if ($nativeReady) {`,
+      `    Start-Process "explorer.exe" "$Letter\\"`,
+      `    Write-Host "SUCCESS: $DriveName mounted as real WinFsp NTFS disk ($Letter\\)!" -ForegroundColor Green`,
       `} else {`,
-      `    Write-Host "Drive registered in This PC. Click $DriveName inside This PC once WebClient is active." -ForegroundColor Yellow`,
+      `    $vaultReady = $false`,
+      `    for ($w = 0; $w -lt 8; $w++) {`,
+      `        if ([System.IO.Directory]::Exists($UncTarget)) { $vaultReady = $true; break }`,
+      `        Start-Sleep -Milliseconds 300`,
+      `    }`,
+      `    if ($vaultReady) {`,
+      `        Start-Process "explorer.exe" "\`"$UncTarget\`""`,
+      `        Write-Host "Mounted via WebDAV fallback. Install WinFsp for native NTFS speed." -ForegroundColor Yellow`,
+      `    } else {`,
+      `        Write-Host "Drive registered in This PC. Click $DriveName inside This PC." -ForegroundColor Yellow`,
+      `    }`,
       `}`
     ].join('\r\n');
   };
@@ -484,11 +557,13 @@ export function WindowsDriveModal() {
                   color: bridgeOnline ? 'var(--accent-emerald)' : 'var(--text-muted)',
                   border: '1px solid var(--border-subtle)'
                 }}>
-                  {bridgeOnline ? '● Connected' : 'Ready'}
+                  {bridgeOnline
+                    ? (bridgeStatus?.mountEngine === 'winfsp' ? '● Native WinFsp NTFS' : '● Connected (WebDAV)')
+                    : 'Ready'}
                 </span>
               </div>
               <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
-                Mounts directly in This PC &gt; Devices and drives with your custom name, logo &amp; storage quota
+                Mounts directly in This PC &gt; Devices and drives as a virtual NTFS disk with your cloud quota
               </p>
             </div>
           </div>
@@ -656,6 +731,25 @@ export function WindowsDriveModal() {
                 })}
               </div>
             </div>
+
+            {bridgeOnline && (!bridgeStatus?.winfspInstalled || !bridgeStatus?.rcloneInstalled) && (
+              <div style={{
+                background: 'rgba(99, 102, 241, 0.08)',
+                border: '1px solid rgba(99, 102, 241, 0.28)',
+                borderRadius: '6px',
+                padding: '9px 12px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                fontSize: '0.73rem',
+                color: 'var(--text-secondary)'
+              }}>
+                <Terminal size={14} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                <span>
+                  Click <strong>Download .BAT</strong> and run once to install the <strong>WinFsp + Rclone Native NTFS Driver</strong> (eliminates WebDAV lag &amp; Photos freezes).
+                </span>
+              </div>
+            )}
 
             {isSelectedLetterUsed && (
               <div style={{

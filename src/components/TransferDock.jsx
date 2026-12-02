@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useStorage } from '../context/StorageContext';
 import { formatBytes } from '../utils/planQuotas';
-import { Cloud, CheckCircle2, ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
+import { Cloud, CheckCircle2, ChevronDown, ChevronUp, Loader2, X } from 'lucide-react';
 
 export function TransferDock() {
-  const { uploadProgress, cloudSyncCount } = useStorage();
+  const { uploadProgress, cloudSyncCount, clearTransferDock } = useStorage();
   const [minimized, setMinimized] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
   const [justCompleted, setJustCompleted] = useState(false);
   const wasTransferringRef = useRef(false);
 
@@ -14,6 +15,9 @@ export function TransferDock() {
   useEffect(() => {
     let timer = null;
     if (isActive) {
+      if (!wasTransferringRef.current) {
+        setDismissed(false);
+      }
       wasTransferringRef.current = true;
       setJustCompleted(false);
     } else if (wasTransferringRef.current) {
@@ -28,12 +32,15 @@ export function TransferDock() {
     };
   }, [isActive]);
 
-  if (!isActive && !justCompleted) return null;
+  if (dismissed || (!isActive && !justCompleted)) return null;
 
-  const pct = uploadProgress?.active
-    ? Math.max(2, Math.min(100, uploadProgress.percentage || 0))
+  const hasLivePct = Boolean(uploadProgress?.active) && typeof uploadProgress?.percentage === 'number';
+  const rawPct = hasLivePct ? uploadProgress.percentage : 0;
+  const displayPct = isActive && cloudSyncCount > 0 ? Math.min(99, rawPct) : rawPct;
+  const pct = hasLivePct
+    ? Math.max(4, Math.min(99, displayPct))
     : isActive
-    ? 65
+    ? 60
     : 100;
 
   return (
@@ -85,10 +92,34 @@ export function TransferDock() {
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
           {!justCompleted && (
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: 'var(--accent-primary)', fontFamily: 'monospace' }}>
-              {uploadProgress?.active ? `${uploadProgress.percentage}%` : 'Live'}
+              {hasLivePct ? `${displayPct}%` : 'Syncing'}
             </span>
           )}
           {minimized ? <ChevronUp size={14} color="var(--text-muted)" /> : <ChevronDown size={14} color="var(--text-muted)" />}
+          <button
+            type="button"
+            title="Dismiss transfer status"
+            onClick={(e) => {
+              e.stopPropagation();
+              setDismissed(true);
+              setJustCompleted(false);
+              if (!cloudSyncCount && typeof clearTransferDock === 'function') {
+                clearTransferDock();
+              }
+            }}
+            style={{
+              background: 'none',
+              border: 'none',
+              padding: '2px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: 'var(--text-muted)',
+              cursor: 'pointer'
+            }}
+          >
+            <X size={13} />
+          </button>
         </div>
       </div>
 
@@ -103,7 +134,7 @@ export function TransferDock() {
             <>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', fontSize: '0.73rem' }}>
                 <span style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {uploadProgress?.active
+                  {uploadProgress?.active && uploadProgress?.fileName
                     ? uploadProgress.fileName
                     : `${cloudSyncCount} background cloud stream${cloudSyncCount !== 1 ? 's' : ''}`}
                 </span>

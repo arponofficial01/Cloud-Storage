@@ -4,6 +4,39 @@
 const tgFilePathCache = new Map(); // fileId -> { filePath, expiresAt }
 const TG_PATH_TTL_MS = 30 * 60 * 1000;
 
+async function fetchSingleTelegramBuffer(botToken, singleFileId, directPath = null) {
+  let resolvedPath = directPath;
+  if (!resolvedPath) {
+    const cached = tgFilePathCache.get(singleFileId);
+    if (cached && cached.expiresAt > Date.now()) {
+      resolvedPath = cached.filePath;
+    } else {
+      const metaRes = await fetch(
+        `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(singleFileId)}`
+      );
+      const metaJson = await metaRes.json();
+      if (!metaJson.ok || !metaJson.result?.file_path) {
+        const err = new Error('Could not resolve Telegram file_path');
+        err.statusCode = 404;
+        throw err;
+      }
+      resolvedPath = metaJson.result.file_path;
+      tgFilePathCache.set(singleFileId, { filePath: resolvedPath, expiresAt: Date.now() + TG_PATH_TTL_MS });
+      if (tgFilePathCache.size > 2000) {
+        tgFilePathCache.delete(tgFilePathCache.keys().next().value);
+      }
+    }
+  }
+
+  const fileRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${resolvedPath}`);
+  if (!fileRes.ok) {
+    const err = new Error(`Upstream HTTP ${fileRes.status}`);
+    err.statusCode = fileRes.status;
+    throw err;
+  }
+  return Buffer.from(await fileRes.arrayBuffer());
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
@@ -14,47 +47,29 @@ export default async function handler(req, res) {
     return res.status(200).end();
   }
 
-  const { fileId, filePath: directPath, start: qStart, end: qEnd, allowChunked, thumb, w } = req.query || {};
+  const { fileId, fileIds, filePath: directPath, start: qStart, end: qEnd, allowChunked, thumb, w } = req.query || {};
   const botToken = process.env.TELEGRAM_BOT_TOKEN || process.env.VITE_TELEGRAM_BOT_TOKEN || '';
 
   if (!botToken) {
     return res.status(503).json({ error: 'Server Telegram storage credentials not configured' });
   }
 
-  if (!fileId && !directPath) {
-    return res.status(400).json({ error: 'Missing fileId or filePath query parameter' });
+  const partIds = typeof fileIds === 'string' && fileIds.trim()
+    ? fileIds.split(',').map(s => s.trim()).filter(Boolean).slice(0, 8)
+    : null;
+
+  if (!fileId && !directPath && (!partIds || partIds.length === 0)) {
+    return res.status(400).json({ error: 'Missing fileId, fileIds, or filePath query parameter' });
   }
 
   try {
-    let resolvedPath = directPath;
-
-    if (!resolvedPath) {
-      const cached = tgFilePathCache.get(fileId);
-      if (cached && cached.expiresAt > Date.now()) {
-        resolvedPath = cached.filePath;
-      } else {
-        const metaRes = await fetch(
-          `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`
-        );
-        const metaJson = await metaRes.json();
-        if (!metaJson.ok || !metaJson.result?.file_path) {
-          return res.status(404).json({ error: 'Could not resolve Telegram file_path' });
-        }
-        resolvedPath = metaJson.result.file_path;
-        tgFilePathCache.set(fileId, { filePath: resolvedPath, expiresAt: Date.now() + TG_PATH_TTL_MS });
-        if (tgFilePathCache.size > 2000) {
-          tgFilePathCache.delete(tgFilePathCache.keys().next().value);
-        }
-      }
+    let buffer;
+    if (partIds && partIds.length > 0) {
+      const partBuffers = await Promise.all(partIds.map(id => fetchSingleTelegramBuffer(botToken, id)));
+      buffer = Buffer.concat(partBuffers);
+    } else {
+      buffer = await fetchSingleTelegramBuffer(botToken, fileId, directPath);
     }
-
-    const fileRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${resolvedPath}`);
-    if (!fileRes.ok) {
-      return res.status(fileRes.status).json({ error: `Upstream HTTP ${fileRes.status}` });
-    }
-
-    const arrayBuffer = await fileRes.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
 
     if (thumb === '1' || thumb === 'true') {
       try {
@@ -137,6 +152,6 @@ export default async function handler(req, res) {
     if (req.method === 'HEAD') return res.status(200).end();
     return res.status(200).send(buffer);
   } catch (err) {
-    return res.status(500).json({ error: err?.message || 'Proxy error' });
+    return res.status(err?.statusCode || 500).json({ error: err?.message || 'Proxy error' });
   }
 }
