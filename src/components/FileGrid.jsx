@@ -27,7 +27,8 @@ import {
   File,
   Search,
   UploadCloud,
-  HardDrive
+  HardDrive,
+  ArrowUpRight
 } from 'lucide-react';
 
 // Lightweight in-memory card preview cache keyed by id:size:updatedAt
@@ -46,6 +47,7 @@ export function FileGrid() {
     setIsUploadOpen,
     setIsNewFolderOpen,
     setIsDriveModalOpen,
+    bridgeConnected,
     uploadFiles,
     downloadFile,
     searchQuery,
@@ -60,6 +62,7 @@ export function FileGrid() {
   const [renameTarget, setRenameTarget] = useState(null);
   const [editorTarget, setEditorTarget] = useState(null);
   const [docEditorTarget, setDocEditorTarget] = useState(null);
+  const [isEmptyDropOver, setIsEmptyDropOver] = useState(false);
   const lastSelectedIdRef = React.useRef(null);
 
   const selectedItemsSet = useMemo(() => new Set(selectedItems), [selectedItems]);
@@ -209,44 +212,36 @@ export function FileGrid() {
       : null;
     return (
       <div
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={handleEmptyFolderDrop}
-        style={{
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          padding: '60px 20px',
-          textAlign: 'center',
-          background: 'var(--bg-surface)',
-          borderRadius: 'var(--radius-lg)',
-          border: '2px dashed var(--border-subtle)',
-          transition: 'all 0.2s ease'
+        className={`vault-empty-dropzone ${isEmptyDropOver ? 'is-drag-over' : ''}`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!isEmptyDropOver) setIsEmptyDropOver(true);
+        }}
+        onDragLeave={() => setIsEmptyDropOver(false)}
+        onDrop={(e) => {
+          setIsEmptyDropOver(false);
+          handleEmptyFolderDrop(e);
         }}
       >
-        <div style={{
-          width: '64px', height: '64px', borderRadius: '50%',
-          background: isInsideFolder ? 'rgba(99,102,241,0.15)' : 'rgba(99,102,241,0.1)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-          marginBottom: '16px', color: 'var(--accent-primary)'
-        }}>
-          <Folder size={32} fill={isInsideFolder ? 'rgba(99,102,241,0.4)' : 'none'} />
+        <div className="vault-empty-emblem">
+          <Folder size={28} fill={isInsideFolder ? 'rgba(99,102,241,0.35)' : 'rgba(99,102,241,0.12)'} />
         </div>
         {isInsideFolder ? (
           <>
-            <h3 style={{ fontSize: '1.1rem', marginBottom: '6px', color: 'var(--text-primary)' }}>
-              📂 &ldquo;{currentFolderName}&rdquo; is ready
+            <h3 style={{ fontSize: '1.08rem', fontWeight: 600, marginBottom: '6px', color: 'var(--text-primary)' }}>
+              &ldquo;{currentFolderName}&rdquo; is ready
             </h3>
-            <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', maxWidth: '360px', marginBottom: '20px' }}>
-              This folder is active. Drag &amp; drop files here, or click upload to add items into this vault folder.
+            <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '380px', marginBottom: '22px' }}>
+              Drag &amp; drop files anywhere here, or start with a quick action below.
             </p>
             <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
               <button
                 className="btn btn-primary"
                 onClick={() => setIsUploadOpen(true)}
-                style={{ padding: '8px 18px', borderRadius: '8px', fontWeight: 600, fontSize: '0.82rem' }}
+                style={{ padding: '8px 18px', borderRadius: '8px', fontWeight: 600, fontSize: '0.82rem', gap: '6px' }}
               >
-                Upload Files into &ldquo;{currentFolderName}&rdquo;
+                <UploadCloud size={14} />
+                <span>Upload into &ldquo;{currentFolderName}&rdquo;</span>
               </button>
               <button
                 className="btn btn-secondary"
@@ -268,94 +263,108 @@ export function FileGrid() {
           </>
         ) : (
           <>
-            <h3 style={{ fontSize: '1.05rem', marginBottom: '6px', fontWeight: 600 }}>
+            <h3 style={{ fontSize: '1.08rem', marginBottom: '6px', fontWeight: 600, color: 'var(--text-primary)' }}>
               {activeCategory === 'trash'
                 ? 'Trash is empty'
                 : activeCategory === 'starred'
                   ? 'No starred items yet'
                   : 'Your cloud vault is ready'}
             </h3>
-            <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '400px', marginBottom: activeCategory !== 'trash' && activeCategory !== 'starred' ? '20px' : '0' }}>
+            <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '420px', marginBottom: activeCategory !== 'trash' && activeCategory !== 'starred' ? '22px' : '0' }}>
               {activeCategory === 'trash'
                 ? 'Trash is completely empty.'
                 : activeCategory === 'starred'
                   ? 'Star important files or folders to access them quickly here.'
-                  : 'Drag and drop files anywhere, or start with a quick action below.'}
+                  : 'Drag and drop files anywhere, or pick a quick action below.'}
             </p>
             {activeCategory === 'all' ? (
-              <div style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
-                gap: '10px',
-                width: '100%',
-                maxWidth: '580px'
-              }}>
-                <button
-                  type="button"
-                  onClick={() => setIsUploadOpen(true)}
-                  className="glass-panel"
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'flex-start',
-                    gap: '6px',
-                    padding: '14px',
-                    borderRadius: '10px',
-                    background: 'var(--bg-input)',
-                    border: '1px solid var(--border-subtle)',
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                    color: 'var(--text-primary)'
-                  }}
-                >
-                  <UploadCloud size={18} color="var(--accent-primary)" />
-                  <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>Upload Files / Folders</span>
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Instant multi-device sync</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => typeof setIsDriveModalOpen === 'function' && setIsDriveModalOpen(true)}
-                  className="glass-panel"
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'flex-start',
-                    gap: '6px',
-                    padding: '14px',
-                    borderRadius: '10px',
-                    background: 'var(--bg-input)',
-                    border: '1px solid var(--border-subtle)',
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                    color: 'var(--text-primary)'
-                  }}
-                >
-                  <HardDrive size={18} color="var(--accent-emerald)" />
-                  <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>Mount Z: Drive</span>
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Use cloud files inside Windows PC</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsNewFolderOpen('file')}
-                  className="glass-panel"
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'flex-start',
-                    gap: '6px',
-                    padding: '14px',
-                    borderRadius: '10px',
-                    background: 'var(--bg-input)',
-                    border: '1px solid var(--border-subtle)',
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                    color: 'var(--text-primary)'
-                  }}
-                >
-                  <FilePlus size={18} color="#f59e0b" />
-                  <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>New Document / Folder</span>
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Create docs, code or folders</span>
-                </button>
+              <div className="vault-quick-grid">
+                {[
+                  {
+                    key: 'upload',
+                    title: 'Upload Files',
+                    desc: 'Fast multi-device cloud sync',
+                    icon: UploadCloud,
+                    color: 'var(--accent-primary)',
+                    bg: 'rgba(99, 102, 241, 0.14)',
+                    border: 'rgba(99, 102, 241, 0.28)',
+                    onClick: () => setIsUploadOpen(true)
+                  },
+                  {
+                    key: 'folder',
+                    title: 'New Folder',
+                    desc: 'Organize vault directories',
+                    icon: FolderPlus,
+                    color: 'var(--accent-cyan)',
+                    bg: 'rgba(6, 182, 212, 0.14)',
+                    border: 'rgba(6, 182, 212, 0.28)',
+                    onClick: () => setIsNewFolderOpen('folder')
+                  },
+                  {
+                    key: 'doc',
+                    title: 'New Document',
+                    desc: 'Notes, markdown or code',
+                    icon: FilePlus,
+                    color: '#f59e0b',
+                    bg: 'rgba(245, 158, 11, 0.14)',
+                    border: 'rgba(245, 158, 11, 0.28)',
+                    onClick: () => setIsNewFolderOpen('file')
+                  },
+                  {
+                    key: 'drive',
+                    title: 'Mount Z: Drive',
+                    desc: bridgeConnected ? 'Desktop drive connected' : 'Open inside Windows PC',
+                    icon: HardDrive,
+                    color: 'var(--accent-emerald)',
+                    bg: 'rgba(16, 185, 129, 0.14)',
+                    border: 'rgba(16, 185, 129, 0.28)',
+                    onlineDot: Boolean(bridgeConnected),
+                    onClick: () => typeof setIsDriveModalOpen === 'function' && setIsDriveModalOpen(true)
+                  }
+                ].map(card => {
+                  const CardIcon = card.icon;
+                  return (
+                    <button
+                      key={card.key}
+                      type="button"
+                      className="vault-quick-card"
+                      onClick={card.onClick}
+                    >
+                      <div className="vault-quick-card-top">
+                        <span
+                          className="vault-quick-icon"
+                          style={{
+                            color: card.color,
+                            background: card.bg,
+                            border: `1px solid ${card.border}`
+                          }}
+                        >
+                          <CardIcon size={17} />
+                        </span>
+                        <ArrowUpRight size={14} className="vault-quick-arrow" />
+                      </div>
+                      <div style={{ width: '100%' }}>
+                        <div className="vault-quick-title">
+                          <span>{card.title}</span>
+                          {card.onlineDot && (
+                            <span
+                              title="Local PC Bridge Active"
+                              style={{
+                                width: '6px',
+                                height: '6px',
+                                borderRadius: '50%',
+                                background: '#10b981',
+                                boxShadow: '0 0 6px #10b981',
+                                flexShrink: 0
+                              }}
+                            />
+                          )}
+                        </div>
+                        <span className="vault-quick-desc">{card.desc}</span>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             ) : activeCategory !== 'trash' && activeCategory !== 'starred' && (
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
