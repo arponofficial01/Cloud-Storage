@@ -116,12 +116,25 @@ function saveBridgeConfig(patch = {}) {
 
 loadBridgeConfig();
 
+const MIN_DEFAULT_QUOTA_BYTES = 10 * 1024 * 1024 * 1024 * 1024; // 10 TB default for all users
+
+function normalizeBridgePlanName(planName = '') {
+  if (!planName) return 'Free Tier (10 TB)';
+  const lower = String(planName).toLowerCase();
+  if (lower.includes('512 gb') || lower === 'free tier (1 tb)' || (lower.includes('free') && lower.includes('1 tb'))) {
+    return 'Free Tier (10 TB)';
+  }
+  if (lower === 'pro tier (2 tb)') return 'Pro Tier (20 TB)';
+  if (lower === 'ultra tier (10 tb)') return 'Ultra Tier (50 TB)';
+  return String(planName);
+}
+
 let vaultState = {
   userId: bridgeConfig.userId || null,
   driveName: 'StorageBank Cloud',
   driveLetter: 'Z:',
-  planName: 'Free Tier (1 TB)',
-  quotaBytes: 1024 * 1024 * 1024 * 1024,
+  planName: 'Free Tier (10 TB)',
+  quotaBytes: MIN_DEFAULT_QUOTA_BYTES,
   usedBytes: 0,
   folders: [],
   files: [],
@@ -279,8 +292,8 @@ function loadPersistedState() {
       if (s.userId && !vaultState.userId) vaultState.userId = s.userId;
       if (s.driveName) vaultState.driveName = s.driveName;
       if (s.driveLetter) vaultState.driveLetter = s.driveLetter;
-      if (s.planName) vaultState.planName = s.planName;
-      if (s.quotaBytes) vaultState.quotaBytes = Number(s.quotaBytes);
+      if (s.planName) vaultState.planName = normalizeBridgePlanName(s.planName);
+      if (s.quotaBytes) vaultState.quotaBytes = Math.max(Number(s.quotaBytes) || 0, getPlanQuotaBytes(vaultState.planName));
       if (s.usedBytes !== undefined) vaultState.usedBytes = Number(s.usedBytes);
       if (Array.isArray(s.folders)) vaultState.folders = s.folders;
       if (Array.isArray(s.files)) vaultState.files = s.files;
@@ -613,9 +626,13 @@ function getClsidForLetter(letter) {
 
 function getPlanQuotaBytes(planName = '') {
   const lower = String(planName || '').toLowerCase();
-  if (lower.includes('ultra')) return 5 * 1024 * 1024 * 1024 * 1024;
-  if (lower.includes('pro')) return 2 * 1024 * 1024 * 1024 * 1024;
-  return 1024 * 1024 * 1024 * 1024; // Free Tier (1 TB) for all users
+  if (lower.includes('ultra') || lower.includes('50 tb') || lower.includes('enterprise')) {
+    return 50 * 1024 * 1024 * 1024 * 1024;
+  }
+  if (lower.includes('pro') || lower.includes('20 tb') || lower.includes('2 tb') || lower.includes('lifetime')) {
+    return 20 * 1024 * 1024 * 1024 * 1024;
+  }
+  return MIN_DEFAULT_QUOTA_BYTES; // Free Tier (10 TB) for all users
 }
 
 function getEffectiveAppOrigin() {
@@ -1935,9 +1952,9 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
   const fullLetter = `${cleanLetter}:`;
   const safeName = (driveName || 'StorageBank Cloud').replace(/["'`]/g, '').trim();
 
-  if (quotaBytes) vaultState.quotaBytes = Number(quotaBytes);
+  if (planName) vaultState.planName = normalizeBridgePlanName(planName);
+  if (quotaBytes) vaultState.quotaBytes = Math.max(Number(quotaBytes) || 0, getPlanQuotaBytes(vaultState.planName));
   if (usedBytes !== undefined) vaultState.usedBytes = Number(usedBytes);
-  if (planName) vaultState.planName = planName;
   vaultState.driveName = safeName;
   vaultState.driveLetter = fullLetter;
 
@@ -2628,8 +2645,8 @@ const server = http.createServer(async (req, res) => {
                 notifyWinFspVfsForget(dirtyFolders);
               }
             }
-            if (payload.quotaBytes) vaultState.quotaBytes = Number(payload.quotaBytes);
-            if (payload.planName) vaultState.planName = payload.planName;
+            if (payload.planName) vaultState.planName = normalizeBridgePlanName(payload.planName);
+            if (payload.quotaBytes) vaultState.quotaBytes = Math.max(Number(payload.quotaBytes) || 0, getPlanQuotaBytes(vaultState.planName));
 
             updateMountedDrivesStorageSubtitle();
             if (!hasPending) schedulePersistState();
@@ -4295,7 +4312,7 @@ async function runHeadlessSupabaseReconcile() {
       ]);
 
       if (profRes.ok && Array.isArray(profRes.data) && profRes.data[0]?.plan) {
-        vaultState.planName = profRes.data[0].plan;
+        vaultState.planName = normalizeBridgePlanName(profRes.data[0].plan);
         vaultState.quotaBytes = getPlanQuotaBytes(vaultState.planName);
       }
       if (filesRes.ok && Array.isArray(filesRes.data) && foldersRes.ok && Array.isArray(foldersRes.data)) {

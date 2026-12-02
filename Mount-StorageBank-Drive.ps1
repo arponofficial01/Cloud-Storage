@@ -1,11 +1,11 @@
-# StorageBank - Native Windows WinFsp Virtual NTFS Cloud Drive Mounter (v7.0)
+﻿# StorageBank - Native Windows WinFsp Virtual NTFS Cloud Drive Mounter (v7.0)
 # Mounts directly under "This PC > Devices and drives" as a real kernel NTFS disk (Z:)
 
 $ErrorActionPreference = "SilentlyContinue"
 $Letter = "Z:"
 $LetterClean = "Z"
 $DriveName = "StorageBank Cloud ($Letter)"
-$StorageStatus = "1 TB free of 1 TB"
+$StorageStatus = "10 TB free of 10 TB"
 $UncTarget = "\\127.0.0.1@8080\DavWWWRoot\vault"
 
 Write-Host "=========================================================================" -ForegroundColor Cyan

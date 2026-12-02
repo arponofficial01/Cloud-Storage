@@ -10,7 +10,7 @@ create table if not exists public.profiles (
   email text,
   username text,
   avatar text,
-  plan text default 'Free Tier (1 TB)',
+  plan text default 'Free Tier (10 TB)',
   theme text default 'dark',
   pin text,
   status text default 'active',
@@ -140,7 +140,7 @@ begin
     lower(coalesce(new.email, '')),
     coalesce(nullif(new.raw_user_meta_data->>'username', ''), split_part(coalesce(new.email, ''), '@', 1), 'Vault Owner'),
     coalesce(nullif(new.raw_user_meta_data->>'avatar_url', ''), 'https://api.dicebear.com/7.x/bottts/svg?seed=' || new.id::text),
-    coalesce(nullif(new.raw_user_meta_data->>'plan', ''), 'Free Tier (1 TB)'),
+    coalesce(nullif(new.raw_user_meta_data->>'plan', ''), 'Free Tier (10 TB)'),
     coalesce(nullif(new.raw_user_meta_data->>'theme', ''), 'dark'),
     'active',
     coalesce(new.created_at, now()),
@@ -164,7 +164,7 @@ select
   lower(coalesce(u.email, '')),
   coalesce(nullif(u.raw_user_meta_data->>'username', ''), split_part(coalesce(u.email, ''), '@', 1), 'Vault Owner'),
   coalesce(nullif(u.raw_user_meta_data->>'avatar_url', ''), 'https://api.dicebear.com/7.x/bottts/svg?seed=' || u.id::text),
-  coalesce(nullif(u.raw_user_meta_data->>'plan', ''), 'Free Tier (1 TB)'),
+  coalesce(nullif(u.raw_user_meta_data->>'plan', ''), 'Free Tier (10 TB)'),
   coalesce(nullif(u.raw_user_meta_data->>'theme', ''), 'dark'),
   'active',
   coalesce(u.created_at, now()),
@@ -173,6 +173,11 @@ from auth.users u
 on conflict (id) do update
   set email = case when coalesce(public.profiles.email, '') = '' then excluded.email else public.profiles.email end,
       updated_at = now();
+
+update public.profiles
+set plan = 'Free Tier (10 TB)',
+    updated_at = now()
+where lower(coalesce(plan, '')) in ('', 'free tier (1 tb)', 'free tier (512 gb)');
 
 -- 9. ENABLE SUPABASE REALTIME REPLICATION
 do $$
@@ -246,7 +251,7 @@ begin
       lower(coalesce(u.email, p.email, '')) as email,
       coalesce(nullif(p.username, ''), nullif(u.raw_user_meta_data->>'username', ''), split_part(coalesce(u.email, p.email, ''), '@', 1), 'Vault Owner') as username,
       coalesce(nullif(p.avatar, ''), nullif(u.raw_user_meta_data->>'avatar_url', ''), 'https://api.dicebear.com/7.x/bottts/svg?seed=' || u.id::text) as avatar,
-      coalesce(nullif(p.plan, ''), nullif(u.raw_user_meta_data->>'plan', ''), 'Free Tier (1 TB)') as plan,
+      coalesce(nullif(p.plan, ''), nullif(u.raw_user_meta_data->>'plan', ''), 'Free Tier (10 TB)') as plan,
       coalesce(p.pin, u.raw_user_meta_data->>'pin') as pin,
       coalesce(p.status, 'active') as status,
       case when lower(coalesce(u.email, p.email, '')) = 'arponchakraborty02@gmail.com' then 'Owner / Admin' else 'User' end as role,
@@ -261,7 +266,7 @@ begin
       lower(coalesce(p.email, p.id || '@storagebank.vault')) as email,
       coalesce(nullif(p.username, ''), split_part(coalesce(p.email, ''), '@', 1), 'Vault Owner') as username,
       coalesce(p.avatar, '') as avatar,
-      coalesce(nullif(p.plan, ''), 'Free Tier (1 TB)') as plan,
+      coalesce(nullif(p.plan, ''), 'Free Tier (10 TB)') as plan,
       p.pin as pin,
       coalesce(p.status, 'active') as status,
       case when lower(coalesce(p.email, '')) = 'arponchakraborty02@gmail.com' then 'Owner / Admin' else 'User' end as role,
@@ -337,7 +342,7 @@ begin
       p_user_id,
       nullif(v_email, ''),
       coalesce(p_patch->>'username', split_part(v_email, '@', 1), 'Vault Owner'),
-      coalesce(p_patch->>'plan', 'Free Tier (1 TB)'),
+      coalesce(p_patch->>'plan', 'Free Tier (10 TB)'),
       coalesce(p_patch->>'status', 'active'),
       p_patch->>'pin',
       now()

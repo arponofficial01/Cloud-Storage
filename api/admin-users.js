@@ -133,7 +133,7 @@ function buildMergedUserList(authUsers, profileRows, adminEmail) {
       prof?.avatar ||
       meta.avatar_url ||
       `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(au.id)}`;
-    const plan = prof?.plan || meta.plan || 'Free Tier (1 TB)';
+    const plan = prof?.plan || meta.plan || 'Free Tier (10 TB)';
     const pin = prof?.pin !== undefined ? prof.pin : (meta.pin ?? null);
     const status = prof?.status || 'active';
     const providers = Array.isArray(appMeta.providers) && appMeta.providers.length > 0
@@ -180,7 +180,7 @@ function buildMergedUserList(authUsers, profileRows, adminEmail) {
       email: em,
       username: p.username || em.split('@')[0],
       avatar: p.avatar || '',
-      plan: p.plan || 'Free Tier (1 TB)',
+      plan: p.plan || 'Free Tier (10 TB)',
       pin: p.pin ?? null,
       status: p.status || 'active',
       role: em === adminEmail ? 'Owner / Admin' : 'User',
@@ -313,7 +313,7 @@ export default async function handler(req, res) {
           id: String(userRecord.id),
           email: String(userRecord.email).trim().toLowerCase(),
           username: userRecord.username || String(userRecord.email).split('@')[0],
-          plan: userRecord.plan || 'Free Tier (1 TB)',
+          plan: userRecord.plan || 'Free Tier (10 TB)',
           theme: userRecord.theme || 'dark',
           pin: userRecord.pin ?? null,
           status: userRecord.status || 'active',

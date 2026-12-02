@@ -8,9 +8,14 @@ const LOCAL_USER_KEY = 'storagebank_local_user';
 const LOCAL_USERS_DB_KEY = 'storagebank_registered_accounts';
 
 function normalizePlanLabel(planVal) {
-  if (!planVal) return 'Free Tier (1 TB)';
+  if (!planVal) return 'Free Tier (10 TB)';
   const p = String(planVal);
-  if (p.toLowerCase().includes('512 gb')) return 'Free Tier (1 TB)';
+  const lower = p.toLowerCase();
+  if (lower.includes('512 gb') || lower === 'free tier (1 tb)' || (lower.includes('free') && lower.includes('1 tb'))) {
+    return 'Free Tier (10 TB)';
+  }
+  if (lower === 'pro tier (2 tb)') return 'Pro Tier (20 TB)';
+  if (lower === 'ultra tier (10 tb)') return 'Ultra Tier (50 TB)';
   return p;
 }
 
@@ -125,7 +130,7 @@ export function AuthProvider({ children }) {
       email:           supaUser.email,
       username:        pick(meta.username, prof?.username, supaUser.email?.split('@')[0] || 'Vault Owner'),
       avatar:          pick(meta.avatar_url, prof?.avatar, `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(supaUser.id)}`),
-      plan:            normalizePlanLabel(pick(meta.plan, prof?.plan, 'Free Tier (1 TB)')),
+      plan:            normalizePlanLabel(pick(meta.plan, prof?.plan, 'Free Tier (10 TB)')),
       theme:           pick(meta.theme, prof?.theme, 'dark'),
       pin:             resolvedPin,
       status:          prof?.status || 'active',
@@ -144,7 +149,7 @@ export function AuthProvider({ children }) {
       username: safeName,
       password: password || '',
       avatar: `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(safeName)}`,
-      plan: 'Free Tier (1 TB)',
+      plan: 'Free Tier (10 TB)',
       theme: 'dark',
       pin: null,
       isLocal: false
@@ -403,7 +408,7 @@ export function AuthProvider({ children }) {
             email: normalizedEmail,
             username: cleanUsername,
             avatar: `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(data.user.id)}`,
-            plan: 'Free Tier (1 TB)',
+            plan: 'Free Tier (10 TB)',
             theme: 'dark',
             pin: null,
             status: 'active',

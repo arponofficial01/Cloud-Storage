@@ -164,7 +164,7 @@ export function AiCopilotDrawer({ isOpen, onClose }) {
     try {
       const totalBytes = activeFiles.reduce((acc, f) => acc + (f.size || 0), 0);
       const formattedTotal = formatBytes(totalBytes);
-      const formattedQuota = formatBytes(storageStats?.quotaBytes || 1024 * 1024 * 1024 * 1024);
+      const formattedQuota = formatBytes(storageStats?.quotaBytes || 10 * 1024 * 1024 * 1024 * 1024);
 
       // Extract readable text from up to 4 relevant documents/code files in the vault (hydrates cloud-only matches on demand)
       const qLower = query.toLowerCase();
@@ -215,7 +215,7 @@ export function AiCopilotDrawer({ isOpen, onClose }) {
           trashCount: trashFiles.length,
           formattedTotal,
           formattedQuota,
-          planName: storageStats?.tier || 'Free Tier (1 TB)',
+          planName: storageStats?.tier || 'Free Tier (10 TB)',
           documentExcerpts: excerptList.join('\n\n')
         },
         messages
