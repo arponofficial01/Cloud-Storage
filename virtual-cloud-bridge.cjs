@@ -1160,41 +1160,150 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // INSTANT NON-BLOCKING PUT (Responds in <5ms so Windows Explorer NEVER freezes during paste/create!)
+  // STREAMING PUT (Instant <5ms for <=19 MB files; bounded-RAM rolling 19 MB multi-part streaming for multi-GB files!)
   if (method === 'PUT') {
-    const chunks = [];
-    req.on('data', c => chunks.push(c));
-    req.on('end', () => {
-      const buffer = Buffer.concat(chunks);
-      const baseName = resolved.leafName;
+    const baseName = resolved.leafName;
 
-      // Quietly accept Windows system junk files without polluting Cloud Vault
-      if (!baseName || isSystemJunkFile(baseName)) {
-        res.writeHead(201);
-        return res.end();
+    // Quietly accept Windows system junk files without polluting Cloud Vault
+    if (!baseName || isSystemJunkFile(baseName)) {
+      req.resume();
+      res.writeHead(201);
+      return res.end();
+    }
+
+    if (resolved.type === 'missing_parent') {
+      req.resume();
+      res.writeHead(409);
+      return res.end('Conflict: parent folder missing');
+    }
+
+    const ROLLING_CHUNK = 19 * 1024 * 1024;
+    const parentId = resolved.parentId || null;
+    const mimeType = inferMimeFromName(baseName);
+    const existingIdx = vaultState.files.findIndex(f => {
+      if (f.inTrash) return false;
+      const fId = f.folderId && f.folderId !== 'null' ? String(f.folderId) : null;
+      return fId === parentId && f.name.toLowerCase() === baseName.toLowerCase();
+    });
+    const isUpdate = existingIdx >= 0;
+    const fileId = isUpdate
+      ? vaultState.files[existingIdx].id
+      : `file-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    let chunks = [];
+    let pendingBytes = 0;
+    let totalBytes = 0;
+    let streamingMode = false;
+    const streamedParts = [];
+    let nextPartIdx = 0;
+    let streamError = null;
+    let activeFlushPromise = Promise.resolve();
+
+    req.on('data', (chunk) => {
+      chunks.push(chunk);
+      pendingBytes += chunk.length;
+      totalBytes += chunk.length;
+
+      if (pendingBytes >= ROLLING_CHUNK && BOT_TOKEN && CHAT_ID && !streamError) {
+        streamingMode = true;
+        req.pause();
+        activeFlushPromise = activeFlushPromise.then(async () => {
+          try {
+            while (pendingBytes >= ROLLING_CHUNK) {
+              const joined = Buffer.concat(chunks);
+              const slice = Buffer.from(joined.subarray(0, ROLLING_CHUNK));
+              const rem = joined.subarray(ROLLING_CHUNK);
+              chunks = rem.length > 0 ? [Buffer.from(rem)] : [];
+              pendingBytes = rem.length;
+
+              const partIdx = nextPartIdx++;
+              const partName = `${baseName}.part_${String(partIdx + 1).padStart(3, '0')}`;
+              const caption = `StorageBank Multi-Part Stream #${partIdx + 1}: ${baseName}`;
+              const tgRes = await uploadSingleChunkToTelegram(partName, slice, caption);
+              streamedParts.push({
+                partIndex: partIdx,
+                fileId: tgRes.fileId,
+                messageId: tgRes.messageId,
+                size: slice.length
+              });
+            }
+          } catch (err) {
+            streamError = err;
+          } finally {
+            req.resume();
+          }
+        });
       }
+    });
 
-      if (resolved.type === 'missing_parent') {
-        res.writeHead(409);
-        return res.end('Conflict: parent folder missing');
+    req.on('end', async () => {
+      await activeFlushPromise;
+      if (streamError) {
+        res.writeHead(500);
+        return res.end(streamError?.message || 'Streaming upload failed');
       }
 
       lastExplorerMutationAt = Date.now();
       const now = new Date().toISOString();
-      const parentId = resolved.parentId || null;
-      const mimeType = inferMimeFromName(baseName);
 
-      const existingIdx = vaultState.files.findIndex(f => {
-        if (f.inTrash) return false;
-        const fId = f.folderId && f.folderId !== 'null' ? String(f.folderId) : null;
-        return fId === parentId && f.name.toLowerCase() === baseName.toLowerCase();
-      });
+      if (streamingMode) {
+        try {
+          const remBuf = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+          chunks = [];
+          if (remBuf.length > 0) {
+            const partIdx = nextPartIdx++;
+            const partName = `${baseName}.part_${String(partIdx + 1).padStart(3, '0')}_of_${String(partIdx + 1).padStart(3, '0')}`;
+            const caption = `StorageBank Multi-Part Stream #${partIdx + 1} (Final): ${baseName}`;
+            const tgRes = await uploadSingleChunkToTelegram(partName, remBuf, caption);
+            streamedParts.push({
+              partIndex: partIdx,
+              fileId: tgRes.fileId,
+              messageId: tgRes.messageId,
+              size: remBuf.length
+            });
+          }
 
-      const isUpdate = existingIdx >= 0;
-      const fileId = isUpdate
-        ? vaultState.files[existingIdx].id
-        : `file-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const fileRecord = {
+            id: fileId,
+            name: baseName,
+            size: totalBytes,
+            type: mimeType,
+            folderId: parentId,
+            storageProvider: 'telegram',
+            telegramFileId: streamedParts[0]?.fileId || null,
+            telegramMessageId: streamedParts[0]?.messageId || null,
+            parts: streamedParts,
+            isChunked: true,
+            inTrash: false,
+            starred: false,
+            createdAt: isUpdate ? vaultState.files[existingIdx].createdAt : now,
+            updatedAt: now
+          };
 
+          if (isUpdate) {
+            vaultState.files[existingIdx] = { ...vaultState.files[existingIdx], ...fileRecord };
+          } else {
+            vaultState.files.unshift(fileRecord);
+          }
+
+          vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
+          updateMountedDrivesStorageSubtitle();
+
+          res.setHeader('ETag', `"${fileId}-${totalBytes}"`);
+          res.writeHead(isUpdate ? 204 : 201);
+          res.end();
+
+          pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...fileRecord } });
+          schedulePersistState();
+        } catch (err) {
+          res.writeHead(500);
+          res.end(err?.message || 'Final chunk upload failed');
+        }
+        return;
+      }
+
+      const buffer = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+      chunks = [];
       cacheBufferInRam(fileId.toLowerCase(), buffer);
 
       const fileRecord = {

@@ -965,16 +965,7 @@ export function StorageProvider({ children }) {
       totalBytes += f.size || f.blob?.size || 0;
     }
 
-    // Enforce plan storage quota before writing
-    const planQuota = getPlanQuota(user?.plan);
-    const activeUsedBytes = (filesRef.current || [])
-      .filter(f => !f.inTrash)
-      .reduce((acc, f) => acc + (f.size || 0), 0);
-    if (activeUsedBytes + totalBytes > planQuota.quotaBytes) {
-      addToast(`Storage quota exceeded for ${planQuota.displayName}. Upgrade your plan or free up space.`, 'error');
-      return;
-    }
-
+    const IDB_BLOB_LIMIT = 200 * 1024 * 1024;
     const addedRecords = [];
     let loadedBytes = 0;
 
@@ -1063,8 +1054,10 @@ export function StorageProvider({ children }) {
       // Optimistic UI state update in bulk
       setFiles(prev => [...batchRecords, ...prev]);
 
-      // Save chunk to IDB concurrently
-      await Promise.all(batchRecords.map(r => dbSaveFile(r)));
+      // Save chunk to IDB concurrently (skip storing raw blobs > 200 MB in IndexedDB to prevent browser QuotaExceededError)
+      await Promise.all(
+        batchRecords.map(r => dbSaveFile(r.size > IDB_BLOB_LIMIT ? { ...r, blob: null } : r))
+      );
 
       // Update progress bar state
       const currentFileName = chunk[chunk.length - 1]?.name || 'Uploading...';
@@ -1085,37 +1078,58 @@ export function StorageProvider({ children }) {
       await new Promise(r => setTimeout(r, 0));
     }
 
-    // Background cloud sync: upload binary to Telegram Cloud AND sync metadata + telegramFileId to Supabase for cross-device sync
-    const cloudSyncPromises = addedRecords.map((r) =>
+    // Background cloud sync: unlimited-GB chunked streaming to Telegram Cloud + Supabase metadata sync
+    const hasLargeCloudUploads = addedRecords.some(r => (r.size || 0) > 3.5 * 1024 * 1024);
+
+    const cloudSyncPromises = addedRecords.map((r, rIdx) =>
       trackCloudUpload(
         (async () => {
-          const syncedInitial = await syncFileToSupabase(r);
+          const isOversizeForIdb = (r.size || 0) > IDB_BLOB_LIMIT;
+          const recordForStorage = isOversizeForIdb ? { ...r, blob: null } : r;
+
+          const syncedInitial = await syncFileToSupabase(recordForStorage);
           if (syncedInitial) {
             r.syncedToCloud = true;
-            await dbSaveFile(r);
+            await dbSaveFile(isOversizeForIdb ? { ...r, blob: null, syncedToCloud: true } : r);
             setFiles(prev => prev.map(f => f.id === r.id ? { ...f, syncedToCloud: true } : f));
           }
           if (r.blob && isTelegramCloudEnabled()) {
-            const tgResult = await uploadFileToTelegram(r.name, r.blob);
+            const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
+              if (hasLargeCloudUploads && prog) {
+                const cloudProg = {
+                  active: true,
+                  fileName: `${r.name} (Chunk ${prog.chunk}/${prog.totalChunks})`,
+                  fileIndex: rIdx + 1,
+                  totalFiles,
+                  loadedBytes: Math.round((prog.percentage / 100) * (r.size || 0)),
+                  totalBytes: r.size || 0,
+                  percentage: prog.percentage
+                };
+                setUploadProgress(cloudProg);
+                if (onProgress) onProgress(cloudProg);
+              }
+            });
             if (tgResult && tgResult.fileId) {
               r.storageProvider = 'telegram';
               r.telegramFileId = tgResult.fileId;
               r.telegramMessageId = tgResult.messageId;
               r.parts = tgResult.parts || null;
               r.isChunked = tgResult.isChunked || false;
-              const syncedFinal = await syncFileToSupabase(r);
-              if (syncedFinal) r.syncedToCloud = true;
-              await dbSaveFile(r);
-              setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...r } : f));
+              const finalRecord = isOversizeForIdb ? { ...r, blob: null } : r;
+              const syncedFinal = await syncFileToSupabase(finalRecord);
+              if (syncedFinal) finalRecord.syncedToCloud = true;
+              await dbSaveFile(finalRecord);
+              setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...finalRecord } : f));
             }
           } else if (r.blob) {
             const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
             if (storagePath) {
               r.storagePath = storagePath;
-              const syncedFinal = await syncFileToSupabase(r);
-              if (syncedFinal) r.syncedToCloud = true;
-              await dbSaveFile(r);
-              setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...r } : f));
+              const finalRecord = isOversizeForIdb ? { ...r, blob: null } : r;
+              const syncedFinal = await syncFileToSupabase(finalRecord);
+              if (syncedFinal) finalRecord.syncedToCloud = true;
+              await dbSaveFile(finalRecord);
+              setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...finalRecord } : f));
             }
           }
         })(),
@@ -1123,14 +1137,20 @@ export function StorageProvider({ children }) {
       )
     );
 
-    addToast(`Saved ${addedRecords.length} file(s) locally — syncing to Cloud Vault...`, 'info');
+    if (!hasLargeCloudUploads) {
+      addToast(`Saved ${addedRecords.length} file(s) locally — syncing to Cloud Vault...`, 'info');
+      setTimeout(() => {
+        setUploadProgress(prev => ({ ...prev, active: false }));
+      }, 600);
+    } else {
+      addToast(`Streaming ${addedRecords.length} large file(s) to Cloud Vault...`, 'info');
+    }
     logActivity('UPLOAD', `Uploaded ${addedRecords.length} file(s)`, 'success');
 
-    setTimeout(() => {
-      setUploadProgress(prev => ({ ...prev, active: false }));
-    }, 600);
-
     Promise.all(cloudSyncPromises).then(() => {
+      if (hasLargeCloudUploads) {
+        setUploadProgress(prev => ({ ...prev, active: false }));
+      }
       addToast(`Synced ${addedRecords.length} file(s) to Cloud Vault!`, 'success');
     });
   };

@@ -1,4 +1,4 @@
-﻿# StorageBank - Windows "This PC > Devices and drives" Cloud Drive Mounter
+# StorageBank - Windows "This PC > Devices and drives" Cloud Drive Mounter
 # Integrates directly under "Devices and drives" alongside TeraBox with custom Name, Logo & Web Storage Quota
 
 $ErrorActionPreference = "SilentlyContinue"

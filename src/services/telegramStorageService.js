@@ -105,41 +105,55 @@ const fetchWithRetry = async (url, options = {}, retries = 3) => {
   return await fetch(url, options);
 };
 
-async function uploadSliceViaProxy(sliceBlob, sliceName, caption) {
+async function uploadSliceViaProxy(sliceBlob, sliceName, caption, maxRetries = 3) {
   const headers = {
     'Content-Type': 'application/octet-stream',
     'X-File-Name': encodeURIComponent(sliceName),
     'X-Caption': encodeURIComponent(caption || '')
   };
 
-  // 1. Production Vercel serverless proxy
-  try {
-    const res = await fetch('/api/telegram-upload', {
-      method: 'POST',
-      headers,
-      body: sliceBlob
-    });
-    if (res.ok) {
-      const ct = res.headers.get('content-type') || '';
-      if (ct.includes('application/json')) {
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    let waitMs = (attempt + 1) * 1500;
+
+    // 1. Production Vercel serverless proxy (or Vite dev proxy)
+    try {
+      const res = await fetch('/api/telegram-upload', {
+        method: 'POST',
+        headers,
+        body: sliceBlob
+      });
+      if (res.ok) {
+        const ct = res.headers.get('content-type') || '';
+        if (ct.includes('application/json')) {
+          const data = await res.json();
+          if (data?.ok && data?.fileId) return data;
+        }
+      } else if (res.status === 429) {
+        const errJson = await res.json().catch(() => ({}));
+        waitMs = (errJson.retryAfter || (attempt + 1) * 3) * 1000;
+      }
+    } catch {}
+
+    // 2. Local Cloud Drive Bridge upload proxy fallback
+    try {
+      const res = await fetch('http://127.0.0.1:8080/api/telegram-upload', {
+        method: 'POST',
+        headers,
+        body: sliceBlob
+      });
+      if (res.ok) {
         const data = await res.json();
         if (data?.ok && data?.fileId) return data;
+      } else if (res.status === 429) {
+        const errJson = await res.json().catch(() => ({}));
+        waitMs = (errJson.retryAfter || (attempt + 1) * 3) * 1000;
       }
-    }
-  } catch {}
+    } catch {}
 
-  // 2. Local Cloud Drive Bridge upload proxy
-  try {
-    const res = await fetch('http://127.0.0.1:8080/api/telegram-upload', {
-      method: 'POST',
-      headers,
-      body: sliceBlob
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data?.ok && data?.fileId) return data;
+    if (attempt < maxRetries - 1) {
+      await new Promise(r => setTimeout(r, waitMs));
     }
-  } catch {}
+  }
 
   return null;
 }
