@@ -506,7 +506,6 @@ function FolderCard({ folder, childCount, isSelected, isMenuOpen, setActiveMenuI
           const moveIds = data.itemIds.filter(id => id !== folder.id);
           if (moveIds.length > 0) {
             await moveItemsToFolder(moveIds, folder.id);
-            addToast(`Moved ${moveIds.length} item(s) into "${folder.name}"`, 'success');
           }
           return;
         }
@@ -896,6 +895,7 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
               <div style={{ position: 'relative', width: '100%', height: '100%' }}>
                 <video
                   src={thumbUrl}
+                  draggable={false}
                   muted
                   playsInline
                   preload="metadata"
@@ -937,6 +937,7 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
               <img
                 src={thumbUrl}
                 alt={file.name}
+                draggable={false}
                 className="vault-fade-in"
                 style={{
                   width: '100%',
@@ -1202,7 +1203,7 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
       >
         {file.category === 'video' && thumbUrl ? (
           <div style={{ position: 'relative', width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <video src={thumbUrl} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+            <video src={thumbUrl} draggable={false} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
             <div style={{
               position: 'absolute',
               width: '32px',
@@ -1221,6 +1222,7 @@ function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename,
             <img
               src={pdfThumbUrl}
               alt={file.name}
+              draggable={false}
               className="vault-fade-in"
               style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'top', display: 'block', background: '#ffffff' }}
             />

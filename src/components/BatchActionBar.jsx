@@ -5,7 +5,6 @@ import {
   X,
   RotateCcw,
   Star,
-  CheckSquare,
   Archive,
   FolderInput,
   Download,
@@ -62,32 +61,23 @@ export function BatchActionBar() {
     <div
       className="batch-action-bar"
       style={{
-        position: 'fixed',
-        left: '50%',
-        transform: 'translateX(-50%)',
-        background: 'var(--bg-modal)',
-        border: '1px solid var(--border-subtle)',
-        borderRadius: '8px',
-        padding: '6px 12px',
-        boxShadow: '0 12px 32px rgba(0, 0, 0, 0.45)',
         display: 'flex',
         alignItems: 'center',
-        gap: '8px',
-        zIndex: 2000,
+        gap: '4px',
         maxWidth: '92vw',
         flexWrap: 'nowrap'
       }}
     >
       {/* Selected Counter */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)', flexShrink: 0 }}>
-        <CheckSquare size={14} color="var(--accent-primary)" />
-        <span>{selectedItems.length} selected</span>
+      <div className="batch-count">
+        <span className="batch-count-badge">{selectedItems.length}</span>
+        <span className="desktop-only">selected</span>
       </div>
 
-      <div style={{ height: '16px', width: '1px', background: 'var(--border-subtle)', flexShrink: 0 }} />
+      <div className="vault-tool-divider" />
 
       {/* Action Buttons */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '5px', overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '2px', overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>
         {!isTrashView ? (
           <>
             {/* If exactly 1 file/folder selected */}
@@ -96,9 +86,8 @@ export function BatchActionBar() {
                 {!isSingleFolder && (
                   <>
                     <button
-                      className="btn btn-secondary"
+                      className="vault-tool-btn"
                       onClick={() => setActivePreview(singleFile)}
-                      style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px' }}
                       title="Preview file"
                     >
                       <Eye size={13} />
@@ -106,9 +95,8 @@ export function BatchActionBar() {
                     </button>
 
                     <button
-                      className="btn btn-secondary"
+                      className="vault-tool-btn"
                       onClick={handleDownloadSingle}
-                      style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px' }}
                       title="Download file"
                     >
                       <Download size={13} />
@@ -116,9 +104,8 @@ export function BatchActionBar() {
                     </button>
 
                     <button
-                      className="btn btn-secondary"
+                      className="vault-tool-btn"
                       onClick={() => setActiveShare(singleFile)}
-                      style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px' }}
                       title="Share link"
                     >
                       <Share2 size={13} />
@@ -129,12 +116,11 @@ export function BatchActionBar() {
 
                 {isSingleFolder && (
                   <button
-                    className="btn btn-secondary"
+                    className="vault-tool-btn"
                     onClick={() => {
                       navigateToFolder(singleFolder.id, singleFolder.name);
                       clearSelection();
                     }}
-                    style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px' }}
                     title="Open folder"
                   >
                     <Folder size={13} />
@@ -143,9 +129,9 @@ export function BatchActionBar() {
                 )}
 
                 <button
-                  className="btn btn-secondary"
+                  className="vault-tool-btn is-icon"
                   onClick={() => toggleStar(singleItem.id, isSingleFolder)}
-                  style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px', color: singleItem.starred ? '#f59e0b' : 'inherit' }}
+                  style={{ color: singleItem.starred ? '#f59e0b' : undefined }}
                   title={singleItem.starred ? 'Remove Star' : 'Add Star'}
                 >
                   <Star size={13} fill={singleItem.starred ? '#f59e0b' : 'none'} />
@@ -156,9 +142,8 @@ export function BatchActionBar() {
             {/* If multiple items selected */}
             {!isSingle && (
               <button
-                className="btn btn-secondary"
+                className="vault-tool-btn"
                 onClick={() => zipSelectedFiles()}
-                style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px' }}
                 title="Compress selected into .ZIP"
               >
                 <Archive size={13} />
@@ -168,9 +153,8 @@ export function BatchActionBar() {
 
             {/* Common: Move to folder */}
             <button
-              className="btn btn-secondary"
+              className="vault-tool-btn"
               onClick={() => setMoveModalTarget(selectedItems)}
-              style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px' }}
               title="Move items to another folder"
             >
               <FolderInput size={13} />
@@ -179,9 +163,8 @@ export function BatchActionBar() {
 
             {/* Common: Move to trash */}
             <button
-              className="btn btn-secondary"
+              className="vault-tool-btn is-danger"
               onClick={() => batchMoveToTrash()}
-              style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px', color: 'var(--accent-rose)' }}
               title="Move to trash"
             >
               <Trash2 size={13} />
@@ -193,9 +176,8 @@ export function BatchActionBar() {
           <>
             {isSingle && singleFile && (
               <button
-                className="btn btn-secondary"
+                className="vault-tool-btn"
                 onClick={() => setActivePreview(singleFile)}
-                style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px' }}
                 title="Preview file in Trash"
               >
                 <Eye size={13} />
@@ -205,12 +187,11 @@ export function BatchActionBar() {
 
             {isSingle && singleFolder && (
               <button
-                className="btn btn-secondary"
+                className="vault-tool-btn"
                 onClick={() => {
                   navigateToFolder(singleFolder.id, singleFolder.name, 'trash');
                   clearSelection();
                 }}
-                style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px' }}
                 title="Preview folder contents in Trash"
               >
                 <Folder size={13} />
@@ -219,9 +200,8 @@ export function BatchActionBar() {
             )}
 
             <button
-              className="btn btn-secondary"
+              className="vault-tool-btn"
               onClick={() => batchRestoreFromTrash()}
-              style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px' }}
               title="Restore to vault"
             >
               <RotateCcw size={13} />
@@ -229,7 +209,7 @@ export function BatchActionBar() {
             </button>
 
             <button
-              className="btn btn-danger"
+              className="vault-tool-btn is-danger"
               onClick={() =>
                 requestConfirm({
                   title: 'Delete Selected Items Permanently',
@@ -239,7 +219,6 @@ export function BatchActionBar() {
                   onConfirm: () => batchDeletePermanently()
                 })
               }
-              style={{ padding: '5px 9px', fontSize: '0.76rem', gap: '4px', borderRadius: '6px' }}
               title="Delete permanently"
             >
               <Trash2 size={13} />
@@ -248,12 +227,11 @@ export function BatchActionBar() {
           </>
         )}
 
-        <div style={{ height: '16px', width: '1px', background: 'var(--border-subtle)', flexShrink: 0 }} />
+        <div className="vault-tool-divider" />
 
         <button
-          className="btn btn-ghost btn-icon"
+          className="vault-tool-btn is-icon"
           onClick={clearSelection}
-          style={{ padding: '3px', height: '24px', width: '24px', borderRadius: '5px', flexShrink: 0 }}
           title="Clear Selection"
         >
           <X size={14} />

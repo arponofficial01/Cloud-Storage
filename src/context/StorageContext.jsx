@@ -2003,14 +2003,52 @@ export function StorageProvider({ children }) {
 
   // Move Selected Items to Target Folder
   const moveItemsToFolder = async (itemIds, targetFolderId) => {
-    const ids = Array.isArray(itemIds) ? itemIds : [itemIds];
+    const rawIds = Array.isArray(itemIds) ? itemIds : [itemIds];
+    const target = targetFolderId ?? null;
+    const targetKey = target !== null ? String(target) : null;
+    let blockedSelf = false;
+
+    const filteredIds = rawIds.filter((id) => {
+      if (targetKey !== null && String(id) === targetKey) {
+        blockedSelf = true;
+        return false;
+      }
+
+      const folderItem = foldersRef.current.find(fd => String(fd.id) === String(id));
+      if (folderItem) {
+        if (targetKey !== null && collectFolderSubtree([id], foldersRef.current, []).folderIds.has(targetKey)) {
+          blockedSelf = true;
+          return false;
+        }
+        const curParent = folderItem.parentId ?? null;
+        const curParentKey = curParent !== null && curParent !== '' && curParent !== 'null' ? String(curParent) : null;
+        if (curParentKey === targetKey) return false;
+        return true;
+      }
+
+      const fileItem = filesRef.current.find(f => String(f.id) === String(id));
+      if (fileItem) {
+        const curFolder = fileItem.folderId ?? null;
+        const curFolderKey = curFolder !== null && curFolder !== '' && curFolder !== 'null' ? String(curFolder) : null;
+        if (curFolderKey === targetKey) return false;
+        return true;
+      }
+
+      return false;
+    });
+
+    if (filteredIds.length === 0) {
+      addToast(blockedSelf ? "Can't move a folder into itself" : 'Already in this folder', 'info');
+      return;
+    }
+
     const now = new Date().toISOString();
-    const idSet = new Set(ids);
+    const idSet = new Set(filteredIds);
 
     const updatedFiles = [];
     filesRef.current = filesRef.current.map(f => {
       if (!idSet.has(f.id)) return f;
-      const u = { ...f, folderId: targetFolderId, updatedAt: now };
+      const u = { ...f, folderId: target, updatedAt: now };
       updatedFiles.push(u);
       return u;
     });
@@ -2018,21 +2056,24 @@ export function StorageProvider({ children }) {
     const updatedFolders = [];
     foldersRef.current = foldersRef.current.map(f => {
       if (!idSet.has(f.id)) return f;
-      const u = { ...f, parentId: targetFolderId, updatedAt: now };
+      const u = { ...f, parentId: target, updatedAt: now };
       updatedFolders.push(u);
       return u;
     });
 
-    setFiles(prev => prev.map(f => idSet.has(f.id) ? { ...f, folderId: targetFolderId, updatedAt: now } : f));
-    setFolders(prev => prev.map(f => idSet.has(f.id) ? { ...f, parentId: targetFolderId, updatedAt: now } : f));
+    setFiles(prev => prev.map(f => idSet.has(f.id) ? { ...f, folderId: target, updatedAt: now } : f));
+    setFolders(prev => prev.map(f => idSet.has(f.id) ? { ...f, parentId: target, updatedAt: now } : f));
 
     await Promise.all([
       ...updatedFiles.map(u => Promise.all([dbSaveFile(u), syncFileToSupabase(u)])),
       ...updatedFolders.map(u => Promise.all([dbSaveFolder(u), syncFolderToSupabase(u)]))
     ]);
 
+    const targetName = targetKey
+      ? (foldersRef.current.find(f => String(f.id) === targetKey)?.name || 'folder')
+      : 'My Vault';
     clearSelection();
-    addToast(`Moved ${ids.length} item(s) to folder!`, 'success');
+    addToast(`Moved ${filteredIds.length} item(s) to "${targetName}"`, 'success');
   };
 
   const displayedFolders = useMemo(() => {

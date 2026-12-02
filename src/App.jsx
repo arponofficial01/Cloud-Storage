@@ -19,6 +19,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
 import { MediaPlayerBar } from './components/MediaPlayerBar';
 import { BatchActionBar } from './components/BatchActionBar';
+import { GridContextMenu } from './components/GridContextMenu';
 import { VaultPasscodeModal } from './components/VaultPasscodeModal';
 import { AiCopilotDrawer } from './components/AiCopilotDrawer';
 
@@ -28,7 +29,7 @@ import { ConfirmDialogModal } from './components/ConfirmDialogModal';
 import { MobileBottomBar } from './components/MobileBottomBar';
 import { TransferDock } from './components/TransferDock';
 
-import { UploadCloud, Loader2 } from 'lucide-react';
+import { UploadCloud, Loader2, FolderInput } from 'lucide-react';
 
 // Lazy-loaded heavy modules and studios
 const ConverterStudioPage = lazy(() => import('./components/ConverterStudioPage').then(m => ({ default: m.ConverterStudioPage })));
@@ -67,10 +68,21 @@ function AppContent() {
   } = useStorage();
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
-  const [isWindowDragActive, setIsWindowDragActive] = useState(false);
+  const [windowDragKind, setWindowDragKind] = useState(null); // 'external' | 'internal' | null
+  const [gridMenu, setGridMenu] = useState(null);
   const [isAiCopilotOpen, setIsAiCopilotOpen] = useState(false);
 
   const globalAudioRef = React.useRef(null);
+
+  React.useEffect(() => {
+    const clearDrag = () => setWindowDragKind(null);
+    window.addEventListener('dragend', clearDrag, true);
+    window.addEventListener('drop', clearDrag, true);
+    return () => {
+      window.removeEventListener('dragend', clearDrag, true);
+      window.removeEventListener('drop', clearDrag, true);
+    };
+  }, []);
 
   // Global Desktop Keyboard Shortcuts (Ctrl+K, Ctrl+A, Delete, Escape)
   React.useEffect(() => {
@@ -159,24 +171,42 @@ function AppContent() {
     }
   }, [isMusicPlaying, currentMusicTrack?.url]);
 
-  // Drag and Drop anywhere on the window
+  // Drag and Drop anywhere on the window (distinguishes internal vault move vs external OS file upload)
   const handleWindowDragOver = (e) => {
     e.preventDefault();
-    setIsWindowDragActive(true);
+    const types = Array.from(e.dataTransfer?.types || []);
+    const internal = types.includes('application/json');
+    if (internal) {
+      e.dataTransfer.dropEffect = 'move';
+      if (windowDragKind !== 'internal') setWindowDragKind('internal');
+    } else if (types.includes('Files')) {
+      e.dataTransfer.dropEffect = 'copy';
+      if (windowDragKind !== 'external') setWindowDragKind('external');
+    }
   };
 
   const handleWindowDragLeave = (e) => {
     if (e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
-      setIsWindowDragActive(false);
+      setWindowDragKind(null);
     }
   };
 
   const handleWindowDrop = (e) => {
     e.preventDefault();
-    setIsWindowDragActive(false);
+    const kind = windowDragKind;
+    setWindowDragKind(null);
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (kind === 'internal' || types.includes('application/json')) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       uploadFiles(e.dataTransfer.files);
     }
+  };
+
+  const handleMainContextMenu = (e) => {
+    if (['converter', 'profile', 'admin'].includes(activeCategory)) return;
+    if (e.target.closest('input, textarea, select, [contenteditable="true"], .vault-item-menu, .modal-overlay')) return;
+    e.preventDefault();
+    setGridMenu({ x: e.clientX, y: e.clientY });
   };
 
   const renderMainContent = () => {
@@ -209,7 +239,7 @@ function AppContent() {
 
     return (
       <div
-        className="app-container"
+        className={`app-container${windowDragKind === 'internal' ? ' is-internal-drag' : ''}`}
         onDragOver={handleWindowDragOver}
         onDragLeave={handleWindowDragLeave}
         onDrop={handleWindowDrop}
@@ -217,8 +247,8 @@ function AppContent() {
         {/* Master PIN Passcode Lock Screen Modal */}
         <VaultPasscodeModal />
 
-      {/* Full Window Drop Overlay */}
-      {isWindowDragActive && (
+      {/* Full Window Drop Overlay (External OS File Uploads Only) */}
+      {windowDragKind === 'external' && (
         <div style={{
           position: 'fixed',
           top: 0,
@@ -242,6 +272,13 @@ function AppContent() {
           <p style={{ color: 'var(--text-secondary)', fontSize: '1.05rem', marginTop: '6px' }}>
             Your files will be encrypted and stored directly in your cloud vault
           </p>
+        </div>
+      )}
+
+      {windowDragKind === 'internal' && (
+        <div className="internal-drag-hint">
+          <FolderInput size={15} color="var(--accent-primary)" />
+          <span>Drop on a folder or path to move</span>
         </div>
       )}
 
@@ -293,12 +330,15 @@ function AppContent() {
         />
 
         {/* Scrollable Main Area */}
-        <main style={{
-          flex: 1,
-          padding: '24px',
-          overflowY: 'auto',
-          position: 'relative'
-        }}>
+        <main
+          onContextMenu={handleMainContextMenu}
+          style={{
+            flex: 1,
+            padding: '24px',
+            overflowY: 'auto',
+            position: 'relative'
+          }}
+        >
           <Suspense fallback={<div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '300px' }}><Loader2 size={32} color="var(--accent-primary)" style={{ animation: 'spin 1s linear infinite' }} /></div>}>
             {activeCategory === 'converter' ? (
               <ConverterStudioPage />
@@ -321,6 +361,7 @@ function AppContent() {
       <ActivityLogDrawer />
       <MediaPlayerBar />
       <BatchActionBar />
+      <GridContextMenu position={gridMenu} onClose={() => setGridMenu(null)} />
       <MobileBottomBar onOpenAiCopilot={() => setIsAiCopilotOpen(true)} />
       <AiCopilotDrawer isOpen={isAiCopilotOpen} onClose={() => setIsAiCopilotOpen(false)} />
 

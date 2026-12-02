@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useStorage } from '../context/StorageContext';
 import {
   ChevronRight,
@@ -23,6 +23,7 @@ export function Breadcrumbs() {
     folderPath,
     currentFolderId,
     navigateToFolder,
+    moveItemsToFolder,
     activeCategory,
     displayedFolders,
     displayedFiles,
@@ -37,7 +38,38 @@ export function Breadcrumbs() {
     setSortOrder
   } = useStorage();
 
+  const [dropCrumbKey, setDropCrumbKey] = useState(null);
   const totalItems = displayedFolders.length + displayedFiles.length;
+
+  const isVaultDrag = (e) => Array.from(e.dataTransfer?.types || []).includes('application/json');
+  const crumbDropProps = (key, targetId) => (
+    activeCategory === 'trash'
+      ? {}
+      : {
+          onDragOver: (e) => {
+            if (!isVaultDrag(e)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            if (dropCrumbKey !== key) setDropCrumbKey(key);
+          },
+          onDragLeave: () => setDropCrumbKey(prev => (prev === key ? null : prev)),
+          onDrop: async (e) => {
+            if (!isVaultDrag(e)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setDropCrumbKey(null);
+            try {
+              const data = JSON.parse(e.dataTransfer.getData('application/json') || '{}');
+              if (data.type === 'vault-items' && Array.isArray(data.itemIds)) {
+                await moveItemsToFolder(data.itemIds, targetId ?? null);
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+  );
 
   const categoryMeta = {
     all: null,
@@ -157,261 +189,228 @@ export function Breadcrumbs() {
           flexWrap: 'wrap'
         }}
       >
-      {/* Left Trail & Category Context */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flexWrap: 'wrap' }}>
-        {isInsideSubfolder && (
-          <button
-            className="btn btn-secondary"
-            onClick={() =>
-              navigateToFolder(
-                parentFolderItem ? parentFolderItem.id : null,
-                parentFolderItem ? parentFolderItem.name : 'My Vault',
-                activeCategory
-              )
-            }
-            style={{ padding: '5px 10px', borderRadius: '7px', fontSize: '0.78rem', fontWeight: 600, gap: '4px' }}
-            title="Go back one folder level"
-          >
-            <ArrowLeft size={13} />
-            <span>Back</span>
-          </button>
-        )}
-
-        {currentCategory ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <div
-              onClick={() => isInsideSubfolder && navigateToFolder(null, currentCategory.title, activeCategory)}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '10px',
-                cursor: isInsideSubfolder ? 'pointer' : 'default'
-              }}
+        {/* Left Trail & Category Context */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flexWrap: 'wrap' }}>
+          {isInsideSubfolder && (
+            <button
+              className={`btn btn-secondary crumb-drop-target ${dropCrumbKey === 'crumb-back' ? 'is-drop-over' : ''}`}
+              onClick={() =>
+                navigateToFolder(
+                  parentFolderItem ? parentFolderItem.id : null,
+                  parentFolderItem ? parentFolderItem.name : 'My Vault',
+                  activeCategory
+                )
+              }
+              style={{ padding: '5px 10px', borderRadius: '7px', fontSize: '0.78rem', fontWeight: 600, gap: '4px' }}
+              title="Go back one folder level"
+              {...crumbDropProps('crumb-back', parentFolderItem ? parentFolderItem.id : null)}
             >
-              <div style={{
-                width: '32px',
-                height: '32px',
-                borderRadius: '7px',
-                background: 'var(--bg-input)',
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0
-              }}>
-                {currentCategory.icon}
-              </div>
-              <div>
-                <div style={{ fontSize: '0.96rem', fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.2 }}>
-                  {currentCategory.title}
+              <ArrowLeft size={13} />
+              <span>Back</span>
+            </button>
+          )}
+
+          {currentCategory ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <div
+                onClick={() => isInsideSubfolder && navigateToFolder(null, currentCategory.title, activeCategory)}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  cursor: isInsideSubfolder ? 'pointer' : 'default'
+                }}
+              >
+                <div style={{
+                  width: '32px',
+                  height: '32px',
+                  borderRadius: '7px',
+                  background: 'var(--bg-input)',
+                  border: '1px solid var(--border-subtle)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0
+                }}>
+                  {currentCategory.icon}
                 </div>
-                <div className="breadcrumbs-subtitle" style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                  {currentCategory.subtitle}
+                <div>
+                  <div style={{ fontSize: '0.96rem', fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.2 }}>
+                    {currentCategory.title}
+                  </div>
+                  <div className="breadcrumbs-subtitle" style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                    {currentCategory.subtitle}
+                  </div>
                 </div>
               </div>
+
+              {/* If inside a folder while in a Category or Trash view, show the exact folder trail */}
+              {isInsideSubfolder && (folderPath || []).length > 1 && (
+                <nav style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap', marginLeft: '4px' }}>
+                  {(folderPath || []).slice(1).map((item, idx, arr) => {
+                    const isLast = idx === arr.length - 1;
+                    const key = `crumb-${item.id ?? 'root'}`;
+                    return (
+                      <React.Fragment key={item.id || idx}>
+                        <ChevronRight size={13} color="var(--text-muted)" />
+                        <button
+                          className={`crumb-drop-target ${dropCrumbKey === key ? 'is-drop-over' : ''}`}
+                          onClick={() => navigateToFolder(item.id, item.name, activeCategory)}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            background: isLast ? 'var(--bg-surface)' : 'transparent',
+                            border: isLast ? '1px solid var(--border-subtle)' : 'none',
+                            padding: '4px 9px',
+                            borderRadius: '6px',
+                            color: isLast ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            fontWeight: isLast ? 600 : 500,
+                            fontSize: '0.82rem',
+                            cursor: 'pointer'
+                          }}
+                          {...crumbDropProps(key, item.id ?? null)}
+                        >
+                          <Folder size={13} color="var(--accent-primary)" />
+                          <span>{item.name}</span>
+                        </button>
+                      </React.Fragment>
+                    );
+                  })}
+                </nav>
+              )}
             </div>
+          ) : (
+            <nav style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+              {(folderPath || []).map((item, index) => {
+                const isLast = index === (folderPath || []).length - 1;
+                const key = `crumb-${item.id ?? 'root'}`;
+                return (
+                  <React.Fragment key={index}>
+                    {index > 0 && <ChevronRight size={13} color="var(--text-muted)" />}
+                    <button
+                      className={`crumb-drop-target ${dropCrumbKey === key ? 'is-drop-over' : ''}`}
+                      onClick={() => navigateToFolder(item.id, item.name, 'all')}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        background: isLast ? 'var(--bg-surface)' : 'transparent',
+                        border: isLast ? '1px solid var(--border-subtle)' : 'none',
+                        padding: '4px 8px',
+                        borderRadius: '6px',
+                        color: isLast ? 'var(--text-primary)' : 'var(--text-secondary)',
+                        fontWeight: isLast ? 600 : 500,
+                        fontSize: '0.84rem',
+                        cursor: 'pointer',
+                        transition: 'all 0.15s ease'
+                      }}
+                      {...crumbDropProps(key, item.id ?? null)}
+                    >
+                      {index === 0 ? <Home size={13} color="var(--text-muted)" /> : <Folder size={13} color="var(--accent-primary)" />}
+                      <span>{item.name}</span>
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </nav>
+          )}
+        </div>
 
-            {/* If inside a folder while in a Category or Trash view, show the exact folder trail */}
-            {isInsideSubfolder && (folderPath || []).length > 1 && (
-              <nav style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap', marginLeft: '4px' }}>
-                {(folderPath || []).slice(1).map((item, idx, arr) => {
-                  const isLast = idx === arr.length - 1;
-                  return (
-                    <React.Fragment key={item.id || idx}>
-                      <ChevronRight size={13} color="var(--text-muted)" />
-                      <button
-                        onClick={() => navigateToFolder(item.id, item.name, activeCategory)}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          background: isLast ? 'var(--bg-surface)' : 'transparent',
-                          border: isLast ? '1px solid var(--border-subtle)' : 'none',
-                          padding: '4px 9px',
-                          borderRadius: '6px',
-                          color: isLast ? 'var(--text-primary)' : 'var(--text-secondary)',
-                          fontWeight: isLast ? 600 : 500,
-                          fontSize: '0.82rem',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        <Folder size={13} color="var(--accent-primary)" />
-                        <span>{item.name}</span>
-                      </button>
-                    </React.Fragment>
-                  );
-                })}
-              </nav>
-            )}
-          </div>
-        ) : (
-          <nav style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-            {(folderPath || []).map((item, index) => {
-              const isLast = index === (folderPath || []).length - 1;
-              return (
-                <React.Fragment key={index}>
-                  {index > 0 && <ChevronRight size={13} color="var(--text-muted)" />}
+        {/* Right Controls: Quick Sort, New Folder/File, Empty Trash, Select All & Counter */}
+        <div className="breadcrumbs-actions" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
+          {totalItems > 0 && (
+            <div className="vault-toolbar desktop-only">
+              {[
+                { key: 'name', label: 'Name' },
+                { key: 'date', label: 'Newest' },
+                { key: 'size', label: 'Size' }
+              ].map(s => {
+                const active = sortBy === s.key;
+                return (
                   <button
-                    onClick={() => navigateToFolder(item.id, item.name, 'all')}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      background: isLast ? 'var(--bg-surface)' : 'transparent',
-                      border: isLast ? '1px solid var(--border-subtle)' : 'none',
-                      padding: '4px 8px',
-                      borderRadius: '6px',
-                      color: isLast ? 'var(--text-primary)' : 'var(--text-secondary)',
-                      fontWeight: isLast ? 600 : 500,
-                      fontSize: '0.84rem',
-                      cursor: 'pointer',
-                      transition: 'all 0.15s ease'
+                    key={s.key}
+                    type="button"
+                    className={`vault-tool-btn ${active ? 'is-active' : ''}`}
+                    onClick={() => {
+                      if (active) {
+                        setSortOrder(prev => prev === 'asc' ? 'desc' : 'asc');
+                      } else {
+                        setSortBy(s.key);
+                        setSortOrder(s.key === 'name' ? 'asc' : 'desc');
+                      }
                     }}
+                    title={`Sort by ${s.label}`}
                   >
-                    {index === 0 ? <Home size={13} color="var(--text-muted)" /> : <Folder size={13} color="var(--accent-primary)" />}
-                    <span>{item.name}</span>
+                    {s.label}{active ? (sortOrder === 'asc' ? ' ↑' : ' ↓') : ''}
                   </button>
-                </React.Fragment>
-              );
-            })}
-          </nav>
-        )}
-      </div>
+                );
+              })}
+            </div>
+          )}
 
-      {/* Right Controls: Quick Sort, New Folder/File, Empty Trash, Select All & Counter */}
-      <div className="breadcrumbs-actions" style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0, flexWrap: 'wrap' }}>
-        {totalItems > 0 && (
-          <div
-            className="desktop-only"
-            style={{
-              alignItems: 'center',
-              gap: '2px',
-              background: 'var(--bg-input)',
-              padding: '2px',
-              borderRadius: '6px',
-              border: '1px solid var(--border-subtle)'
-            }}
-          >
-            {[
-              { key: 'name', label: 'Name' },
-              { key: 'date', label: 'Newest' },
-              { key: 'size', label: 'Size' }
-            ].map(s => {
-              const active = sortBy === s.key;
-              return (
+          {((activeCategory !== 'trash' && activeCategory !== 'starred') || totalItems > 0) && (
+            <div className="vault-toolbar">
+              {activeCategory !== 'trash' && activeCategory !== 'starred' && (
+                <>
+                  <button
+                    type="button"
+                    className="vault-tool-btn desktop-only"
+                    onClick={() => setIsNewFolderOpen('folder')}
+                    title="Create a new folder"
+                  >
+                    <FolderPlus size={13} />
+                    <span>New Folder</span>
+                  </button>
+                  <div className="vault-tool-divider desktop-only" />
+                  <button
+                    type="button"
+                    className="vault-tool-btn desktop-only"
+                    onClick={() => setIsNewFolderOpen('file')}
+                    title="Create a new document"
+                  >
+                    <FilePlus size={13} />
+                    <span>New Document</span>
+                  </button>
+                </>
+              )}
+
+              {activeCategory === 'trash' && totalItems > 0 && (
                 <button
-                  key={s.key}
                   type="button"
-                  onClick={() => {
-                    if (active) {
-                      setSortOrder(prev => prev === 'asc' ? 'desc' : 'asc');
-                    } else {
-                      setSortBy(s.key);
-                      setSortOrder(s.key === 'name' ? 'asc' : 'desc');
-                    }
-                  }}
-                  style={{
-                    padding: '3px 8px',
-                    fontSize: '0.7rem',
-                    fontWeight: active ? 600 : 500,
-                    borderRadius: '4px',
-                    border: 'none',
-                    background: active ? 'var(--bg-surface-hover)' : 'transparent',
-                    color: active ? 'var(--text-primary)' : 'var(--text-muted)',
-                    cursor: 'pointer'
-                  }}
-                  title={`Sort by ${s.label}`}
+                  className="vault-tool-btn is-danger"
+                  onClick={handleEmptyTrash}
                 >
-                  {s.label}{active ? (sortOrder === 'asc' ? ' ↑' : ' ↓') : ''}
+                  <Trash2 size={13} />
+                  <span>Empty Trash</span>
                 </button>
-              );
-            })}
+              )}
+
+              {totalItems > 0 && (
+                <>
+                  {(activeCategory !== 'trash' && activeCategory !== 'starred' ? (
+                    <div className="vault-tool-divider desktop-only" />
+                  ) : activeCategory === 'trash' ? (
+                    <div className="vault-tool-divider" />
+                  ) : null)}
+                  <button
+                    type="button"
+                    className={`vault-tool-btn ${selectedItems.length > 0 ? 'is-accent' : ''}`}
+                    onClick={selectAllDisplayedItems}
+                  >
+                    <CheckSquare size={13} />
+                    <span>{selectedItems.length >= totalItems && totalItems > 0 ? 'Deselect All' : `Select All (${totalItems})`}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
+          <div className="vault-count-chip">
+            <span>{totalItems} item{totalItems !== 1 ? 's' : ''}</span>
           </div>
-        )}
-
-        {activeCategory !== 'trash' && activeCategory !== 'starred' && (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary desktop-only"
-              onClick={() => setIsNewFolderOpen('folder')}
-              style={{
-                padding: '5px 10px',
-                fontSize: '0.75rem',
-                fontWeight: 500,
-                borderRadius: '6px',
-                gap: '5px',
-                color: 'var(--text-secondary)'
-              }}
-              title="Create a new folder"
-            >
-              <FolderPlus size={13} />
-              <span>New Folder</span>
-            </button>
-
-            <button
-              type="button"
-              className="btn btn-secondary desktop-only"
-              onClick={() => setIsNewFolderOpen('file')}
-              style={{
-                padding: '5px 10px',
-                fontSize: '0.75rem',
-                fontWeight: 500,
-                borderRadius: '6px',
-                gap: '5px',
-                color: 'var(--text-secondary)'
-              }}
-              title="Create a new document"
-            >
-              <FilePlus size={13} />
-              <span>New Document</span>
-            </button>
-          </>
-        )}
-
-        {activeCategory === 'trash' && totalItems > 0 && (
-          <button
-            className="btn btn-danger"
-            onClick={handleEmptyTrash}
-            style={{ padding: '4px 10px', fontSize: '0.76rem', borderRadius: '6px', gap: '5px' }}
-          >
-            <Trash2 size={13} />
-            <span>Empty Trash</span>
-          </button>
-        )}
-
-        {totalItems > 0 && (
-          <button
-            className="btn btn-secondary"
-            onClick={selectAllDisplayedItems}
-            style={{
-              padding: '4px 10px',
-              borderRadius: '6px',
-              fontSize: '0.75rem',
-              fontWeight: 500,
-              gap: '6px',
-              border: selectedItems.length > 0 ? '1px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
-              color: selectedItems.length > 0 ? 'var(--accent-primary)' : 'var(--text-secondary)'
-            }}
-          >
-            <CheckSquare size={13} />
-            <span>{selectedItems.length >= totalItems && totalItems > 0 ? 'Deselect All' : `Select All (${totalItems})`}</span>
-          </button>
-        )}
-
-        <div style={{
-          fontSize: '0.74rem',
-          color: 'var(--text-muted)',
-          fontVariantNumeric: 'tabular-nums',
-          background: 'var(--bg-input)',
-          padding: '3px 8px',
-          borderRadius: '5px',
-          border: '1px solid var(--border-subtle)'
-        }}>
-          <span>{totalItems} item{totalItems !== 1 ? 's' : ''}</span>
         </div>
       </div>
-    </div>
     </>
   );
 }

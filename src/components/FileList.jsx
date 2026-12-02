@@ -84,7 +84,6 @@ export function FileList() {
           const moveIds = data.itemIds.filter(id => id !== folder.id);
           if (moveIds.length > 0) {
             await moveItemsToFolder(moveIds, folder.id);
-            addToast(`Moved ${moveIds.length} item(s) to "${folder.name}"`, 'success');
           }
           return;
         }
