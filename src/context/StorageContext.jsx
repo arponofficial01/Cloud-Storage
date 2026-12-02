@@ -91,6 +91,7 @@ export function StorageProvider({ children }) {
   const [folders, setFolders] = useState([]);
   const [activityLogs, setActivityLogs] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [initialSyncDone, setInitialSyncDone] = useState(false);
 
   // Refs for steady non-racy bridge syncing & cross-device permanent deletion tombstones
   const filesRef = React.useRef(files);
@@ -818,6 +819,7 @@ export function StorageProvider({ children }) {
       console.error('[Vault] Failed to load:', err);
     } finally {
       setLoading(false);
+      setInitialSyncDone(true);
     }
   };
 
@@ -842,8 +844,11 @@ export function StorageProvider({ children }) {
       mountedDrivesRef.current = [];
       setMountedDrives([]);
       setLoading(false);
+      setInitialSyncDone(false);
       return;
     }
+
+    setInitialSyncDone(false);
 
     try {
       const scopedDrivesRaw = localStorage.getItem(`storagebank_mounted_drives_${user.id}`);
@@ -2921,6 +2926,7 @@ export function StorageProvider({ children }) {
       folders,
       activityLogs,
       loading,
+      initialSyncDone,
       activeCategory,
       setActiveCategory,
       currentFolderId,

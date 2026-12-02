@@ -30,7 +30,8 @@ import { ZipExtractModal } from './components/ZipExtractModal';
 import { MobileBottomBar } from './components/MobileBottomBar';
 import { TransferDock } from './components/TransferDock';
 
-import { UploadCloud, Loader2, FolderInput } from 'lucide-react';
+import { UploadCloud, Loader2, FolderInput, HardDrive } from 'lucide-react';
+import { getCachedThumbUrlAsync } from './utils/thumbnailCache';
 
 // Lazy-loaded heavy modules and studios
 const ConverterStudioPage = lazy(() => import('./components/ConverterStudioPage').then(m => ({ default: m.ConverterStudioPage })));
@@ -65,15 +66,137 @@ function AppContent() {
     batchMoveToTrash,
     batchDeletePermanently,
     setIsCommandPaletteOpen,
-    activePreview
+    activePreview,
+    initialSyncDone,
+    displayedFiles,
+    files
   } = useStorage();
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [windowDragKind, setWindowDragKind] = useState(null); // 'external' | 'internal' | null
   const [gridMenu, setGridMenu] = useState(null);
   const [isAiCopilotOpen, setIsAiCopilotOpen] = useState(false);
+  const [bootState, setBootState] = useState({
+    phase: 'syncing',
+    progress: 18,
+    label: 'Syncing your cloud vault...'
+  });
 
   const globalAudioRef = React.useRef(null);
+  const bootStartedAtRef = React.useRef(Date.now());
+  const bootSettledRef = React.useRef(false);
+  const displayedFilesRef = React.useRef(displayedFiles);
+  displayedFilesRef.current = displayedFiles;
+
+  // Hard ceiling (max 2.2s) for initial vault boot overlay per signed-in session
+  React.useEffect(() => {
+    if (!user?.id || shareId) {
+      bootSettledRef.current = false;
+      setBootState({ phase: 'syncing', progress: 18, label: 'Syncing your cloud vault...' });
+      return undefined;
+    }
+
+    bootSettledRef.current = false;
+    bootStartedAtRef.current = Date.now();
+    setBootState({ phase: 'syncing', progress: 24, label: 'Syncing your cloud vault...' });
+
+    let fadeTimer = null;
+    const hardCapTimer = setTimeout(() => {
+      if (bootSettledRef.current) return;
+      bootSettledRef.current = true;
+      setBootState({ phase: 'fading', progress: 100, label: 'Vault ready' });
+      fadeTimer = setTimeout(() => {
+        setBootState(prev => ({ ...prev, phase: 'done', progress: 100 }));
+      }, 220);
+    }, 2200);
+
+    return () => {
+      clearTimeout(hardCapTimer);
+      clearTimeout(fadeTimer);
+    };
+  }, [user?.id, shareId]);
+
+  // Pre-warm first screen of image previews cleanly once initial cloud sync resolves
+  React.useEffect(() => {
+    if (!user?.id || shareId || !initialSyncDone || bootSettledRef.current) return undefined;
+
+    let settleTimer = null;
+    let capTimer = null;
+    let fadeTimer = null;
+    let cancelled = false;
+
+    const finishBoot = () => {
+      if (cancelled || bootSettledRef.current) return;
+      bootSettledRef.current = true;
+      setBootState({ phase: 'fading', progress: 100, label: 'Vault ready' });
+      fadeTimer = setTimeout(() => {
+        setBootState(prev => ({ ...prev, phase: 'done', progress: 100 }));
+      }, 220);
+    };
+
+    const isProdOrigin =
+      typeof window !== 'undefined' &&
+      !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+    const firstScreenImages = (displayedFilesRef.current || [])
+      .filter(f => f?.category === 'image')
+      .slice(0, 18);
+
+    if (firstScreenImages.length === 0) {
+      setBootState({ phase: 'warming', progress: 100, label: 'Vault ready' });
+      settleTimer = setTimeout(finishBoot, 220);
+      return () => {
+        cancelled = true;
+        clearTimeout(settleTimer);
+        clearTimeout(fadeTimer);
+      };
+    }
+
+    const target = firstScreenImages.length;
+    const warmStartedAt = Date.now();
+    let doneCount = 0;
+
+    setBootState({
+      phase: 'warming',
+      progress: 48,
+      label: `Loading previews (0/${target})...`
+    });
+
+    const onOneDone = () => {
+      if (cancelled || bootSettledRef.current) return;
+      doneCount += 1;
+      const pct = Math.min(99, 48 + Math.round((doneCount / target) * 52));
+      setBootState({
+        phase: 'warming',
+        progress: pct,
+        label: `Loading previews (${doneCount}/${target})...`
+      });
+      const elapsedWarm = Date.now() - warmStartedAt;
+      if (doneCount >= target || (elapsedWarm >= 450 && doneCount >= Math.ceil(target * 0.85))) {
+        finishBoot();
+      }
+    };
+
+    const warmCapMs = Math.max(250, Math.min(1350, 2200 - (Date.now() - bootStartedAtRef.current)));
+    capTimer = setTimeout(finishBoot, warmCapMs);
+
+    for (const f of firstScreenImages) {
+      if (isProdOrigin && !f.isChunked && f.telegramFileId && !(f.blob instanceof Blob)) {
+        const img = new Image();
+        img.onload = onOneDone;
+        img.onerror = onOneDone;
+        img.src = `/api/telegram-file?fileId=${encodeURIComponent(f.telegramFileId)}&thumb=1&w=380`;
+      } else {
+        getCachedThumbUrlAsync(f).then(onOneDone, onOneDone);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      clearTimeout(settleTimer);
+      clearTimeout(capTimer);
+      clearTimeout(fadeTimer);
+    };
+  }, [initialSyncDone, user?.id, shareId]);
 
   React.useEffect(() => {
     const clearDrag = () => setWindowDragKind(null);
@@ -383,6 +506,32 @@ function AppContent() {
       <ZipExtractModal />
       <TransferDock />
       <ToastContainer />
+
+      {/* Fast Vault Boot Preloader Overlay — mounts workspace underneath for instant reveal */}
+      {bootState.phase !== 'done' && (
+        <div
+          className={`vault-boot-overlay${bootState.phase === 'fading' ? ' is-fading' : ''}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="vault-boot-card">
+            <div className="vault-boot-emblem">
+              <HardDrive size={26} color="#ffffff" />
+            </div>
+            <div className="vault-boot-title">StorageBank Vault</div>
+            <div className="vault-boot-sub">
+              {bootState.label}
+              {files.length > 0 ? ` • ${files.length} items indexed` : ''}
+            </div>
+            <div className="vault-boot-bar-track">
+              <div
+                className="vault-boot-bar-fill"
+                style={{ width: `${Math.max(8, Math.min(100, bootState.progress))}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
     );
   };
