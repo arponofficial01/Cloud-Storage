@@ -50,6 +50,10 @@ import {
   parseZipArchiveBlob,
   extractZipArchiveEntries
 } from '../utils/documentParser';
+import {
+  generateAndCacheThumb,
+  clearThumbCacheForFile
+} from '../utils/thumbnailCache';
 
 const StorageContext = createContext(null);
 const IDB_BLOB_LIMIT = 50 * 1024 * 1024;
@@ -93,6 +97,7 @@ export function StorageProvider({ children }) {
   const foldersRef = React.useRef(folders);
   const recentlyDeletedIdsRef = React.useRef(new Set());
   const inFlightBlobFetchesRef = React.useRef(new Map());
+  const inFlightCardFetchesRef = React.useRef(new Map());
   const pendingCloudUploadsRef = React.useRef(0);
   const beforeUnloadHandlerRef = React.useRef(null);
   const bridgeProbeFailedCountRef = React.useRef(0);
@@ -1723,6 +1728,13 @@ export function StorageProvider({ children }) {
         batchRecords.map(r => (r.size > IDB_BLOB_LIMIT ? { ...r, blob: null } : r))
       );
 
+      // Fire-and-forget persistent thumbnail warming for newly uploaded images
+      for (const rec of batchRecords) {
+        if (rec.category === 'image' && rec.blob instanceof Blob) {
+          generateAndCacheThumb(rec, rec.blob).catch(() => {});
+        }
+      }
+
       // Update progress bar state
       const currentFileName = chunk[chunk.length - 1]?.name || 'Uploading...';
       const percentage = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 100;
@@ -1865,17 +1877,76 @@ export function StorageProvider({ children }) {
     }
   }, []);
 
-  // Concurrency-capped background hydration for grid cards (max 3 concurrent) so opening files stays instant
-  const ensureCardBlob = useCallback((file) => {
+  const fetchCardBlobLightweight = useCallback(async (file) => {
+    if (!file) return null;
+    const correctMime = inferMimeType(file.name, file.type);
+    if (file.blob instanceof Blob) {
+      if (!file.blob.type || file.blob.type === 'application/octet-stream') {
+        return new Blob([file.blob], { type: correctMime });
+      }
+      return file.blob;
+    }
+
+    if (file.id && inFlightCardFetchesRef.current.has(file.id)) {
+      return await inFlightCardFetchesRef.current.get(file.id);
+    }
+
+    const fetchPromise = (async () => {
+      if (bridgeConnectedRef.current && file.id) {
+        try {
+          const qs = file.telegramFileId
+            ? `id=${encodeURIComponent(file.id)}&tgFileId=${encodeURIComponent(file.telegramFileId)}`
+            : `id=${encodeURIComponent(file.id)}`;
+          const cacheRes = await fetch(`http://127.0.0.1:8080/api/cached-file?${qs}`);
+          if (cacheRes.ok) {
+            const arrBuf = await cacheRes.arrayBuffer();
+            if (arrBuf.byteLength > 0) return new Blob([arrBuf], { type: correctMime });
+          }
+        } catch {}
+      }
+
+      if (file.storageProvider === 'telegram' || file.telegramFileId || file.parts) {
+        try {
+          const tgBlob = await downloadTelegramFileBlob(file);
+          if (tgBlob) return new Blob([tgBlob], { type: correctMime });
+        } catch {}
+      }
+      if (file.storagePath) {
+        try {
+          const downloadedBlob = await downloadFileBlobFromSupabase(file.storagePath);
+          if (downloadedBlob) return new Blob([downloadedBlob], { type: correctMime });
+        } catch {}
+      }
+      return null;
+    })();
+
+    if (file.id) {
+      inFlightCardFetchesRef.current.set(file.id, fetchPromise);
+    }
+    try {
+      return await fetchPromise;
+    } finally {
+      if (file.id) {
+        inFlightCardFetchesRef.current.delete(file.id);
+      }
+    }
+  }, []);
+
+  // LIFO visible-first concurrency-capped (max 6) lightweight card hydration — never mutates files state or IDB
+  const ensureCardBlob = useCallback((file, isCancelled = null) => {
     if (!file) return Promise.resolve(null);
-    if (file.blob instanceof Blob) return ensureFileBlob(file);
+    if (file.blob instanceof Blob) return fetchCardBlobLightweight(file);
 
     return new Promise((resolve) => {
       const pump = () => {
-        while (activeCardBlobFetchesRef.current < 3 && cardBlobQueueRef.current.length > 0) {
-          const item = cardBlobQueueRef.current.shift();
+        while (activeCardBlobFetchesRef.current < 6 && cardBlobQueueRef.current.length > 0) {
+          const item = cardBlobQueueRef.current.pop();
+          if (typeof item.isCancelled === 'function' && item.isCancelled()) {
+            item.resolve(null);
+            continue;
+          }
           activeCardBlobFetchesRef.current += 1;
-          ensureFileBlob(item.file)
+          fetchCardBlobLightweight(item.file)
             .then(item.resolve)
             .catch(() => item.resolve(null))
             .finally(() => {
@@ -1885,10 +1956,10 @@ export function StorageProvider({ children }) {
         }
       };
 
-      cardBlobQueueRef.current.push({ file, resolve });
+      cardBlobQueueRef.current.push({ file, isCancelled, resolve });
       pump();
     });
-  }, [ensureFileBlob]);
+  }, [fetchCardBlobLightweight]);
 
   /**
    * Unified download trigger for any file (in-memory, Supabase, or chunked Telegram)
@@ -2024,6 +2095,7 @@ export function StorageProvider({ children }) {
     if (!existing) return undefined;
 
     const now = new Date().toISOString();
+    clearThumbCacheForFile(existing).catch(() => {});
     const updated = { ...existing, ...extraMeta, blob: newBlob, size: newBlob?.size ?? existing.size, updatedAt: now };
     filesRef.current = filesRef.current.map(f => f.id === originalId ? updated : f);
     setFiles(prev => prev.map(f => f.id === originalId ? updated : f));

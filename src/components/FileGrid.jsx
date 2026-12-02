@@ -11,6 +11,11 @@ import {
   parsePptxBlob,
   parseZipArchiveBlob
 } from '../utils/documentParser';
+import {
+  getCachedThumbUrlSync,
+  getCachedThumbUrlAsync,
+  generateAndCacheThumb
+} from '../utils/thumbnailCache';
 
 const MediaEditorModal = lazy(() => import('./MediaEditorModal').then(m => ({ default: m.MediaEditorModal })));
 const DocumentEditorModal = lazy(() => import('./DocumentEditorModal').then(m => ({ default: m.DocumentEditorModal })));
@@ -116,7 +121,7 @@ export function FileGrid() {
           setVisibleCount(prev => prev + 48);
         }
       },
-      { rootMargin: '300px' }
+      { rootMargin: '500px' }
     );
     obs.observe(el);
     return () => obs.disconnect();
@@ -762,11 +767,12 @@ function FileGridCard({
   onEnsureCardBlob,
   getDragIds
 }) {
-  const [thumbUrl, setThumbUrl] = useState(null);
+  const [thumbUrl, setThumbUrl] = useState(() => getCachedThumbUrlSync(file));
   const [isHydratingThumb, setIsHydratingThumb] = useState(false);
   const [docSnippet, setDocSnippet] = useState(null);
   const [isInView, setIsInView] = useState(false);
   const cardRef = React.useRef(null);
+  const isInViewRef = React.useRef(false);
 
   const ext = file.name?.split('.').pop()?.toLowerCase() || '';
   const fileStyle = getFileColorStyle(file);
@@ -790,53 +796,96 @@ function FileGridCard({
   useEffect(() => {
     const el = cardRef.current;
     if (!el || typeof IntersectionObserver === 'undefined') {
+      isInViewRef.current = true;
       setIsInView(true);
       return;
     }
     const obs = new IntersectionObserver(
       (entries) => {
-        if (entries.some(e => e.isIntersecting)) {
-          setIsInView(true);
-          obs.disconnect();
-        }
+        const visible = entries.some(e => e.isIntersecting);
+        isInViewRef.current = visible;
+        setIsInView(visible);
       },
-      { rootMargin: '200px' }
+      { rootMargin: '300px' }
     );
     obs.observe(el);
-    return () => obs.disconnect();
+    return () => {
+      isInViewRef.current = false;
+      obs.disconnect();
+    };
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    let url = null;
+    let fallbackObjUrl = null;
     const currentFile = fileRef.current;
-    if ((currentFile.category === 'image' || currentFile.category === 'video') && isInView) {
-      const thumbHydrateLimit = currentFile.category === 'video' ? 8 * 1024 * 1024 : 5 * 1024 * 1024;
-      if (currentFile.blob instanceof Blob) {
-        url = URL.createObjectURL(currentFile.blob);
-        setThumbUrl(url);
+    if (currentFile.category !== 'image' && currentFile.category !== 'video') {
+      return undefined;
+    }
+
+    const syncHit = getCachedThumbUrlSync(currentFile);
+    if (syncHit) {
+      setThumbUrl(syncHit);
+      setIsHydratingThumb(false);
+      return undefined;
+    }
+
+    const hydrateMediaThumb = async () => {
+      const l2Hit = await getCachedThumbUrlAsync(currentFile);
+      if (cancelled) return;
+      if (l2Hit) {
+        setThumbUrl(l2Hit);
         setIsHydratingThumb(false);
-      } else if (
+        return;
+      }
+
+      if (currentFile.blob instanceof Blob) {
+        setIsHydratingThumb(true);
+        const generated = await generateAndCacheThumb(currentFile, currentFile.blob);
+        if (cancelled) return;
+        if (generated) {
+          setThumbUrl(generated);
+        } else {
+          fallbackObjUrl = URL.createObjectURL(currentFile.blob);
+          setThumbUrl(fallbackObjUrl);
+        }
+        setIsHydratingThumb(false);
+        return;
+      }
+
+      const thumbHydrateLimit = currentFile.category === 'video' ? 16 * 1024 * 1024 : 25 * 1024 * 1024;
+      if (
+        isInView &&
         typeof onEnsureCardBlob === 'function' &&
         (currentFile.size || 0) <= thumbHydrateLimit &&
         (currentFile.telegramFileId || currentFile.parts || currentFile.storagePath)
       ) {
         setIsHydratingThumb(true);
-        onEnsureCardBlob(currentFile).then(b => {
-          if (!cancelled && b instanceof Blob) {
-            url = URL.createObjectURL(b);
-            setThumbUrl(url);
+        const rawBlob = await onEnsureCardBlob(currentFile, () => cancelled || !isInViewRef.current);
+        if (cancelled) return;
+        if (rawBlob instanceof Blob) {
+          const generated = await generateAndCacheThumb(currentFile, rawBlob);
+          if (cancelled) return;
+          if (generated) {
+            setThumbUrl(generated);
+          } else if (currentFile.category === 'image') {
+            fallbackObjUrl = URL.createObjectURL(rawBlob);
+            setThumbUrl(fallbackObjUrl);
           }
-        }).catch(() => {}).finally(() => {
-          if (!cancelled) setIsHydratingThumb(false);
-        });
+        }
+        if (!cancelled) setIsHydratingThumb(false);
       }
-    }
+    };
+
+    hydrateMediaThumb().catch(() => {
+      if (!cancelled) setIsHydratingThumb(false);
+    });
+
     return () => {
       cancelled = true;
-      if (url) URL.revokeObjectURL(url);
+      if (fallbackObjUrl) URL.revokeObjectURL(fallbackObjUrl);
     };
-  }, [file.id, file.size, file.category, hasInlineBlob, file.telegramFileId, file.storagePath, isInView, onEnsureCardBlob]);
+  }, [file.id, file.size, file.updatedAt, file.category, hasInlineBlob, file.telegramFileId, file.storagePath, isInView, onEnsureCardBlob]);
 
   // Real Document Preview Hydration (PDF page 1, Word, Sheets, PPTX, ZIP, Text, Code) throttled by enqueueCardDecodeTask
   useEffect(() => {
@@ -1004,20 +1053,17 @@ function FileGridCard({
           {thumbUrl ? (
             isVideoCard ? (
               <div style={{ position: 'relative', width: '100%', height: '100%' }}>
-                <video
+                <img
                   src={thumbUrl}
+                  alt={file.name}
                   draggable={false}
-                  muted
-                  playsInline
-                  preload="metadata"
-                  onMouseEnter={(e) => { e.currentTarget.play().catch(() => {}); }}
-                  onMouseLeave={(e) => { e.currentTarget.pause(); e.currentTarget.currentTime = 0; }}
+                  decoding="async"
+                  className="vault-fade-in"
                   style={{
                     width: '100%',
                     height: '100%',
                     objectFit: 'cover',
-                    display: 'block',
-                    border: 'none'
+                    display: 'block'
                   }}
                 />
                 <div style={{
@@ -1049,6 +1095,7 @@ function FileGridCard({
                 src={thumbUrl}
                 alt={file.name}
                 draggable={false}
+                decoding="async"
                 className="vault-fade-in"
                 style={{
                   width: '100%',
