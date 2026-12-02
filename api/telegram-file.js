@@ -1,6 +1,9 @@
 // Vercel Serverless Function: CORS-Free Telegram Cloud Binary Stream Proxy
 // Endpoint: /api/telegram-file?fileId=<telegram_file_id>&name=<filename>[&start=0&end=3999999]
 
+const tgFilePathCache = new Map(); // fileId -> { filePath, expiresAt }
+const TG_PATH_TTL_MS = 30 * 60 * 1000;
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
@@ -26,14 +29,23 @@ export default async function handler(req, res) {
     let resolvedPath = directPath;
 
     if (!resolvedPath) {
-      const metaRes = await fetch(
-        `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`
-      );
-      const metaJson = await metaRes.json();
-      if (!metaJson.ok || !metaJson.result?.file_path) {
-        return res.status(404).json({ error: 'Could not resolve Telegram file_path' });
+      const cached = tgFilePathCache.get(fileId);
+      if (cached && cached.expiresAt > Date.now()) {
+        resolvedPath = cached.filePath;
+      } else {
+        const metaRes = await fetch(
+          `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`
+        );
+        const metaJson = await metaRes.json();
+        if (!metaJson.ok || !metaJson.result?.file_path) {
+          return res.status(404).json({ error: 'Could not resolve Telegram file_path' });
+        }
+        resolvedPath = metaJson.result.file_path;
+        tgFilePathCache.set(fileId, { filePath: resolvedPath, expiresAt: Date.now() + TG_PATH_TTL_MS });
+        if (tgFilePathCache.size > 2000) {
+          tgFilePathCache.delete(tgFilePathCache.keys().next().value);
+        }
       }
-      resolvedPath = metaJson.result.file_path;
     }
 
     const fileRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${resolvedPath}`);

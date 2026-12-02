@@ -1,4 +1,4 @@
-﻿# StorageBank - Windows "This PC > Devices and drives" Cloud Drive Mounter
+# StorageBank - Windows "This PC > Devices and drives" Cloud Drive Mounter
 # Integrates directly under "Devices and drives" with custom Name, Logo & Web Cloud Storage Quota
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -35,7 +35,7 @@ $webClientLimit = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Servic
 if ((-not $wc) -or ($wc.Status -ne "Running") -or ($null -eq $webClientLimit) -or ([uint32]$webClientLimit -lt 100000000)) {
     Write-Host "Configuring Windows WebClient service & 4 GB large-file support (click Yes on prompt)..." -ForegroundColor Yellow
     try {
-        $wcCmd = '$p="HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters"; if(!(Test-Path $p)){New-Item -Path $p -Force|Out-Null}; Set-ItemProperty -Path $p -Name "FileSizeLimitInBytes" -Value 0xFFFFFFFF -Type DWord -Force; Set-ItemProperty -Path $p -Name "FileAttributesLimitInBytes" -Value 0x01000000 -Type DWord -Force; Set-ItemProperty -Path $p -Name "SendReceiveTimeoutInSec" -Value 1800 -Type DWord -Force; Set-ItemProperty -Path $p -Name "LocalServerTimeoutInSec" -Value 60 -Type DWord -Force; Set-ItemProperty -Path $p -Name "ServerNotFoundCacheLifeTimeInSec" -Value 5 -Type DWord -Force; Set-Service -Name WebClient -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service -Name WebClient -ErrorAction SilentlyContinue; Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue'
+        $wcCmd = '$p="HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters"; if(!(Test-Path $p)){New-Item -Path $p -Force|Out-Null}; Set-ItemProperty -Path $p -Name "FileSizeLimitInBytes" -Value 0xFFFFFFFF -Type DWord -Force; Set-ItemProperty -Path $p -Name "FileAttributesLimitInBytes" -Value 0x04000000 -Type DWord -Force; Set-ItemProperty -Path $p -Name "SendReceiveTimeoutInSec" -Value 86400 -Type DWord -Force; Set-ItemProperty -Path $p -Name "LocalServerTimeoutInSec" -Value 120 -Type DWord -Force; Set-ItemProperty -Path $p -Name "ServerNotFoundCacheLifeTimeInSec" -Value 5 -Type DWord -Force; Set-Service -Name WebClient -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service -Name WebClient -ErrorAction SilentlyContinue; Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue'
         Start-Process powershell.exe -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", $wcCmd -Verb RunAs -Wait
     }
     catch {}
