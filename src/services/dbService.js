@@ -65,7 +65,7 @@ function normalizeRecordBlobAndMime(record) {
   let normalizedBlob = record.blob || null;
 
   if (normalizedBlob instanceof Blob) {
-    if (!normalizedBlob.type || normalizedBlob.type === 'application/octet-stream') {
+    if (!normalizedBlob.type || normalizedBlob.type === 'application/octet-stream' || normalizedBlob.type === 'binary/octet-stream') {
       normalizedBlob = new Blob([normalizedBlob], { type: correctMime });
     }
   } else if (normalizedBlob && normalizedBlob.byteLength !== undefined) {
@@ -143,16 +143,54 @@ export function initDB() {
   });
 }
 
-// ── LocalStorage Metadata Backup Helpers ─────────────────────────────────────
+// ── Debounced In-Memory LocalStorage Metadata Backup Helpers ──────────────────
 const LS_FILES_KEY = 'aether_ls_vault_files';
 const LS_FOLDERS_KEY = 'aether_ls_vault_folders';
 const LS_LOGS_KEY = 'aether_ls_activity_logs';
 
+const lsCacheMap = new Map();
+const lsFlushTimers = new Map();
+
+function flushLSKey(key) {
+  const timer = lsFlushTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    lsFlushTimers.delete(key);
+  }
+  const list = lsCacheMap.get(key);
+  if (!Array.isArray(list)) return;
+  try {
+    localStorage.setItem(key, JSON.stringify(list.slice(0, 300)));
+  } catch {}
+}
+
+function scheduleLSFlush(key) {
+  if (lsFlushTimers.has(key)) return;
+  const timer = setTimeout(() => {
+    lsFlushTimers.delete(key);
+    flushLSKey(key);
+  }, 1200);
+  lsFlushTimers.set(key, timer);
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => {
+    for (const key of lsFlushTimers.keys()) {
+      flushLSKey(key);
+    }
+  });
+}
+
 function getLS(key) {
+  if (lsCacheMap.has(key)) return lsCacheMap.get(key);
   try {
     const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : [];
+    const parsed = raw ? JSON.parse(raw) : [];
+    const arr = Array.isArray(parsed) ? parsed : [];
+    lsCacheMap.set(key, arr);
+    return arr;
   } catch {
+    lsCacheMap.set(key, []);
     return [];
   }
 }
@@ -160,21 +198,50 @@ function getLS(key) {
 function putLS(key, record) {
   try {
     const items = getLS(key);
-    const { blob: _blob, ...cleanRecord } = record;
+    const { blob: _blob, invalidateBlob: _inv, ...cleanRecord } = record;
     const idx = items.findIndex(i => i.id === cleanRecord.id);
     if (idx >= 0) {
       items[idx] = cleanRecord;
     } else {
       items.unshift(cleanRecord);
     }
-    localStorage.setItem(key, JSON.stringify(items.slice(0, 500)));
+    if (items.length > 300) items.length = 300;
+    lsCacheMap.set(key, items);
+    scheduleLSFlush(key);
+  } catch {}
+}
+
+function putLSBulk(key, records) {
+  if (!Array.isArray(records) || records.length === 0) return;
+  try {
+    const items = [...getLS(key)];
+    const indexById = new Map();
+    items.forEach((it, idx) => {
+      if (it?.id) indexById.set(it.id, idx);
+    });
+    const prepended = [];
+    for (const record of records) {
+      if (!record?.id) continue;
+      const { blob: _blob, invalidateBlob: _inv, ...cleanRecord } = record;
+      const existingIdx = indexById.get(cleanRecord.id);
+      if (existingIdx !== undefined) {
+        items[existingIdx] = cleanRecord;
+      } else {
+        indexById.set(cleanRecord.id, -1);
+        prepended.unshift(cleanRecord);
+      }
+    }
+    const merged = [...prepended, ...items].slice(0, 300);
+    lsCacheMap.set(key, merged);
+    scheduleLSFlush(key);
   } catch {}
 }
 
 function deleteLS(key, id) {
   try {
     const items = getLS(key).filter(i => i.id !== id);
-    localStorage.setItem(key, JSON.stringify(items));
+    lsCacheMap.set(key, items);
+    scheduleLSFlush(key);
   } catch {}
 }
 
@@ -288,6 +355,70 @@ export async function saveFile(record) {
   }
 }
 
+export async function saveFilesBulk(records = []) {
+  if (!Array.isArray(records) || records.length === 0) return;
+  const prepared = records.map(record => {
+    const shouldDropOnSave =
+      record?.invalidateBlob === true ||
+      (record?.blob === null && Boolean(record?.telegramFileId));
+    const cleanInput = { ...record };
+    delete cleanInput.invalidateBlob;
+    return {
+      shouldDropOnSave,
+      normalized: normalizeRecordBlobAndMime(cleanInput)
+    };
+  });
+
+  putLSBulk(LS_FILES_KEY, prepared.map(p => p.normalized));
+
+  try {
+    const db = await initDB();
+    if (!db || !db.objectStoreNames.contains('files')) return;
+
+    return new Promise((resolve) => {
+      let isResolved = false;
+      const done = () => {
+        if (!isResolved) {
+          isResolved = true;
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+      const timer = setTimeout(done, 20000);
+
+      const tx = db.transaction('files', 'readwrite');
+      tx.oncomplete = done;
+      tx.onabort = done;
+      tx.onerror = done;
+
+      const store = tx.objectStore('files');
+      for (const { shouldDropOnSave, normalized } of prepared) {
+        if (!normalized?.id) continue;
+        const getReq = store.get(normalized.id);
+        getReq.onsuccess = () => {
+          const existing = getReq.result;
+          const shouldDropBlob =
+            shouldDropOnSave ||
+            (normalized.blob === null &&
+              existing?.telegramFileId &&
+              normalized.telegramFileId &&
+              existing.telegramFileId !== normalized.telegramFileId);
+          const recordToSave = {
+            ...existing,
+            ...normalized,
+            blob: shouldDropBlob ? null : (normalized.blob || existing?.blob || null)
+          };
+          delete recordToSave.invalidateBlob;
+          store.put(recordToSave);
+        };
+        getReq.onerror = () => {
+          store.put(normalized);
+        };
+      }
+    });
+  } catch {}
+}
+
 export async function deleteFile(id) {
   deleteLS(LS_FILES_KEY, id);
   try {
@@ -342,6 +473,25 @@ export async function saveFolder(record) {
   } catch {
     return null;
   }
+}
+
+export async function saveFoldersBulk(records = []) {
+  if (!Array.isArray(records) || records.length === 0) return;
+  putLSBulk(LS_FOLDERS_KEY, records);
+  try {
+    const db = await initDB();
+    if (!db || !db.objectStoreNames.contains('folders')) return;
+    return new Promise((resolve) => {
+      const tx = db.transaction('folders', 'readwrite');
+      const store = tx.objectStore('folders');
+      for (const rec of records) {
+        if (rec?.id) store.put(rec);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {}
 }
 
 export async function deleteFolder(id) {

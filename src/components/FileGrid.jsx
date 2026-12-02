@@ -1,4 +1,4 @@
-import React, { useState, useEffect, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, lazy, Suspense } from 'react';
 import { useStorage } from '../context/StorageContext';
 import { RenameModal } from './RenameModal';
 import { ItemMenu } from './ItemMenu';
@@ -35,6 +35,8 @@ export function FileGrid() {
   const {
     displayedFolders,
     displayedFiles,
+    files,
+    folders,
     activeCategory,
     setActiveCategory,
     currentFolderId,
@@ -44,7 +46,8 @@ export function FileGrid() {
     uploadFiles,
     downloadFile,
     searchQuery,
-    setSearchQuery
+    setSearchQuery,
+    selectedItems
   } = useStorage();
 
   const [visibleCount, setVisibleCount] = useState(60);
@@ -52,6 +55,27 @@ export function FileGrid() {
   const [renameTarget, setRenameTarget] = useState(null);
   const [editorTarget, setEditorTarget] = useState(null);
   const [docEditorTarget, setDocEditorTarget] = useState(null);
+
+  const selectedItemsSet = useMemo(() => new Set(selectedItems), [selectedItems]);
+
+  // Single O(files + folders) pass for all folder child counts
+  const folderChildCountMap = useMemo(() => {
+    const counts = new Map();
+    const trashMode = activeCategory === 'trash';
+    for (const f of files) {
+      if (!f?.folderId) continue;
+      if (!trashMode && f.inTrash) continue;
+      const k = String(f.folderId);
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    for (const fd of folders) {
+      if (!fd?.parentId) continue;
+      if (!trashMode && fd.inTrash) continue;
+      const k = String(fd.parentId);
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    return counts;
+  }, [files, folders, activeCategory]);
 
   // Reset window count when category or folder changes
   useEffect(() => {
@@ -65,7 +89,7 @@ export function FileGrid() {
     return () => window.removeEventListener('click', handleWindowClick);
   }, []);
 
-  const handleDownload = (file) => {
+  const handleDownload = useCallback((file) => {
     if (downloadFile) {
       downloadFile(file);
     } else if (file?.blob) {
@@ -76,7 +100,27 @@ export function FileGrid() {
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
-  };
+  }, [downloadFile]);
+
+  const handleRenameFolder = useCallback((folder) => {
+    setRenameTarget({ item: folder, isFolder: true });
+  }, []);
+
+  const handleRenameFile = useCallback((file) => {
+    setRenameTarget({ item: file, isFolder: false });
+  }, []);
+
+  const handleEditMediaFile = useCallback((file) => {
+    setEditorTarget(file);
+  }, []);
+
+  const handleEditDocFile = useCallback((file) => {
+    setDocEditorTarget(file);
+  }, []);
+
+  const handleOpenConverter = useCallback(() => {
+    setActiveCategory('converter');
+  }, [setActiveCategory]);
 
   const handleEmptyFolderDrop = (e) => {
     e.preventDefault();
@@ -236,12 +280,14 @@ export function FileGrid() {
       <div className="vault-file-grid">
         {/* Folders */}
         {displayedFolders.map(folder => (
-          <FolderCard
+          <MemoizedFolderCard
             key={folder.id}
             folder={folder}
-            activeMenuId={activeMenuId}
+            childCount={folderChildCountMap.get(String(folder.id)) || 0}
+            isSelected={selectedItemsSet.has(folder.id)}
+            isMenuOpen={activeMenuId === folder.id}
             setActiveMenuId={setActiveMenuId}
-            onRename={() => setRenameTarget({ item: folder, isFolder: true })}
+            onRename={handleRenameFolder}
           />
         ))}
 
@@ -250,13 +296,14 @@ export function FileGrid() {
           <MemoizedFileGridCard
             key={file.id}
             file={file}
-            activeMenuId={activeMenuId}
+            isSelected={selectedItemsSet.has(file.id)}
+            isMenuOpen={activeMenuId === file.id}
             setActiveMenuId={setActiveMenuId}
-            onRename={() => setRenameTarget({ item: file, isFolder: false })}
-            onEditMedia={() => setEditorTarget(file)}
-            onEditDoc={() => setDocEditorTarget(file)}
-            onConvert={() => setActiveCategory('converter')}
-            onDownload={() => handleDownload(file)}
+            onRename={handleRenameFile}
+            onEditMedia={handleEditMediaFile}
+            onEditDoc={handleEditDocFile}
+            onConvert={handleOpenConverter}
+            onDownload={handleDownload}
           />
         ))}
       </div>
@@ -302,17 +349,13 @@ export function FileGrid() {
   );
 }
 
+const MemoizedFolderCard = React.memo(FolderCard);
 const MemoizedFileGridCard = React.memo(FileGridCard);
 
-function FolderCard({ folder, activeMenuId, setActiveMenuId, onRename }) {
-  const { toggleStar, selectedItems, toggleSelectItem, navigateToFolder, files, folders, uploadFiles, moveItemsToFolder, addToast } = useStorage();
+function FolderCard({ folder, childCount, isSelected, isMenuOpen, setActiveMenuId, onRename }) {
+  const { toggleStar, selectedItems, toggleSelectItem, navigateToFolder, uploadFiles, moveItemsToFolder, addToast } = useStorage();
   const [isDragOver, setIsDragOver] = useState(false);
-  const isSelected = selectedItems.includes(folder.id);
-  const isMenuOpen = activeMenuId === folder.id;
-
-  const childFiles = files.filter(f => String(f.folderId) === String(folder.id) && (folder.inTrash || !f.inTrash));
-  const childSubFolders = folders.filter(f => String(f.parentId) === String(folder.id) && (folder.inTrash || !f.inTrash));
-  const totalContents = childFiles.length + childSubFolders.length;
+  const totalContents = childCount;
 
   const handleCardClick = (e) => {
     e.stopPropagation();
@@ -450,7 +493,7 @@ function FolderCard({ folder, activeMenuId, setActiveMenuId, onRename }) {
                 item={folder}
                 isFolder={true}
                 onClose={() => setActiveMenuId(null)}
-                onRename={onRename}
+                onRename={() => onRename(folder)}
                 onOpenFolder={() => navigateToFolder(folder.id, folder.name)}
               />
             )}
@@ -503,12 +546,12 @@ function FolderCard({ folder, activeMenuId, setActiveMenuId, onRename }) {
   );
 }
 
-function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMedia, onEditDoc, onConvert: _onConvert, onDownload }) {
-  const { toggleStar, setActivePreview, setActiveShare, setActiveAudioTrack, selectedItems, toggleSelectItem, ensureFileBlob } = useStorage();
+function FileGridCard({ file, isSelected, isMenuOpen, setActiveMenuId, onRename, onEditMedia, onEditDoc, onConvert: _onConvert, onDownload }) {
+  const { toggleStar, setActivePreview, setActiveShare, setActiveAudioTrack, selectedItems, toggleSelectItem, ensureCardBlob } = useStorage();
   const [thumbUrl, setThumbUrl] = useState(null);
   const [docSnippet, setDocSnippet] = useState(null);
-  const isSelected = selectedItems.includes(file.id);
-  const isMenuOpen = activeMenuId === file.id;
+  const [isInView, setIsInView] = useState(false);
+  const cardRef = React.useRef(null);
 
   const ext = file.name?.split('.').pop()?.toLowerCase() || '';
   const fileStyle = getFileColorStyle(file);
@@ -529,19 +572,38 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
   fileRef.current = file;
 
   useEffect(() => {
+    const el = cardRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setIsInView(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some(e => e.isIntersecting)) {
+          setIsInView(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: '200px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     let url = null;
-    if (file.category === 'image' || file.category === 'video') {
-      const thumbHydrateLimit = file.category === 'video' ? 25 * 1024 * 1024 : 15 * 1024 * 1024;
+    if ((file.category === 'image' || file.category === 'video') && isInView) {
+      const thumbHydrateLimit = file.category === 'video' ? 8 * 1024 * 1024 : 5 * 1024 * 1024;
       if (file.blob instanceof Blob) {
         url = URL.createObjectURL(file.blob);
         setThumbUrl(url);
       } else if (
-        typeof ensureFileBlob === 'function' &&
+        typeof ensureCardBlob === 'function' &&
         (file.size || 0) <= thumbHydrateLimit &&
         (file.telegramFileId || file.parts || file.storagePath)
       ) {
-        ensureFileBlob(file).then(b => {
+        ensureCardBlob(file).then(b => {
           if (!cancelled && b instanceof Blob) {
             url = URL.createObjectURL(b);
             setThumbUrl(url);
@@ -553,11 +615,12 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
       cancelled = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [file, ensureFileBlob]);
+  }, [file, isInView, ensureCardBlob]);
 
   // Real Document Preview Hydration (PDF page 1, Word, Sheets, PPTX, ZIP, Text, Code)
   useEffect(() => {
     let cancelled = false;
+    if (!isInView) return;
     if (file.category === 'image' || file.category === 'video' || file.category === 'audio') return;
 
     const cacheKey = `${file.id}:${file.size || 0}:${file.updatedAt || ''}`;
@@ -574,9 +637,9 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
     const loadCardDocPreview = async () => {
       const currentFile = fileRef.current;
       let blob = currentFile.blob;
-      const canHydrateFromCloud = (currentFile.size || 0) <= 6 * 1024 * 1024 && (currentFile.telegramFileId || currentFile.parts || currentFile.storagePath);
-      if (!(blob instanceof Blob) && typeof ensureFileBlob === 'function' && canHydrateFromCloud && (isPdf || isDoc || isSheet || isPptx || isText || isCode || isZipArchive)) {
-        blob = await ensureFileBlob(currentFile);
+      const canHydrateFromCloud = (currentFile.size || 0) <= 2 * 1024 * 1024 && (currentFile.telegramFileId || currentFile.parts || currentFile.storagePath);
+      if (!(blob instanceof Blob) && typeof ensureCardBlob === 'function' && canHydrateFromCloud && (isPdf || isDoc || isSheet || isPptx || isText || isCode || isZipArchive)) {
+        blob = await ensureCardBlob(currentFile);
       }
       if (cancelled) return;
 
@@ -587,6 +650,11 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
           cardPreviewCache.set(cacheKey, { docSnippet: snip });
         }
         return;
+      }
+
+      if (cardPreviewCache.size > 150) {
+        const oldestKey = cardPreviewCache.keys().next().value;
+        cardPreviewCache.delete(oldestKey);
       }
 
       if (isPdf) {
@@ -640,7 +708,7 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
     return () => {
       cancelled = true;
     };
-  }, [file.id, file.size, file.updatedAt, file.blob, file.content, file.category, file.telegramFileId, file.parts, file.storagePath, isPdf, isDoc, isSheet, isPptx, isZipArchive, isText, isCode, ext, ensureFileBlob]);
+  }, [file.id, file.size, file.updatedAt, file.blob, file.content, file.category, file.telegramFileId, file.parts, file.storagePath, isInView, isPdf, isDoc, isSheet, isPptx, isZipArchive, isText, isCode, ext, ensureCardBlob]);
 
   const handleDragStart = (e) => {
     const dragIds = selectedItems.includes(file.id) ? selectedItems : [file.id];
@@ -661,6 +729,7 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
     const isVideoCard = file.category === 'video';
     return (
       <div
+        ref={cardRef}
         className="glass-panel vault-media-card"
         onClick={() => setActivePreview(file)}
         onContextMenu={(e) => {
@@ -857,10 +926,10 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
                   item={file}
                   isFolder={false}
                   onClose={() => setActiveMenuId(null)}
-                  onRename={onRename}
-                  onEditMedia={onEditMedia}
-                  onEditDoc={onEditDoc}
-                  onDownload={onDownload}
+                  onRename={() => onRename(file)}
+                  onEditMedia={() => onEditMedia(file)}
+                  onEditDoc={() => onEditDoc(file)}
+                  onDownload={() => onDownload(file)}
                   onPreview={() => setActivePreview(file)}
                   onShare={() => setActiveShare(file)}
                 />
@@ -886,6 +955,7 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
   // ── 2. Color-Coded Document & Code Cards ──────────────────────────────────────
   return (
     <div
+      ref={cardRef}
       className="glass-panel vault-doc-card"
       onClick={() => setActivePreview(file)}
       onContextMenu={(e) => {
@@ -967,10 +1037,10 @@ function FileGridCard({ file, activeMenuId, setActiveMenuId, onRename, onEditMed
                 item={file}
                 isFolder={false}
                 onClose={() => setActiveMenuId(null)}
-                onRename={onRename}
-                onEditMedia={onEditMedia}
-                onEditDoc={onEditDoc}
-                onDownload={onDownload}
+                onRename={() => onRename(file)}
+                onEditMedia={() => onEditMedia(file)}
+                onEditDoc={() => onEditDoc(file)}
+                onDownload={() => onDownload(file)}
                 onPreview={() => setActivePreview(file)}
                 onShare={() => setActiveShare(file)}
               />

@@ -113,6 +113,57 @@ function schedulePersistState() {
 
 loadPersistedState();
 
+let vaultIndexDirty = true;
+let foldersByParent = new Map();
+let filesByFolder = new Map();
+let folderLookupByParentAndName = new Map();
+let fileLookupByFolderAndName = new Map();
+let lastSyncPayloadSig = '';
+
+function markVaultIndexDirty() {
+  vaultIndexDirty = true;
+}
+
+function ensureVaultIndex() {
+  if (!vaultIndexDirty) return;
+  foldersByParent = new Map();
+  filesByFolder = new Map();
+  folderLookupByParentAndName = new Map();
+  fileLookupByFolderAndName = new Map();
+
+  for (const fd of vaultState.folders) {
+    if (!fd || fd.inTrash) continue;
+    const pKey = fd.parentId && fd.parentId !== 'null' ? String(fd.parentId) : '__ROOT__';
+    let list = foldersByParent.get(pKey);
+    if (!list) {
+      list = [];
+      foldersByParent.set(pKey, list);
+    }
+    list.push(fd);
+    const nameKey = `${pKey}\u0000${String(fd.name || '').toLowerCase()}`;
+    if (!folderLookupByParentAndName.has(nameKey)) {
+      folderLookupByParentAndName.set(nameKey, fd);
+    }
+  }
+
+  for (const f of vaultState.files) {
+    if (!f || f.inTrash) continue;
+    const fKey = f.folderId && f.folderId !== 'null' ? String(f.folderId) : '__ROOT__';
+    let list = filesByFolder.get(fKey);
+    if (!list) {
+      list = [];
+      filesByFolder.set(fKey, list);
+    }
+    list.push(f);
+    const nameKey = `${fKey}\u0000${String(f.name || '').toLowerCase()}`;
+    if (!fileLookupByFolderAndName.has(nameKey)) {
+      fileLookupByFolderAndName.set(nameKey, f);
+    }
+  }
+
+  vaultIndexDirty = false;
+}
+
 function cacheBufferInRam(key, buf) {
   if (!Buffer.isBuffer(buf) || buf.length > 64 * 1024 * 1024) return;
   const k = String(key || '').toLowerCase();
@@ -438,7 +489,7 @@ function fetchBufferFromTelegramCloud(fileId) {
 }
 
 /**
- * Walk a relative WebDAV path (e.g. "Projects/2026/spec.pdf") through vaultState.folders & vaultState.files
+ * Walk a relative WebDAV path (e.g. "Projects/2026/spec.pdf") in O(1) per path segment via indexed Maps
  */
 function resolveVaultPath(relativePath) {
   const clean = String(relativePath || '').replace(/^\/+|\/+$/g, '');
@@ -446,17 +497,15 @@ function resolveVaultPath(relativePath) {
     return { type: 'root', parentId: null, folder: null, file: null, parentFolder: null, leafName: '' };
   }
 
+  ensureVaultIndex();
   const segments = clean.split('/').filter(Boolean);
   let currParentId = null;
   let parentFolder = null;
 
   for (let i = 0; i < segments.length - 1; i++) {
     const seg = segments[i].toLowerCase();
-    const match = vaultState.folders.find(f => {
-      if (f.inTrash) return false;
-      const pId = f.parentId && f.parentId !== 'null' ? String(f.parentId) : null;
-      return pId === currParentId && f.name.toLowerCase() === seg;
-    });
+    const pKey = currParentId || '__ROOT__';
+    const match = folderLookupByParentAndName.get(`${pKey}\u0000${seg}`);
     if (!match) {
       return { type: 'missing_parent', parentId: null, folder: null, file: null, parentFolder: null, leafName: segments[segments.length - 1] };
     }
@@ -466,23 +515,14 @@ function resolveVaultPath(relativePath) {
 
   const leafName = segments[segments.length - 1];
   const leafLower = leafName.toLowerCase();
+  const leafPrefix = currParentId || '__ROOT__';
 
-  const matchingFolder = vaultState.folders.find(f => {
-    if (f.inTrash) return false;
-    const pId = f.parentId && f.parentId !== 'null' ? String(f.parentId) : null;
-    return pId === currParentId && f.name.toLowerCase() === leafLower;
-  });
-
+  const matchingFolder = folderLookupByParentAndName.get(`${leafPrefix}\u0000${leafLower}`);
   if (matchingFolder) {
     return { type: 'folder', parentId: currParentId, folder: matchingFolder, file: null, parentFolder, leafName };
   }
 
-  const matchingFile = vaultState.files.find(f => {
-    if (f.inTrash) return false;
-    const fId = f.folderId && f.folderId !== 'null' ? String(f.folderId) : null;
-    return fId === currParentId && f.name.toLowerCase() === leafLower;
-  });
-
+  const matchingFile = fileLookupByFolderAndName.get(`${leafPrefix}\u0000${leafLower}`);
   if (matchingFile) {
     return { type: 'file', parentId: currParentId, folder: null, file: matchingFile, parentFolder, leafName };
   }
@@ -763,20 +803,49 @@ const server = http.createServer(async (req, res) => {
           const payload = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
           // Do NOT overwrite vaultState while Windows Explorer has pending undrained mutations (< 5s ago)
           const hasPending = pendingExplorerEvents.length > 0 || (Date.now() - lastExplorerMutationAt < 5000);
+
+          const inFiles = Array.isArray(payload.files) ? payload.files : [];
+          const inFolders = Array.isArray(payload.folders) ? payload.folders : [];
+          let incomingSig = `${payload.quotaBytes || vaultState.quotaBytes}|${payload.usedBytes ?? vaultState.usedBytes}|${payload.planName || vaultState.planName}|${inFolders.length}:${inFiles.length}`;
+          for (let i = 0; i < inFolders.length; i++) {
+            const fd = inFolders[i];
+            incomingSig += `|d:${fd.id}:${fd.name}:${fd.parentId || ''}:${fd.updatedAt || ''}`;
+          }
+          for (let i = 0; i < inFiles.length; i++) {
+            const f = inFiles[i];
+            incomingSig += `|f:${f.id}:${f.name}:${f.folderId || ''}:${f.updatedAt || ''}:${f.telegramFileId ? 1 : 0}`;
+          }
+
+          if (!hasPending && incomingSig === lastSyncPayloadSig) {
+            res.writeHead(200);
+            return res.end(JSON.stringify({
+              ok: true,
+              unchanged: true,
+              skippedOverwrite: false,
+              syncedFiles: vaultState.files.length,
+              syncedFolders: vaultState.folders.length,
+              quotaBytes: vaultState.quotaBytes,
+              usedBytes: vaultState.usedBytes
+            }));
+          }
+
           if (!hasPending) {
             if (Array.isArray(payload.files)) vaultState.files = payload.files;
             if (Array.isArray(payload.folders)) vaultState.folders = payload.folders;
+            if (payload.usedBytes !== undefined) vaultState.usedBytes = Number(payload.usedBytes);
+            lastSyncPayloadSig = incomingSig;
+            markVaultIndexDirty();
           }
           if (payload.quotaBytes) vaultState.quotaBytes = Number(payload.quotaBytes);
-          if (!hasPending && payload.usedBytes !== undefined) vaultState.usedBytes = Number(payload.usedBytes);
           if (payload.planName) vaultState.planName = payload.planName;
 
           updateMountedDrivesStorageSubtitle();
-          schedulePersistState();
+          if (!hasPending) schedulePersistState();
 
           res.writeHead(200);
           res.end(JSON.stringify({
             ok: true,
+            unchanged: false,
             skippedOverwrite: hasPending,
             syncedFiles: vaultState.files.length,
             syncedFolders: vaultState.folders.length,
@@ -1006,7 +1075,7 @@ const server = http.createServer(async (req, res) => {
     const displayTitle = resolved.type === 'folder' ? resolved.folder.name : vaultState.driveName;
     const dirMtime = new Date((resolved.folder && (resolved.folder.updatedAt || resolved.folder.createdAt)) || Date.now()).toUTCString();
 
-    let xml = `<?xml version="1.0" encoding="utf-8" ?>
+    const xmlParts = [`<?xml version="1.0" encoding="utf-8" ?>
 <D:multistatus xmlns:D="DAV:">
   <D:response>
     <D:href>${baseHref}</D:href>
@@ -1020,19 +1089,17 @@ const server = http.createServer(async (req, res) => {
       </D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
-  </D:response>`;
+  </D:response>`];
 
     if (depth !== '0') {
-      const childFolders = vaultState.folders.filter(f => {
-        if (f.inTrash) return false;
-        const pId = f.parentId && f.parentId !== 'null' ? String(f.parentId) : null;
-        return pId === activeParentId;
-      });
+      ensureVaultIndex();
+      const parentKey = activeParentId || '__ROOT__';
+      const childFolders = foldersByParent.get(parentKey) || [];
 
-      childFolders.forEach(fold => {
+      for (const fold of childFolders) {
         const mtime = new Date(fold.updatedAt || fold.createdAt || Date.now()).toUTCString();
         const ctime = new Date(fold.createdAt || Date.now()).toISOString();
-        xml += `
+        xmlParts.push(`
   <D:response>
     <D:href>${baseHref}${encodeURIComponent(fold.name)}/</D:href>
     <D:propstat>
@@ -1044,19 +1111,15 @@ const server = http.createServer(async (req, res) => {
       </D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
-  </D:response>`;
-      });
+  </D:response>`);
+      }
 
-      const childFiles = vaultState.files.filter(f => {
-        if (f.inTrash) return false;
-        const fId = f.folderId && f.folderId !== 'null' ? String(f.folderId) : null;
-        return fId === activeParentId;
-      });
+      const childFiles = filesByFolder.get(parentKey) || [];
 
-      childFiles.forEach(file => {
+      for (const file of childFiles) {
         const mtime = new Date(file.updatedAt || file.createdAt || Date.now()).toUTCString();
         const ctime = new Date(file.createdAt || Date.now()).toISOString();
-        xml += `
+        xmlParts.push(`
   <D:response>
     <D:href>${baseHref}${encodeURIComponent(file.name)}</D:href>
     <D:propstat>
@@ -1071,12 +1134,12 @@ const server = http.createServer(async (req, res) => {
       </D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
-  </D:response>`;
-      });
+  </D:response>`);
+      }
     }
 
-    xml += `\n</D:multistatus>`;
-    return res.end(xml);
+    xmlParts.push(`\n</D:multistatus>`);
+    return res.end(xmlParts.join(''));
   }
 
   if (method === 'GET' || method === 'HEAD') {
@@ -1285,6 +1348,8 @@ const server = http.createServer(async (req, res) => {
           } else {
             vaultState.files.unshift(fileRecord);
           }
+          markVaultIndexDirty();
+          lastSyncPayloadSig = '';
 
           vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
           updateMountedDrivesStorageSubtitle();
@@ -1328,6 +1393,8 @@ const server = http.createServer(async (req, res) => {
       } else {
         vaultState.files.unshift(fileRecord);
       }
+      markVaultIndexDirty();
+      lastSyncPayloadSig = '';
 
       vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
       updateMountedDrivesStorageSubtitle();
@@ -1357,6 +1424,8 @@ const server = http.createServer(async (req, res) => {
                   parts: tgInfo.parts || null,
                   isChunked: Boolean(tgInfo.isChunked)
                 };
+                markVaultIndexDirty();
+                lastSyncPayloadSig = '';
                 pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...vaultState.files[idx] } });
                 schedulePersistState();
               }
@@ -1398,6 +1467,8 @@ const server = http.createServer(async (req, res) => {
         updatedAt: now
       };
       vaultState.folders.unshift(folderRecord);
+      markVaultIndexDirty();
+      lastSyncPayloadSig = '';
       pendingExplorerEvents.push({ type: 'CREATE_FOLDER', folder: folderRecord });
       schedulePersistState();
     }
@@ -1480,6 +1551,8 @@ const server = http.createServer(async (req, res) => {
         pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: copiedFile });
       }
       schedulePersistState();
+      markVaultIndexDirty();
+      lastSyncPayloadSig = '';
       res.writeHead(destResolved.type === 'not_found' ? 201 : 204);
       return res.end();
     }
@@ -1554,6 +1627,8 @@ const server = http.createServer(async (req, res) => {
         newFoldersToAdd.forEach(cf => pendingExplorerEvents.push({ type: 'CREATE_FOLDER', folder: cf }));
         newFilesToAdd.forEach(cf => pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: cf }));
       }
+      markVaultIndexDirty();
+      lastSyncPayloadSig = '';
       schedulePersistState();
       res.writeHead(destResolved.type === 'not_found' ? 201 : 204);
       return res.end();
@@ -1610,6 +1685,8 @@ const server = http.createServer(async (req, res) => {
       updateMountedDrivesStorageSubtitle();
     }
 
+    markVaultIndexDirty();
+    lastSyncPayloadSig = '';
     schedulePersistState();
     res.writeHead(204);
     return res.end();

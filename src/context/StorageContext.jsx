@@ -6,9 +6,11 @@ import {
   initDB,
   getAllFiles,
   saveFile as dbSaveFile,
+  saveFilesBulk,
   deleteFile as dbDeleteFile,
   getAllFolders,
   saveFolder as dbSaveFolder,
+  saveFoldersBulk,
   deleteFolder as dbDeleteFolder,
   logActivityDB,
   getActivityLogsDB,
@@ -26,6 +28,8 @@ import {
   fetchFilesFromSupabaseWithStatus,
   fetchFoldersFromSupabaseWithStatus,
   fetchActivityLogsFromSupabase,
+  mapSupabaseFileRow,
+  mapSupabaseFolderRow,
   subscribeToSupabaseRealtime,
   uploadFileBlobToSupabase,
   downloadFileBlobFromSupabase
@@ -80,6 +84,10 @@ export function StorageProvider({ children }) {
   const pendingCloudUploadsRef = React.useRef(0);
   const beforeUnloadHandlerRef = React.useRef(null);
   const bridgeProbeFailedCountRef = React.useRef(0);
+  const lastFocusReloadAtRef = React.useRef(0);
+  const lastPushedBridgeSigRef = React.useRef('');
+  const cardBlobQueueRef = React.useRef([]);
+  const activeCardBlobFetchesRef = React.useRef(0);
   const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
   filesRef.current = files;
   foldersRef.current = folders;
@@ -447,6 +455,7 @@ export function StorageProvider({ children }) {
       });
       zombieFileIds.forEach(id => dbDeleteFile(id));
 
+      const filesToPersist = [];
       remoteFiles.forEach(rf => {
         if (recentlyDeletedIdsRef.current.has(rf.id)) return;
         const existing = fileMap.get(rf.id);
@@ -472,13 +481,14 @@ export function StorageProvider({ children }) {
           originalMime: rf.originalMime || existing?.originalMime || null,
           sha256: rf.sha256 || existing?.sha256 || null,
           blob: remoteChanged ? null : (existing?.blob instanceof Blob ? existing.blob : (rf.blob || null)),
-          ...(remoteChanged ? { invalidateBlob: true } : {}),
           syncedToCloud: true
         };
         fileMap.set(rf.id, merged);
-        dbSaveFile(merged);
-        delete merged.invalidateBlob;
+        filesToPersist.push(remoteChanged ? { ...merged, invalidateBlob: true } : merged);
       });
+      if (filesToPersist.length > 0) {
+        saveFilesBulk(filesToPersist);
+      }
 
       // Merge local + remote folders (purge permanently deleted remote folders)
       const folderMap = new Map();
@@ -496,6 +506,7 @@ export function StorageProvider({ children }) {
       });
       zombieFolderIds.forEach(id => dbDeleteFolder(id));
 
+      const foldersToPersist = [];
       remoteFolders.forEach(rf => {
         if (recentlyDeletedIdsRef.current.has(rf.id)) return;
         const existing = folderMap.get(rf.id);
@@ -506,8 +517,11 @@ export function StorageProvider({ children }) {
           syncedToCloud: true
         };
         folderMap.set(rf.id, merged);
-        dbSaveFolder(merged);
+        foldersToPersist.push(merged);
       });
+      if (foldersToPersist.length > 0) {
+        saveFoldersBulk(foldersToPersist);
+      }
 
       // Merge logs
       const logMap = new Map();
@@ -601,39 +615,110 @@ export function StorageProvider({ children }) {
 
     reloadVaultRef.current();
 
-    // Debounce: avoid hammering IDB on rapid realtime bursts
+    // Throttled focus sync so switching tabs refreshes silently without hammering DB
     let debounceTimer = null;
-    const debouncedReload = () => {
+    const throttledFocusReload = () => {
+      const nowMs = Date.now();
+      if (nowMs - lastFocusReloadAtRef.current < 8000) return;
+      lastFocusReloadAtRef.current = nowMs;
       clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => reloadVaultRef.current(), 300);
+      debounceTimer = setTimeout(() => reloadVaultRef.current(), 250);
     };
 
+    // Instant O(1) Realtime Patching (no full vault reloads on single-item changes)
     const unsubscribe = subscribeToSupabaseRealtime(user.id, (payload) => {
-      if (payload?.eventType === 'DELETE' && payload?.old?.id) {
+      if (!payload) return;
+
+      if (payload.eventType === 'DELETE' && payload.old?.id) {
         const deletedId = payload.old.id;
         recentlyDeletedIdsRef.current.add(deletedId);
         if (payload.table === 'vault_files') {
           dbDeleteFile(deletedId);
+          filesRef.current = filesRef.current.filter(f => f.id !== deletedId);
           setFiles(prev => prev.filter(f => f.id !== deletedId));
         } else if (payload.table === 'vault_folders') {
           dbDeleteFolder(deletedId);
+          foldersRef.current = foldersRef.current.filter(f => f.id !== deletedId);
           setFolders(prev => prev.filter(f => f.id !== deletedId));
         }
+        return;
       }
-      debouncedReload();
+
+      if (payload.table === 'vault_files' && payload.new) {
+        const rf = mapSupabaseFileRow(payload.new);
+        if (!rf || recentlyDeletedIdsRef.current.has(rf.id)) return;
+        const existing = filesRef.current.find(f => f.id === rf.id);
+        const remoteChanged = Boolean(
+          existing &&
+            ((rf.telegramFileId && existing.telegramFileId && rf.telegramFileId !== existing.telegramFileId) ||
+              (rf.storagePath && existing.storagePath && rf.storagePath !== existing.storagePath) ||
+              (rf.size !== undefined && existing.size !== undefined && rf.size !== existing.size) ||
+              (rf.updatedAt &&
+                existing.updatedAt &&
+                new Date(rf.updatedAt).getTime() - new Date(existing.updatedAt).getTime() > 1500))
+        );
+        const merged = {
+          ...existing,
+          ...rf,
+          telegramFileId: rf.telegramFileId || existing?.telegramFileId || null,
+          parts: rf.parts || existing?.parts || null,
+          isChunked: rf.isChunked || existing?.isChunked || false,
+          storageProvider: rf.storageProvider || existing?.storageProvider || null,
+          isEncrypted: rf.isEncrypted ?? existing?.isEncrypted ?? false,
+          originalName: rf.originalName || existing?.originalName || null,
+          originalMime: rf.originalMime || existing?.originalMime || null,
+          sha256: rf.sha256 || existing?.sha256 || null,
+          blob: remoteChanged ? null : (existing?.blob instanceof Blob ? existing.blob : null),
+          syncedToCloud: true
+        };
+        filesRef.current = [merged, ...filesRef.current.filter(f => f.id !== merged.id)];
+        setFiles(prev => [merged, ...prev.filter(f => f.id !== merged.id)]);
+        dbSaveFile(remoteChanged ? { ...merged, invalidateBlob: true } : merged);
+        return;
+      }
+
+      if (payload.table === 'vault_folders' && payload.new) {
+        const rf = mapSupabaseFolderRow(payload.new);
+        if (!rf || recentlyDeletedIdsRef.current.has(rf.id)) return;
+        const existing = foldersRef.current.find(f => f.id === rf.id);
+        const merged = {
+          ...existing,
+          ...rf,
+          category: rf.category || existing?.category || 'all',
+          syncedToCloud: true
+        };
+        foldersRef.current = [merged, ...foldersRef.current.filter(f => f.id !== merged.id)];
+        setFolders(prev => [merged, ...prev.filter(f => f.id !== merged.id)]);
+        dbSaveFolder(merged);
+        return;
+      }
+
+      if (payload.table === 'activity_logs' && payload.new && payload.eventType === 'INSERT') {
+        const row = payload.new;
+        const mappedLog = {
+          id: row.id,
+          userId: row.user_id,
+          action: row.action,
+          details: row.details,
+          timestamp: row.timestamp,
+          status: row.status
+        };
+        logActivityDB(mappedLog);
+        setActivityLogs(prev => prev.some(l => l.id === mappedLog.id) ? prev : [mappedLog, ...prev]);
+      }
     });
 
     const handleVaultFocus = () => {
       if (document.visibilityState === 'visible') {
-        debouncedReload();
+        throttledFocusReload();
       }
     };
-    window.addEventListener('focus', debouncedReload);
+    window.addEventListener('focus', throttledFocusReload);
     document.addEventListener('visibilitychange', handleVaultFocus);
 
     return () => {
       clearTimeout(debounceTimer);
-      window.removeEventListener('focus', debouncedReload);
+      window.removeEventListener('focus', throttledFocusReload);
       document.removeEventListener('visibilitychange', handleVaultFocus);
       unsubscribe();
     };
@@ -665,7 +750,7 @@ export function StorageProvider({ children }) {
     };
 
     const pushAndPullBridge = async (skipPushIfEvents = true) => {
-      if (isSyncing || cancelled || stopped) return;
+      if (isSyncing || cancelled || stopped || document.visibilityState === 'hidden') return;
       isSyncing = true;
       try {
         // 1. PULL FIRST: Drain Windows Explorer mutations (paste, create folder, rename, move, delete)
@@ -681,6 +766,7 @@ export function StorageProvider({ children }) {
 
         if (events.length > 0) {
           lastExplorerPullAtRef.current = Date.now();
+          lastPushedBridgeSigRef.current = '';
           for (const evt of events) {
             if (evt.type === 'UPSERT_FILE' && evt.file) {
               const existingLocal = filesRef.current.find(f => f.id === evt.file.id);
@@ -794,7 +880,22 @@ export function StorageProvider({ children }) {
         const activeFold = (foldersRef.current || []).filter(fd => !fd.inTrash);
         const totalB = activeF.reduce((acc, f) => acc + (f.size || 0), 0);
 
-        await fetch('http://127.0.0.1:8080/api/sync', {
+        let syncSig = `${planObj.quotaBytes}|${totalB}|${planObj.displayName}|${activeFold.length}:${activeF.length}`;
+        for (let i = 0; i < activeFold.length; i++) {
+          const fd = activeFold[i];
+          syncSig += `|d:${fd.id}:${fd.name}:${fd.parentId || ''}:${fd.updatedAt || ''}`;
+        }
+        for (let i = 0; i < activeF.length; i++) {
+          const f = activeF[i];
+          syncSig += `|f:${f.id}:${f.name}:${f.folderId || ''}:${f.updatedAt || ''}:${f.telegramFileId ? 1 : 0}`;
+        }
+
+        if (syncSig === lastPushedBridgeSigRef.current) {
+          isSyncing = false;
+          return;
+        }
+
+        const syncRes = await fetch('http://127.0.0.1:8080/api/sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -824,6 +925,9 @@ export function StorageProvider({ children }) {
             planName: planObj.displayName
           })
         });
+        if (syncRes.ok) {
+          lastPushedBridgeSigRef.current = syncSig;
+        }
       } catch {
         // Local bridge daemon not active — back off cleanly so console/network stays quiet
         handleBridgeUnavailable();
@@ -832,11 +936,18 @@ export function StorageProvider({ children }) {
       }
     };
 
-    interval = setInterval(pushAndPullBridge, 1800);
+    const handleBridgeWake = () => {
+      if (document.visibilityState === 'visible') {
+        pushAndPullBridge();
+      }
+    };
+    document.addEventListener('visibilitychange', handleBridgeWake);
+    interval = setInterval(pushAndPullBridge, 2500);
     pushAndPullBridge();
     return () => {
       cancelled = true;
       stopped = true;
+      document.removeEventListener('visibilitychange', handleBridgeWake);
       if (interval) clearInterval(interval);
     };
   }, [user, bridgeReconnectNonce]);
@@ -965,7 +1076,7 @@ export function StorageProvider({ children }) {
       totalBytes += f.size || f.blob?.size || 0;
     }
 
-    const IDB_BLOB_LIMIT = 200 * 1024 * 1024;
+    const IDB_BLOB_LIMIT = 50 * 1024 * 1024;
     const addedRecords = [];
     let loadedBytes = 0;
 
@@ -1054,9 +1165,9 @@ export function StorageProvider({ children }) {
       // Optimistic UI state update in bulk
       setFiles(prev => [...batchRecords, ...prev]);
 
-      // Save chunk to IDB concurrently (skip storing raw blobs > 200 MB in IndexedDB to prevent browser QuotaExceededError)
-      await Promise.all(
-        batchRecords.map(r => dbSaveFile(r.size > IDB_BLOB_LIMIT ? { ...r, blob: null } : r))
+      // Save chunk metadata + small blobs in ONE batched IndexedDB transaction (files >50 MB stream without bloating browser storage)
+      await saveFilesBulk(
+        batchRecords.map(r => (r.size > IDB_BLOB_LIMIT ? { ...r, blob: null } : r))
       );
 
       // Update progress bar state
@@ -1078,64 +1189,77 @@ export function StorageProvider({ children }) {
       await new Promise(r => setTimeout(r, 0));
     }
 
-    // Background cloud sync: unlimited-GB chunked streaming to Telegram Cloud + Supabase metadata sync
+    // Background cloud sync: 3-concurrent file pool streaming unlimited-GB chunks to Telegram Cloud + Supabase
     const hasLargeCloudUploads = addedRecords.some(r => (r.size || 0) > 3.5 * 1024 * 1024);
+    let nextUploadIdx = 0;
+    let lastProgUiAt = 0;
+    const MAX_CONCURRENT_FILE_UPLOADS = 3;
+    const workerCount = Math.min(MAX_CONCURRENT_FILE_UPLOADS, addedRecords.length);
 
-    const cloudSyncPromises = addedRecords.map((r, rIdx) =>
-      trackCloudUpload(
-        (async () => {
-          const isOversizeForIdb = (r.size || 0) > IDB_BLOB_LIMIT;
-          const recordForStorage = isOversizeForIdb ? { ...r, blob: null } : r;
+    const cloudSyncPromises = Array.from({ length: workerCount }, async () => {
+      while (nextUploadIdx < addedRecords.length) {
+        const rIdx = nextUploadIdx++;
+        const r = addedRecords[rIdx];
+        await trackCloudUpload(
+          (async () => {
+            const isOversizeForIdb = (r.size || 0) > IDB_BLOB_LIMIT;
+            const recordForStorage = isOversizeForIdb ? { ...r, blob: null } : r;
 
-          const syncedInitial = await syncFileToSupabase(recordForStorage);
-          if (syncedInitial) {
-            r.syncedToCloud = true;
-            await dbSaveFile(isOversizeForIdb ? { ...r, blob: null, syncedToCloud: true } : r);
-            setFiles(prev => prev.map(f => f.id === r.id ? { ...f, syncedToCloud: true } : f));
-          }
-          if (r.blob && isTelegramCloudEnabled()) {
-            const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
-              if (hasLargeCloudUploads && prog) {
-                const cloudProg = {
-                  active: true,
-                  fileName: `${r.name} (Chunk ${prog.chunk}/${prog.totalChunks})`,
-                  fileIndex: rIdx + 1,
-                  totalFiles,
-                  loadedBytes: Math.round((prog.percentage / 100) * (r.size || 0)),
-                  totalBytes: r.size || 0,
-                  percentage: prog.percentage
-                };
-                setUploadProgress(cloudProg);
-                if (onProgress) onProgress(cloudProg);
+            const syncedInitial = await syncFileToSupabase(recordForStorage);
+            if (syncedInitial) {
+              r.syncedToCloud = true;
+              await dbSaveFile(isOversizeForIdb ? { ...r, blob: null, syncedToCloud: true } : r);
+              setFiles(prev => prev.map(f => f.id === r.id ? { ...f, syncedToCloud: true } : f));
+            }
+            if (r.blob && isTelegramCloudEnabled()) {
+              const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
+                if (hasLargeCloudUploads && prog) {
+                  const nowMs = Date.now();
+                  if (prog.percentage < 100 && nowMs - lastProgUiAt < 200) return;
+                  lastProgUiAt = nowMs;
+                  const cloudProg = {
+                    active: true,
+                    fileName: `${r.name} (Chunk ${prog.chunk}/${prog.totalChunks})`,
+                    fileIndex: rIdx + 1,
+                    totalFiles,
+                    loadedBytes: Math.round((prog.percentage / 100) * (r.size || 0)),
+                    totalBytes: r.size || 0,
+                    percentage: prog.percentage
+                  };
+                  setUploadProgress(cloudProg);
+                  if (onProgress) onProgress(cloudProg);
+                }
+              });
+              if (tgResult && tgResult.fileId) {
+                r.storageProvider = 'telegram';
+                r.telegramFileId = tgResult.fileId;
+                r.telegramMessageId = tgResult.messageId;
+                r.parts = tgResult.parts || null;
+                r.isChunked = tgResult.isChunked || false;
+                const finalRecord = isOversizeForIdb ? { ...r, blob: null } : r;
+                if (isOversizeForIdb) r.blob = null;
+                const syncedFinal = await syncFileToSupabase(finalRecord);
+                if (syncedFinal) finalRecord.syncedToCloud = true;
+                await dbSaveFile(finalRecord);
+                setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...finalRecord } : f));
               }
-            });
-            if (tgResult && tgResult.fileId) {
-              r.storageProvider = 'telegram';
-              r.telegramFileId = tgResult.fileId;
-              r.telegramMessageId = tgResult.messageId;
-              r.parts = tgResult.parts || null;
-              r.isChunked = tgResult.isChunked || false;
-              const finalRecord = isOversizeForIdb ? { ...r, blob: null } : r;
-              const syncedFinal = await syncFileToSupabase(finalRecord);
-              if (syncedFinal) finalRecord.syncedToCloud = true;
-              await dbSaveFile(finalRecord);
-              setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...finalRecord } : f));
+            } else if (r.blob) {
+              const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
+              if (storagePath) {
+                r.storagePath = storagePath;
+                const finalRecord = isOversizeForIdb ? { ...r, blob: null } : r;
+                if (isOversizeForIdb) r.blob = null;
+                const syncedFinal = await syncFileToSupabase(finalRecord);
+                if (syncedFinal) finalRecord.syncedToCloud = true;
+                await dbSaveFile(finalRecord);
+                setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...finalRecord } : f));
+              }
             }
-          } else if (r.blob) {
-            const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
-            if (storagePath) {
-              r.storagePath = storagePath;
-              const finalRecord = isOversizeForIdb ? { ...r, blob: null } : r;
-              const syncedFinal = await syncFileToSupabase(finalRecord);
-              if (syncedFinal) finalRecord.syncedToCloud = true;
-              await dbSaveFile(finalRecord);
-              setFiles(prev => prev.map(f => f.id === r.id ? { ...f, ...finalRecord } : f));
-            }
-          }
-        })(),
-        r.name
-      )
-    );
+          })(),
+          r.name
+        );
+      }
+    });
 
     if (!hasLargeCloudUploads) {
       addToast(`Saved ${addedRecords.length} file(s) locally — syncing to Cloud Vault...`, 'info');
@@ -1226,6 +1350,31 @@ export function StorageProvider({ children }) {
       }
     }
   }, []);
+
+  // Concurrency-capped background hydration for grid cards (max 3 concurrent) so opening files stays instant
+  const ensureCardBlob = useCallback((file) => {
+    if (!file) return Promise.resolve(null);
+    if (file.blob instanceof Blob) return ensureFileBlob(file);
+
+    return new Promise((resolve) => {
+      const pump = () => {
+        while (activeCardBlobFetchesRef.current < 3 && cardBlobQueueRef.current.length > 0) {
+          const item = cardBlobQueueRef.current.shift();
+          activeCardBlobFetchesRef.current += 1;
+          ensureFileBlob(item.file)
+            .then(item.resolve)
+            .catch(() => item.resolve(null))
+            .finally(() => {
+              activeCardBlobFetchesRef.current = Math.max(0, activeCardBlobFetchesRef.current - 1);
+              pump();
+            });
+        }
+      };
+
+      cardBlobQueueRef.current.push({ file, resolve });
+      pump();
+    });
+  }, [ensureFileBlob]);
 
   /**
    * Unified download trigger for any file (in-memory, Supabase, or chunked Telegram)
@@ -2031,6 +2180,7 @@ export function StorageProvider({ children }) {
       clearActivityLogs,
       reloadVault,
       ensureFileBlob,
+      ensureCardBlob,
       confirmDialog,
       requestConfirm,
       closeConfirmDialog

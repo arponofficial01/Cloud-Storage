@@ -158,10 +158,23 @@ async function uploadSliceViaProxy(sliceBlob, sliceName, caption, maxRetries = 3
   return null;
 }
 
+async function runConcurrentPool(totalCount, concurrency, workerFn) {
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), totalCount);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < totalCount) {
+        const idx = nextIndex++;
+        await workerFn(idx);
+      }
+    })
+  );
+}
+
 /**
  * Uploads a file (or Blob) of ANY size to Cloud Vault.
- * - Uses secure server-side proxy (/api/telegram-upload -> 3.5 MB chunks) when no client token is needed.
- * - Falls back to direct Bot API upload (19 MB chunks) if user/local env specifies custom credentials.
+ * - Uses secure server-side proxy (/api/telegram-upload -> 3.5 MB chunks, 4 concurrent workers) when no client token is needed.
+ * - Uses direct Bot API upload (19 MB chunks, 4 concurrent workers) when credentials are available.
  */
 export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = null) => {
   const config = getTelegramConfig();
@@ -192,8 +205,9 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
         throw new Error('Cloud storage proxy unavailable.');
       }
     } else if (!hasDirectCreds) {
-      const parts = [];
-      for (let i = 0; i < totalChunks; i++) {
+      const parts = new Array(totalChunks);
+      let completedCount = 0;
+      await runConcurrentPool(totalChunks, 4, async (i) => {
         const start = i * PROXY_CHUNK_SIZE;
         const end = Math.min(fileSize, start + PROXY_CHUNK_SIZE);
         const chunkBlob = fileOrBlob.slice(start, end);
@@ -203,17 +217,17 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
         if (!proxied?.fileId) {
           throw new Error(`Failed to upload chunk ${i + 1} of ${totalChunks} via cloud proxy.`);
         }
-        parts.push({
+        parts[i] = {
           partIndex: i,
           fileId: proxied.fileId,
           messageId: proxied.messageId,
           size: end - start
-        });
+        };
+        completedCount++;
         if (onProgress) {
-          onProgress({ percentage: Math.round(((i + 1) / totalChunks) * 100), chunk: i + 1, totalChunks });
+          onProgress({ percentage: Math.round((completedCount / totalChunks) * 100), chunk: completedCount, totalChunks });
         }
-        if (i < totalChunks - 1) await new Promise(r => setTimeout(r, 250));
-      }
+      });
       return {
         fileId: parts[0].fileId,
         parts,
@@ -251,11 +265,12 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
       isChunked: false
     };
   } else {
-    // Multi-Part Slicing Engine
+    // Parallel Multi-Part Slicing Engine (4 concurrent 19 MB chunk uploads)
     const totalChunks = Math.ceil(fileSize / DIRECT_CHUNK_SIZE);
-    const parts = [];
+    const parts = new Array(totalChunks);
+    let completedCount = 0;
 
-    for (let i = 0; i < totalChunks; i++) {
+    await runConcurrentPool(totalChunks, 4, async (i) => {
       const start = i * DIRECT_CHUNK_SIZE;
       const end = Math.min(fileSize, start + DIRECT_CHUNK_SIZE);
       const chunkBlob = fileOrBlob.slice(start, end);
@@ -277,25 +292,22 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
       }
 
       const doc = data.result.document || data.result;
-      parts.push({
+      parts[i] = {
         partIndex: i,
         fileId: doc.file_id,
         messageId: data.result.message_id,
         size: end - start
-      });
+      };
+      completedCount++;
 
       if (onProgress) {
         onProgress({
-          percentage: Math.round(((i + 1) / totalChunks) * 100),
-          chunk: i + 1,
+          percentage: Math.round((completedCount / totalChunks) * 100),
+          chunk: completedCount,
           totalChunks
         });
       }
-
-      if (i < totalChunks - 1) {
-        await new Promise(r => setTimeout(r, 350));
-      }
-    }
+    });
 
     return {
       fileId: parts[0].fileId,
@@ -407,18 +419,15 @@ export const downloadTelegramFileBlob = async (fileRecord) => {
     return await fetchTelegramBinaryBlob(fileRecord.telegramFileId, fileRecord.name, resolvedMime);
   }
 
-  // Multi-part reassembly with concurrent fetching (max 3 at once for high speed)
+  // Multi-part reassembly with concurrent worker pool (max 6 concurrent for instant mobile/desktop open)
   if (fileRecord.parts && fileRecord.parts.length > 0) {
     const sortedParts = [...fileRecord.parts].sort((a, b) => a.partIndex - b.partIndex);
     const chunkBlobs = new Array(sortedParts.length);
 
-    const CONCURRENCY = 3;
-    for (let i = 0; i < sortedParts.length; i += CONCURRENCY) {
-      const slice = sortedParts.slice(i, i + CONCURRENCY);
-      await Promise.all(slice.map(async (part) => {
-        chunkBlobs[part.partIndex] = await fetchTelegramBinaryBlob(part.fileId, '', 'application/octet-stream');
-      }));
-    }
+    await runConcurrentPool(sortedParts.length, 6, async (idx) => {
+      const part = sortedParts[idx];
+      chunkBlobs[idx] = await fetchTelegramBinaryBlob(part.fileId, '', 'application/octet-stream');
+    });
 
     return new Blob(chunkBlobs, { type: resolvedMime });
   }

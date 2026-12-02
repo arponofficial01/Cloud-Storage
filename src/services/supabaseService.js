@@ -160,84 +160,119 @@ export async function deleteFolderFromSupabase(id) {
   }
 }
 
-// ── Fetch Files for User (with reachability status to prevent zombie resurrection) ──
+// ── O(1) Row Mappers (Shared across Paginated Fetches & Realtime Patches) ────
+export function mapSupabaseFileRow(item) {
+  if (!item) return null;
+  const rawPath = item.storage_path || null;
+  let storageProvider = null;
+  let telegramFileId = null;
+  let telegramMessageId = null;
+  let parts = null;
+  let isChunked = false;
+  let isEncrypted = Boolean(item.name?.endsWith('.sbank.enc'));
+  let originalName = null;
+  let originalMime = null;
+  let sha256 = null;
+  let storagePath = rawPath;
+
+  if (typeof rawPath === 'string' && rawPath.startsWith('tg:')) {
+    storageProvider = 'telegram';
+    telegramFileId = rawPath.slice(3);
+    storagePath = null;
+  } else if (typeof rawPath === 'string' && rawPath.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawPath);
+      if (parsed && (parsed.tg || parsed.parts)) {
+        storageProvider = 'telegram';
+        telegramFileId = parsed.tg || null;
+        telegramMessageId = parsed.msg || null;
+        parts = Array.isArray(parsed.parts) ? parsed.parts : null;
+        isChunked = Boolean(parts && parts.length > 0);
+        isEncrypted = Boolean(parsed.enc || item.name?.endsWith('.sbank.enc'));
+        originalName = parsed.origName || null;
+        originalMime = parsed.origMime || null;
+        sha256 = parsed.sha256 || null;
+        storagePath = null;
+      }
+    } catch {}
+  }
+
+  return {
+    id:                item.id,
+    userId:            item.user_id,
+    folderId:          item.folder_id,
+    name:              item.name,
+    type:              item.type,
+    category:          item.category,
+    size:              item.size,
+    storagePath,
+    storageProvider,
+    telegramFileId,
+    telegramMessageId,
+    parts,
+    isChunked,
+    isEncrypted,
+    originalName,
+    originalMime,
+    sha256,
+    starred:           !!item.starred,
+    inTrash:           !!item.in_trash,
+    createdAt:         item.created_at,
+    updatedAt:         item.updated_at,
+    tags:              Array.isArray(item.tags) ? item.tags : [],
+    syncedToCloud:     true
+  };
+}
+
+export function mapSupabaseFolderRow(item) {
+  if (!item) return null;
+  const rawColor = item.color || '#6366f1';
+  const [cleanColor, decodedCat] = rawColor.includes('|')
+    ? rawColor.split('|')
+    : [rawColor, 'all'];
+
+  return {
+    id:            item.id,
+    userId:        item.user_id,
+    parentId:      item.parent_id,
+    name:          item.name,
+    color:         cleanColor || '#6366f1',
+    category:      decodedCat || 'all',
+    starred:       !!item.starred,
+    inTrash:       !!item.in_trash,
+    createdAt:     item.created_at,
+    updatedAt:     item.updated_at,
+    syncedToCloud: true
+  };
+}
+
+// ── Paginated Fetch Files for User (handles >1,000 rows without truncation) ───
 export async function fetchFilesFromSupabaseWithStatus(userId) {
   if (!userId) return { ok: false, items: [] };
+  const PAGE_SIZE = 1000;
+  const MAX_ROWS = 50000;
   try {
-    const { data, error } = await withTimeout(
-      supabase
-        .from('vault_files')
-        .select('*')
-        .eq('user_id', userId),
-      4500
-    );
+    const allRows = [];
+    for (let offset = 0; offset < MAX_ROWS; offset += PAGE_SIZE) {
+      const { data, error } = await withTimeout(
+        supabase
+          .from('vault_files')
+          .select('*')
+          .eq('user_id', userId)
+          .order('id', { ascending: true })
+          .range(offset, offset + PAGE_SIZE - 1),
+        15000
+      );
 
-    if (error || !Array.isArray(data)) {
-      return { ok: false, items: [] };
-    }
-
-    const items = data.map(item => {
-      const rawPath = item.storage_path || null;
-      let storageProvider = null;
-      let telegramFileId = null;
-      let telegramMessageId = null;
-      let parts = null;
-      let isChunked = false;
-      let isEncrypted = Boolean(item.name?.endsWith('.sbank.enc'));
-      let originalName = null;
-      let originalMime = null;
-      let sha256 = null;
-      let storagePath = rawPath;
-
-      if (typeof rawPath === 'string' && rawPath.startsWith('tg:')) {
-        storageProvider = 'telegram';
-        telegramFileId = rawPath.slice(3);
-        storagePath = null;
-      } else if (typeof rawPath === 'string' && rawPath.startsWith('{')) {
-        try {
-          const parsed = JSON.parse(rawPath);
-          if (parsed && (parsed.tg || parsed.parts)) {
-            storageProvider = 'telegram';
-            telegramFileId = parsed.tg || null;
-            telegramMessageId = parsed.msg || null;
-            parts = Array.isArray(parsed.parts) ? parsed.parts : null;
-            isChunked = Boolean(parts && parts.length > 0);
-            isEncrypted = Boolean(parsed.enc || item.name?.endsWith('.sbank.enc'));
-            originalName = parsed.origName || null;
-            originalMime = parsed.origMime || null;
-            sha256 = parsed.sha256 || null;
-            storagePath = null;
-          }
-        } catch {}
+      if (error || !Array.isArray(data)) {
+        return { ok: false, items: [] };
       }
 
-      return {
-        id:                item.id,
-        userId:            item.user_id,
-        folderId:          item.folder_id,
-        name:              item.name,
-        type:              item.type,
-        category:          item.category,
-        size:              item.size,
-        storagePath,
-        storageProvider,
-        telegramFileId,
-        telegramMessageId,
-        parts,
-        isChunked,
-        isEncrypted,
-        originalName,
-        originalMime,
-        sha256,
-        starred:           !!item.starred,
-        inTrash:           !!item.in_trash,
-        createdAt:         item.created_at,
-        updatedAt:         item.updated_at,
-        tags:              Array.isArray(item.tags) ? item.tags : [],
-        syncedToCloud:     true
-      };
-    });
-    return { ok: true, items };
+      allRows.push(...data);
+      if (data.length < PAGE_SIZE) break;
+    }
+
+    return { ok: true, items: allRows.map(mapSupabaseFileRow) };
   } catch {
     return { ok: false, items: [] };
   }
@@ -248,43 +283,33 @@ export async function fetchFilesFromSupabase(userId) {
   return res.items;
 }
 
-// ── Fetch Folders for User (with reachability status) ─────────────────────────
+// ── Paginated Fetch Folders for User (handles >1,000 rows without truncation) ─
 export async function fetchFoldersFromSupabaseWithStatus(userId) {
   if (!userId) return { ok: false, items: [] };
+  const PAGE_SIZE = 1000;
+  const MAX_ROWS = 50000;
   try {
-    const { data, error } = await withTimeout(
-      supabase
-        .from('vault_folders')
-        .select('*')
-        .eq('user_id', userId),
-      4500
-    );
+    const allRows = [];
+    for (let offset = 0; offset < MAX_ROWS; offset += PAGE_SIZE) {
+      const { data, error } = await withTimeout(
+        supabase
+          .from('vault_folders')
+          .select('*')
+          .eq('user_id', userId)
+          .order('id', { ascending: true })
+          .range(offset, offset + PAGE_SIZE - 1),
+        15000
+      );
 
-    if (error || !Array.isArray(data)) {
-      return { ok: false, items: [] };
+      if (error || !Array.isArray(data)) {
+        return { ok: false, items: [] };
+      }
+
+      allRows.push(...data);
+      if (data.length < PAGE_SIZE) break;
     }
 
-    const items = data.map(item => {
-      const rawColor = item.color || '#6366f1';
-      const [cleanColor, decodedCat] = rawColor.includes('|')
-        ? rawColor.split('|')
-        : [rawColor, 'all'];
-
-      return {
-        id:            item.id,
-        userId:        item.user_id,
-        parentId:      item.parent_id,
-        name:          item.name,
-        color:         cleanColor || '#6366f1',
-        category:      decodedCat || 'all',
-        starred:       !!item.starred,
-        inTrash:       !!item.in_trash,
-        createdAt:     item.created_at,
-        updatedAt:     item.updated_at,
-        syncedToCloud: true
-      };
-    });
-    return { ok: true, items };
+    return { ok: true, items: allRows.map(mapSupabaseFolderRow) };
   } catch {
     return { ok: false, items: [] };
   }
