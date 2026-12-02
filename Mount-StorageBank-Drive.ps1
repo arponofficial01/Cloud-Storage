@@ -83,10 +83,13 @@ Set-ItemProperty -Path $nsPath -Name "(default)" -Value $DriveName -Force
 
 Write-Host "SUCCESS: $DriveName is now mounted under 'This PC > Devices and drives'!" -ForegroundColor Green
 
-# Check Windows WebClient 50 MB default limit (read-only check; run Fix-WebDAV-4GB-Limit.ps1 to raise to 4 GB)
+# Automatically upgrade Windows WebClient 50 MB cap to 4 GB on first mount if needed
 $webClientLimit = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -Name "FileSizeLimitInBytes" -ErrorAction SilentlyContinue).FileSizeLimitInBytes
 if ($null -eq $webClientLimit -or [uint32]$webClientLimit -lt 100000000) {
-    Write-Host "TIP: Windows defaults WebDAV file size to 50 MB. Run .\Fix-WebDAV-4GB-Limit.ps1 once as Admin to allow files up to 4 GB." -ForegroundColor Yellow
+    Write-Host "Enabling 4 GB large-file support in Windows Explorer (click Yes on prompt)..." -ForegroundColor Yellow
+    try {
+        Start-Process powershell.exe -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-Command","Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters' -Name 'FileSizeLimitInBytes' -Value 0xFFFFFFFF -Type DWord -Force; Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue" -Verb RunAs -Wait
+    } catch {}
 }
 
 Start-Process "explorer.exe" "shell:MyComputerFolder"

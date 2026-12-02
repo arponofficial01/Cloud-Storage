@@ -574,9 +574,69 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
       driveRecord,
       ...vaultState.mountedDrives.filter(d => d.driveLetter !== fullLetter)
     ];
+    if (openExplorer && !is4gbEnabled) {
+      enableWindows4gbLimit();
+    }
     if (callback) callback(err, driveRecord);
   });
 }
+
+let webdavLimitBytes = 50000000;
+let is4gbEnabled = false;
+let upgrading4gb = false;
+
+function refreshWebDavLimit(cb) {
+  exec('reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" /v FileSizeLimitInBytes', (err, stdout) => {
+    if (!err && stdout) {
+      const hexMatch = stdout.match(/FileSizeLimitInBytes\s+REG_DWORD\s+0x([0-9a-fA-F]+)/i);
+      if (hexMatch) {
+        webdavLimitBytes = parseInt(hexMatch[1], 16);
+      } else {
+        const decMatch = stdout.match(/FileSizeLimitInBytes\s+REG_DWORD\s+(\d+)/i);
+        if (decMatch) webdavLimitBytes = parseInt(decMatch[1], 10);
+      }
+      is4gbEnabled = webdavLimitBytes >= 100000000;
+    }
+    if (cb) cb(is4gbEnabled, webdavLimitBytes);
+  });
+}
+
+function enableWindows4gbLimit(cb) {
+  if (upgrading4gb) {
+    return refreshWebDavLimit((enabled, bytes) => cb && cb({ ok: enabled, is4gbEnabled: enabled, webdavLimitBytes: bytes }));
+  }
+  upgrading4gb = true;
+  try {
+    if (!fs.existsSync(STORAGEBANK_DATA_DIR)) {
+      fs.mkdirSync(STORAGEBANK_DATA_DIR, { recursive: true });
+    }
+    const psFile = path.join(STORAGEBANK_DATA_DIR, 'enable-4gb-webdav.ps1');
+    fs.writeFileSync(
+      psFile,
+      [
+        '$p = "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters"',
+        'if (!(Test-Path $p)) { New-Item -Path $p -Force | Out-Null }',
+        'Set-ItemProperty -Path $p -Name "FileSizeLimitInBytes" -Value 0xFFFFFFFF -Type DWord -Force',
+        'Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue'
+      ].join('\r\n'),
+      'utf8'
+    );
+    exec(
+      `powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','${psFile.replace(/'/g, "''")}' -Verb RunAs -Wait"`,
+      () => {
+        upgrading4gb = false;
+        refreshWebDavLimit((enabled, bytes) => {
+          if (cb) cb({ ok: enabled, is4gbEnabled: enabled, webdavLimitBytes: bytes });
+        });
+      }
+    );
+  } catch {
+    upgrading4gb = false;
+    if (cb) cb({ ok: is4gbEnabled, is4gbEnabled, webdavLimitBytes });
+  }
+}
+
+refreshWebDavLimit();
 
 let lastSyncedQuotaSig = '';
 let subtitleUpdateTimer = null;
@@ -677,11 +737,22 @@ const server = http.createServer(async (req, res) => {
         planName: vaultState.planName,
         quotaBytes: vaultState.quotaBytes,
         usedBytes: vaultState.usedBytes,
+        is4gbEnabled,
+        webdavLimitBytes,
         fileCount: vaultState.files.length,
         folderCount: vaultState.folders.length,
         mountedDrives: vaultState.mountedDrives,
         explorerEvents: events
       }));
+    }
+
+    if (method === 'POST' && cleanUrl === '/api/enable-4gb') {
+      req.resume();
+      enableWindows4gbLimit((result) => {
+        res.writeHead(200);
+        res.end(JSON.stringify(result));
+      });
+      return;
     }
 
     if (method === 'POST' && cleanUrl === '/api/sync') {
@@ -1050,9 +1121,36 @@ const server = http.createServer(async (req, res) => {
         buf = Buffer.alloc(0);
       }
 
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Type', targetFile.type || inferMimeFromName(targetFile.name));
-      res.setHeader('Content-Length', buf.length);
       res.setHeader('ETag', `"${targetFile.id}-${buf.length}"`);
+
+      const rangeHeader = req.headers['range'];
+      if (rangeHeader && method === 'GET' && buf.length > 0) {
+        const match = String(rangeHeader).match(/bytes=(\d*)-(\d*)/i);
+        if (match) {
+          let start = match[1] ? parseInt(match[1], 10) : 0;
+          let end = match[2] ? parseInt(match[2], 10) : buf.length - 1;
+          if (!match[1] && match[2]) {
+            const suffixLen = parseInt(match[2], 10);
+            start = Math.max(0, buf.length - suffixLen);
+            end = buf.length - 1;
+          }
+          end = Math.min(end, buf.length - 1);
+          if (isNaN(start) || isNaN(end) || start > end || start >= buf.length) {
+            res.setHeader('Content-Range', `bytes */${buf.length}`);
+            res.writeHead(416);
+            return res.end();
+          }
+          const slice = buf.subarray(start, end + 1);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${buf.length}`);
+          res.setHeader('Content-Length', slice.length);
+          res.writeHead(206);
+          return res.end(slice);
+        }
+      }
+
+      res.setHeader('Content-Length', buf.length);
       res.writeHead(200);
       if (method === 'HEAD') return res.end();
       return res.end(buf);

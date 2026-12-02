@@ -90,6 +90,7 @@ alter table public.vault_folders enable row level security;
 alter table public.activity_logs enable row level security;
 
 drop policy if exists "Enable access to profiles" on public.profiles;
+drop policy if exists "Users view own profile or admin" on public.profiles;
 drop policy if exists "Users manage own profile or admin" on public.profiles;
 drop policy if exists "Users insert own profile" on public.profiles;
 drop policy if exists "Users update own profile or admin" on public.profiles;

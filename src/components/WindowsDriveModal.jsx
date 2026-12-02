@@ -39,6 +39,8 @@ export function WindowsDriveModal() {
   const [bridgeOnline, setBridgeOnline] = useState(false);
   const [mountingLive, setMountingLive] = useState(false);
   const [syncingBridge, setSyncingBridge] = useState(false);
+  const [is4gbEnabled, setIs4gbEnabled] = useState(false);
+  const [enabling4gb, setEnabling4gb] = useState(false);
 
   const planInfo = getPlanQuota(user?.plan);
   const usedBytes = storageStats?.totalBytes || 0;
@@ -51,7 +53,9 @@ export function WindowsDriveModal() {
     try {
       const res = await fetch(`${BRIDGE_API}/api/status?peek=1`);
       if (!res.ok) throw new Error('Offline');
+      const statusJson = await res.json().catch(() => ({}));
       setBridgeOnline(true);
+      setIs4gbEnabled(Boolean(statusJson?.is4gbEnabled));
 
       const cleanFiles = (files || [])
         .filter(f => !f.inTrash)
@@ -166,6 +170,25 @@ export function WindowsDriveModal() {
     addToast('Synchronized vault files & storage quota with Windows Cloud Drive', 'success');
   };
 
+  const handleEnable4gb = async () => {
+    setEnabling4gb(true);
+    try {
+      const res = await fetch(`${BRIDGE_API}/api/enable-4gb`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      const enabled = Boolean(data?.is4gbEnabled);
+      setIs4gbEnabled(enabled);
+      if (enabled) {
+        addToast('Large file mode (4 GB) enabled for Z:!', 'success');
+      } else {
+        addToast('Cancelled — Windows kept the 50 MB limit.', 'warning');
+      }
+    } catch {
+      addToast('Connect Desktop Cloud Drive bridge first to enable 4 GB mode.', 'warning');
+    } finally {
+      setEnabling4gb(false);
+    }
+  };
+
   const handleUnmountDrive = async (drive) => {
     if (bridgeOnline) {
       try {
@@ -250,6 +273,10 @@ export function WindowsDriveModal() {
       `$nsPath = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace\\$Clsid"`,
       `New-Item -Path $nsPath -Force | Out-Null`,
       `Set-ItemProperty -Path $nsPath -Name "(default)" -Value $DriveName -Force`,
+      `$wcLimit = (Get-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" -Name "FileSizeLimitInBytes" -ErrorAction SilentlyContinue).FileSizeLimitInBytes`,
+      `if ($null -eq $wcLimit -or [uint32]$wcLimit -lt 100000000) {`,
+      `    try { Start-Process powershell.exe -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-Command","Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters' -Name 'FileSizeLimitInBytes' -Value 0xFFFFFFFF -Type DWord -Force; Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue" -Verb RunAs -Wait } catch {}`,
+      `}`,
       `Start-Process explorer.exe -ArgumentList "shell:MyComputerFolder"`
     ].join('\r\n');
   };
@@ -306,6 +333,10 @@ export function WindowsDriveModal() {
       `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\ShellFolder" /v "QueryForOverlay" /d "" /f >nul 2>&1`,
       `reg add "HKCU\\Software\\Classes\\CLSID\\${clsid}\\ShellFolder" /v "wantsFORPARSING" /d "" /f >nul 2>&1`,
       `reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace\\${clsid}" /ve /d "${safeName} (${letter})" /f >nul 2>&1`,
+      `reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" /v FileSizeLimitInBytes | findstr /i "0xffffffff" >nul 2>&1`,
+      `if errorlevel 1 (`,
+      `    powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-Command','Set-ItemProperty -Path ''HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters'' -Name ''FileSizeLimitInBytes'' -Value 0xFFFFFFFF -Type DWord -Force; Restart-Service -Name WebClient -Force -ErrorAction SilentlyContinue' -Verb RunAs -Wait } catch {}" >nul 2>&1`,
+      `)`,
       `echo SUCCESS: ${safeName} (${letter}) is now available in This PC ^> Devices and drives!`,
       `start "" explorer.exe "shell:MyComputerFolder"`,
       `pause`
@@ -491,6 +522,45 @@ export function WindowsDriveModal() {
               </div>
             </div>
           </div>
+
+          {bridgeOnline && (
+            <div style={{
+              background: is4gbEnabled ? 'rgba(16, 185, 129, 0.08)' : 'rgba(245, 158, 11, 0.08)',
+              border: `1px solid ${is4gbEnabled ? 'rgba(16, 185, 129, 0.25)' : 'rgba(245, 158, 11, 0.25)'}`,
+              borderRadius: '8px',
+              padding: '10px 12px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                {is4gbEnabled
+                  ? <CheckCircle2 size={15} color="var(--accent-emerald)" style={{ flexShrink: 0 }} />
+                  : <AlertTriangle size={15} color="var(--accent-amber)" style={{ flexShrink: 0 }} />}
+                <span style={{
+                  fontSize: '0.75rem',
+                  color: is4gbEnabled ? 'var(--accent-emerald)' : 'var(--text-secondary)',
+                  fontWeight: 500
+                }}>
+                  {is4gbEnabled
+                    ? '4 GB Large File Mode Active — Videos & large files open directly in Z:'
+                    : 'Windows currently caps Explorer drive transfers at 50 MB.'}
+                </span>
+              </div>
+              {!is4gbEnabled && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleEnable4gb}
+                  disabled={enabling4gb}
+                  style={{ padding: '5px 10px', fontSize: '0.72rem', borderRadius: '6px', flexShrink: 0, whiteSpace: 'nowrap' }}
+                >
+                  {enabling4gb ? 'Enabling...' : 'Enable 4 GB Support'}
+                </button>
+              )}
+            </div>
+          )}
 
           {justMounted && (
             <div style={{
