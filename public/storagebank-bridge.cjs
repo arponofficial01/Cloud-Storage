@@ -185,7 +185,7 @@ const CLIPBOARD_STAGE_DIR = path.join(os.tmpdir(), 'StorageBank-Clipboard');
 function cleanOldClipboardStages() {
   try {
     if (!fs.existsSync(CLIPBOARD_STAGE_DIR)) return;
-    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    const cutoff = Date.now() - 20 * 60 * 1000;
     for (const entry of fs.readdirSync(CLIPBOARD_STAGE_DIR)) {
       const full = path.join(CLIPBOARD_STAGE_DIR, entry);
       try {
@@ -287,7 +287,7 @@ function releaseSpoolFile(fileId) {
 // Bounded persistent SSD read-through LRU cache (512 MB cap in %LOCALAPPDATA%\StorageBank\ReadCache)
 const LOCAL_APPDATA_DIR = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
 const READ_CACHE_DIR = path.join(LOCAL_APPDATA_DIR, 'StorageBank', 'ReadCache');
-const MAX_READ_CACHE_BYTES = 512 * 1024 * 1024;
+const MAX_READ_CACHE_BYTES = 128 * 1024 * 1024;
 const diskReadCacheMap = new Map(); // normalizedKey -> { filePath, size, atime }
 const inFlightReadCacheWrites = new Set();
 let diskReadCacheBytes = 0;
@@ -806,6 +806,9 @@ function ensurePersistentLogoIco() {
 }
 
 const PERSISTENT_ICO_PATH = ensurePersistentLogoIco();
+if (process.argv.includes('--ensure-ico')) {
+  process.exit(0);
+}
 
 function getClsidForLetter(letter) {
   const clean = (letter || 'Z').replace(':', '').trim().toUpperCase();
@@ -2479,9 +2482,10 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
             '--dir-perms', '0777',
             '--vfs-links',
             '--vfs-cache-mode', 'full',
-            '--vfs-cache-max-size', '2G',
+            '--vfs-cache-max-size', '512M',
             '--vfs-cache-min-free-space', '2G',
-            '--vfs-cache-max-age', '2h',
+            '--vfs-cache-max-age', '5m',
+            '--vfs-cache-poll-interval', '30s',
             '--cache-dir', vfsCacheDir,
             '--vfs-read-chunk-size', '256K',
             '--vfs-read-chunk-size-limit', '16M',
@@ -4645,9 +4649,6 @@ const server = http.createServer(async (req, res) => {
           }
         }
         commitPutResponseAndState(fileRecord, skipPlaceholderRefresh);
-        if (!spilledPath && buffer.length > 0) {
-          writeReadCacheAsync(targetFileId.toLowerCase(), buffer);
-        }
         if (buffer.length > 0 && canStreamCloud && targetFileId !== fileId) {
           pendingBackgroundUploadIds.delete(fileId);
           pendingBackgroundUploadIds.add(targetFileId);
