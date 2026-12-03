@@ -1,5 +1,5 @@
-﻿# StorageBank - Native Windows WinFsp Virtual NTFS Cloud Drive Mounter (v8.0 — SSD-Tier Virtual NTFS)
-# Mounts directly under "This PC > Devices and drives" as an SSD-cached real kernel NTFS disk (Z:)
+﻿# StorageBank - Native Windows WinFsp Virtual NTFS Cloud Drive Mounter (v7.0)
+# Mounts directly under "This PC > Devices and drives" as a real kernel NTFS disk (Z:)
 
 $ErrorActionPreference = "SilentlyContinue"
 $Letter = "Z:"
@@ -9,7 +9,7 @@ $StorageStatus = "10 TB free of 10 TB"
 $UncTarget = "\\127.0.0.1@8080\DavWWWRoot\vault"
 
 Write-Host "=========================================================================" -ForegroundColor Cyan
-Write-Host "      STORAGEBANK CLOUD DRIVE ($Letter) — SSD-TIER NTFS v8.0" -ForegroundColor Cyan
+Write-Host "      STORAGEBANK CLOUD DRIVE ($Letter) — NATIVE WinFsp NTFS" -ForegroundColor Cyan
 Write-Host "=========================================================================" -ForegroundColor Cyan
 Write-Host " Drive Name     : $DriveName"
 Write-Host " Cloud Capacity : $StorageStatus" -ForegroundColor Green
@@ -100,7 +100,7 @@ if (-not (Find-RcloneExe)) {
     }
 }
 
-# 3. Ensure StorageBank Cloud Drive v8.0 daemon is running
+# 3. Ensure StorageBank Cloud Drive v7.0 daemon is running
 $bridgeActive = Test-NetConnection -ComputerName 127.0.0.1 -Port 8080 -InformationLevel Quiet -WarningAction SilentlyContinue
 if (-not $bridgeActive) {
     $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -134,5 +134,5 @@ if ($nativeReady) {
     Start-Process "explorer.exe" "`"$UncTarget`""
     Write-Host "Mounted via WebDAV fallback. Approve WinFsp install for native NTFS speed." -ForegroundColor Yellow
 } else {
-    Write-Host "Drive registered. Ensure StorageBank Bridge v8.0 & WinFsp are active." -ForegroundColor Yellow
+    Write-Host "Drive registered. Ensure StorageBank Bridge v7.0 & WinFsp are active." -ForegroundColor Yellow
 }

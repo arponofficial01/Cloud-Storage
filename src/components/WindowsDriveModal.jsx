@@ -15,8 +15,7 @@ import {
   RefreshCw,
   Zap,
   Loader2,
-  Laptop,
-  HardDrive
+  Laptop
 } from 'lucide-react';
 
 const BRIDGE_API = 'http://127.0.0.1:8080';
@@ -43,10 +42,6 @@ export function WindowsDriveModal() {
   const [mountingLive, setMountingLive] = useState(false);
   const [syncingBridge, setSyncingBridge] = useState(false);
   const [cleaningDrives, setCleaningDrives] = useState(false);
-  const [ssdCacheGb, setSsdCacheGb] = useState(10);
-  const [ssdCacheDir, setSsdCacheDir] = useState('');
-  const [applyingSsdConfig, setApplyingSsdConfig] = useState(false);
-  const [clearingSsdCache, setClearingSsdCache] = useState(false);
 
   const localDrives = mountedDrives.filter(
     d => !d.deviceId || d.deviceId === localDeviceInfo?.deviceId || d.deviceId === 'local'
@@ -67,7 +62,7 @@ export function WindowsDriveModal() {
       const { data } = await supabase.auth.getSession();
       accessToken = data?.session?.access_token || null;
       refreshToken = data?.session?.refresh_token || null;
-    } catch { }
+    } catch {}
     return {
       apiOrigin: typeof window !== 'undefined' ? window.location.origin : '',
       supabaseUrl: SUPABASE_URL,
@@ -87,13 +82,7 @@ export function WindowsDriveModal() {
       if (!res.ok) throw new Error('Offline');
       const statusData = await res.json().catch(() => null);
       setBridgeOnline(true);
-      if (statusData) {
-        setBridgeStatus(statusData);
-        if (statusData.ssdTier) {
-          setSsdCacheGb(statusData.ssdTier.cacheMaxGb || 10);
-          setSsdCacheDir(statusData.ssdTier.customCacheDir || '');
-        }
-      }
+      if (statusData) setBridgeStatus(statusData);
 
       const config = await buildBridgeConfig();
 
@@ -194,57 +183,9 @@ export function WindowsDriveModal() {
       await disconnectWindowsFolder();
       try {
         await fetch(`${BRIDGE_API}/api/cleanup`, { method: 'POST' });
-      } catch { }
+      } catch {}
     } finally {
       setCleaningDrives(false);
-    }
-  };
-
-  const handleApplySsdCache = async (nextGb = ssdCacheGb, nextDir = ssdCacheDir) => {
-    setApplyingSsdConfig(true);
-    try {
-      const res = await fetch(`${BRIDGE_API}/api/ssd-cache`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cacheMaxGb: Number(nextGb),
-          cacheDir: nextDir,
-          remount: true
-        })
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json.ok) {
-        addToast(json.error || 'Could not update SSD cache settings', 'error');
-        return;
-      }
-      await checkAndSyncBridge();
-      addToast(`SSD-Tier cache tuned to ${json.ssdTier?.cacheMaxGb || nextGb} GB`, 'success');
-    } catch (err) {
-      addToast(err?.message || 'Failed to reach local PC bridge', 'error');
-    } finally {
-      setApplyingSsdConfig(false);
-    }
-  };
-
-  const handleClearSsdCache = async () => {
-    setClearingSsdCache(true);
-    try {
-      const res = await fetch(`${BRIDGE_API}/api/ssd-cache`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'clear' })
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json.ok) {
-        addToast(json.error || 'Could not clear local SSD cache', 'error');
-        return;
-      }
-      await checkAndSyncBridge();
-      addToast('Cleared local SSD cache (all cloud files remain safe)', 'success');
-    } catch (err) {
-      addToast(err?.message || 'Failed to clear SSD cache', 'error');
-    } finally {
-      setClearingSsdCache(false);
     }
   };
 
@@ -331,7 +272,7 @@ export function WindowsDriveModal() {
       `    }`,
       `}`,
       ``,
-      `# Install or update standalone virtual-cloud-bridge.cjs (v8.1 SSD-Tier) from StorageBank web app`,
+      `# Install or update standalone virtual-cloud-bridge.cjs (v7.0) from StorageBank web app`,
       `$installedBridge = Join-Path $appDir "virtual-cloud-bridge.cjs"`,
       `$binDir = Join-Path $env:LOCALAPPDATA "StorageBank\\bin"`,
       `if (!(Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }`,
@@ -340,10 +281,10 @@ export function WindowsDriveModal() {
       `if (Test-Path $localBridge) {`,
       `    Copy-Item -Path $localBridge -Destination $installedBridge -Force`,
       `} elseif ($AppOrigin) {`,
-      `    Write-Host "Downloading StorageBank Cloud Bridge v8.1 (SSD-Tier Adaptive NTFS + Cloud Packing)..." -ForegroundColor Cyan`,
+      `    Write-Host "Downloading StorageBank Cloud Bridge v7.0 engine..." -ForegroundColor Cyan`,
       `    try {`,
       `        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12`,
-      `        Invoke-WebRequest -Uri "$AppOrigin/storagebank-bridge.cjs?v=8.1" -OutFile $installedBridge -UseBasicParsing -TimeoutSec 30`,
+      `        Invoke-WebRequest -Uri "$AppOrigin/storagebank-bridge.cjs?v=7.6" -OutFile $installedBridge -UseBasicParsing -TimeoutSec 30`,
       `    } catch {`,
       `        Write-Host "Could not download bridge from $AppOrigin/storagebank-bridge.cjs : $($_.Exception.Message)" -ForegroundColor Red`,
       `    }`,
@@ -817,8 +758,8 @@ export function WindowsDriveModal() {
                   {mountingLive
                     ? `Mounting ${selectedLetter} in This PC...`
                     : isSwitchingPcLetter
-                      ? `Switch PC Drive to "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})"`
-                      : `Mount "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})" in This PC`}
+                    ? `Switch PC Drive to "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})"`
+                    : `Mount "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})" in This PC`}
                 </span>
               </button>
 
@@ -859,212 +800,6 @@ export function WindowsDriveModal() {
               </div>
             </div>
           </div>
-
-          {bridgeOnline && bridgeStatus?.ssdTier && (
-            <div style={{
-              background: 'var(--bg-surface)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: '8px',
-              padding: '12px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '10px'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
-                  <HardDrive size={14} color="var(--accent-primary)" />
-                  <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-                    SSD-Tier Cache Acceleration (v{bridgeStatus.ssdTier.version || '8.0'})
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                  <span style={{
-                    fontSize: '0.66rem',
-                    fontWeight: 600,
-                    padding: '2px 7px',
-                    borderRadius: '4px',
-                    background: 'rgba(16, 185, 129, 0.12)',
-                    color: 'var(--accent-emerald)'
-                  }}>
-                    WinFsp NTFS &bull; Adaptive {bridgeStatus.ssdTier.adaptiveChunking || '256K-16M'} &bull; Cloud Packing
-                  </span>
-                  {bridgeStatus.ssdTier.version !== '8.1' && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={handleGenerateBat}
-                      style={{ padding: '2px 8px', fontSize: '0.66rem', borderRadius: '4px' }}
-                    >
-                      Update to v8.1 (.BAT)
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {bridgeStatus.syncQueue && (
-                <div style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '8px',
-                  padding: '6px 9px',
-                  borderRadius: '6px',
-                  fontSize: '0.7rem',
-                  fontWeight: 500,
-                  background: bridgeStatus.syncQueue.pendingFiles > 0 ? 'rgba(245, 158, 11, 0.1)' : 'rgba(16, 185, 129, 0.08)',
-                  color: bridgeStatus.syncQueue.pendingFiles > 0 ? '#f59e0b' : 'var(--accent-emerald)',
-                  border: bridgeStatus.syncQueue.pendingFiles > 0 ? '1px solid rgba(245, 158, 11, 0.25)' : '1px solid rgba(16, 185, 129, 0.2)'
-                }}>
-                  <span>
-                    {bridgeStatus.syncQueue.pendingFiles > 0
-                      ? `Syncing ${bridgeStatus.syncQueue.pendingFiles} file(s) to cloud (${bridgeStatus.syncQueue.activeUploads || 0} active)${bridgeStatus.syncQueue.rateLimitWaitSec > 0 ? ` · Cooldown ${bridgeStatus.syncQueue.rateLimitWaitSec}s` : ''}`
-                      : `All PC Drive files synced to cloud${bridgeStatus.syncQueue.packedUploadsTotal > 0 ? ` · ${bridgeStatus.syncQueue.packedUploadsTotal} packed` : ''}`}
-                  </span>
-                </div>
-              )}
-
-              <div style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                gap: '12px',
-                fontSize: '0.71rem',
-                color: 'var(--text-secondary)'
-              }}>
-                <span>
-                  L1 RAM: <strong>{formatBytes(bridgeStatus.ssdTier.ramCacheUsedBytes || 0)}</strong> / {formatBytes(bridgeStatus.ssdTier.ramCacheMaxBytes || 0)}
-                </span>
-                <span>
-                  L2 Disk Cache: <strong>{formatBytes((bridgeStatus.ssdTier.vfsCacheUsedBytes || 0) + (bridgeStatus.ssdTier.readCacheUsedBytes || 0))}</strong> / {bridgeStatus.ssdTier.cacheMaxGb || 10} GB cap
-                </span>
-              </div>
-
-              <div>
-                <div style={{ fontSize: '0.69rem', color: 'var(--text-muted)', marginBottom: '5px' }}>
-                  Rolling Local SSD Cache Cap (auto-evicts oldest cold blocks)
-                </div>
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                  {[2, 5, 10, 20, 50].map(gb => {
-                    const active = Number(ssdCacheGb) === gb;
-                    return (
-                      <button
-                        key={gb}
-                        type="button"
-                        onClick={() => setSsdCacheGb(gb)}
-                        style={{
-                          padding: '4px 10px',
-                          borderRadius: '5px',
-                          fontSize: '0.72rem',
-                          fontWeight: 600,
-                          border: active ? '1px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
-                          background: active ? 'rgba(99, 102, 241, 0.16)' : 'var(--bg-input)',
-                          color: active ? 'var(--accent-primary)' : 'var(--text-secondary)',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        {gb} GB
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
-                <input
-                  type="text"
-                  value={ssdCacheDir}
-                  onChange={(e) => setSsdCacheDir(e.target.value)}
-                  placeholder="Optional NVMe/SSD cache folder (e.g. E:\StorageBank-Cache — avoid HDDs)"
-                  style={{
-                    flex: '1 1 200px',
-                    minWidth: 0,
-                    padding: '6px 9px',
-                    borderRadius: '6px',
-                    border: '1px solid var(--border-subtle)',
-                    background: 'var(--bg-input)',
-                    color: 'var(--text-primary)',
-                    fontSize: '0.72rem'
-                  }}
-                />
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => handleApplySsdCache(ssdCacheGb, ssdCacheDir)}
-                  disabled={applyingSsdConfig || clearingSsdCache}
-                  style={{ padding: '6px 11px', fontSize: '0.72rem', borderRadius: '6px' }}
-                >
-                  {applyingSsdConfig ? 'Applying...' : 'Apply & Tune'}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={handleClearSsdCache}
-                  disabled={applyingSsdConfig || clearingSsdCache}
-                  style={{ padding: '6px 10px', fontSize: '0.72rem', borderRadius: '6px' }}
-                >
-                  {clearingSsdCache ? 'Clearing...' : 'Clear Cache'}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {bridgeOnline && !bridgeStatus?.ssdTier && (
-            <div style={{
-              background: 'rgba(99, 102, 241, 0.08)',
-              border: '1px solid rgba(99, 102, 241, 0.28)',
-              borderRadius: '8px',
-              padding: '11px 12px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px',
-              flexWrap: 'wrap'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 240px' }}>
-                <HardDrive size={15} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
-                <div>
-                  <div style={{ fontSize: '0.76rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-                    Upgrade Available: SSD-Tier Engine v8.1
-                  </div>
-                  <div style={{ fontSize: '0.69rem', color: 'var(--text-secondary)' }}>
-                    Unlocks Adaptive 256K–16M streaming, PC Cloud Packing, live Sync Queue, and configurable NVMe/SSD Cache.
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={handleGenerateBat}
-                style={{ padding: '6px 11px', fontSize: '0.72rem', borderRadius: '6px', gap: '5px', flexShrink: 0 }}
-              >
-                <Download size={13} />
-                <span>Download v8.1 Updater (.BAT)</span>
-              </button>
-            </div>
-          )}
-
-          {!bridgeOnline && (
-            <div style={{
-              background: 'var(--bg-surface)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: '8px',
-              padding: '10px 12px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '8px',
-              flexWrap: 'wrap'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
-                <HardDrive size={14} color="var(--accent-primary)" />
-                <span style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-                  SSD-Tier Engine (v8.1) Included
-                </span>
-              </div>
-              <span style={{ fontSize: '0.68rem', color: 'var(--text-secondary)' }}>
-                WinFsp Native NTFS &bull; Adaptive 256K–16M &bull; Cloud Packing &bull; Configurable 2–50 GB SSD Cache
-              </span>
-            </div>
-          )}
 
           {(mountedDrives.length > 0 || bridgeOnline) && (
             <div>
