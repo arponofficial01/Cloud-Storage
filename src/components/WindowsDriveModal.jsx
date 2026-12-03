@@ -15,7 +15,8 @@ import {
   RefreshCw,
   Zap,
   Loader2,
-  Laptop
+  Laptop,
+  HardDrive
 } from 'lucide-react';
 
 const BRIDGE_API = 'http://127.0.0.1:8080';
@@ -42,6 +43,10 @@ export function WindowsDriveModal() {
   const [mountingLive, setMountingLive] = useState(false);
   const [syncingBridge, setSyncingBridge] = useState(false);
   const [cleaningDrives, setCleaningDrives] = useState(false);
+  const [ssdCacheGb, setSsdCacheGb] = useState(10);
+  const [ssdCacheDir, setSsdCacheDir] = useState('');
+  const [applyingSsdConfig, setApplyingSsdConfig] = useState(false);
+  const [clearingSsdCache, setClearingSsdCache] = useState(false);
 
   const localDrives = mountedDrives.filter(
     d => !d.deviceId || d.deviceId === localDeviceInfo?.deviceId || d.deviceId === 'local'
@@ -82,7 +87,13 @@ export function WindowsDriveModal() {
       if (!res.ok) throw new Error('Offline');
       const statusData = await res.json().catch(() => null);
       setBridgeOnline(true);
-      if (statusData) setBridgeStatus(statusData);
+      if (statusData) {
+        setBridgeStatus(statusData);
+        if (statusData.ssdTier) {
+          setSsdCacheGb(statusData.ssdTier.cacheMaxGb || 10);
+          setSsdCacheDir(statusData.ssdTier.customCacheDir || '');
+        }
+      }
 
       const config = await buildBridgeConfig();
 
@@ -186,6 +197,54 @@ export function WindowsDriveModal() {
       } catch {}
     } finally {
       setCleaningDrives(false);
+    }
+  };
+
+  const handleApplySsdCache = async (nextGb = ssdCacheGb, nextDir = ssdCacheDir) => {
+    setApplyingSsdConfig(true);
+    try {
+      const res = await fetch(`${BRIDGE_API}/api/ssd-cache`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cacheMaxGb: Number(nextGb),
+          cacheDir: nextDir,
+          remount: true
+        })
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) {
+        addToast(json.error || 'Could not update SSD cache settings', 'error');
+        return;
+      }
+      await checkAndSyncBridge();
+      addToast(`SSD-Tier cache tuned to ${json.ssdTier?.cacheMaxGb || nextGb} GB`, 'success');
+    } catch (err) {
+      addToast(err?.message || 'Failed to reach local PC bridge', 'error');
+    } finally {
+      setApplyingSsdConfig(false);
+    }
+  };
+
+  const handleClearSsdCache = async () => {
+    setClearingSsdCache(true);
+    try {
+      const res = await fetch(`${BRIDGE_API}/api/ssd-cache`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'clear' })
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) {
+        addToast(json.error || 'Could not clear local SSD cache', 'error');
+        return;
+      }
+      await checkAndSyncBridge();
+      addToast('Cleared local SSD cache (all cloud files remain safe)', 'success');
+    } catch (err) {
+      addToast(err?.message || 'Failed to clear SSD cache', 'error');
+    } finally {
+      setClearingSsdCache(false);
     }
   };
 
@@ -800,6 +859,119 @@ export function WindowsDriveModal() {
               </div>
             </div>
           </div>
+
+          {bridgeOnline && bridgeStatus?.ssdTier && (
+            <div style={{
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: '8px',
+              padding: '12px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                  <HardDrive size={14} color="var(--accent-primary)" />
+                  <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                    SSD-Tier Cache Acceleration (v{bridgeStatus.ssdTier.version || '8.0'})
+                  </span>
+                </div>
+                <span style={{
+                  fontSize: '0.66rem',
+                  fontWeight: 600,
+                  padding: '2px 7px',
+                  borderRadius: '4px',
+                  background: 'rgba(16, 185, 129, 0.12)',
+                  color: 'var(--accent-emerald)'
+                }}>
+                  WinFsp NTFS &bull; {bridgeStatus.ssdTier.readStreams || 6}x Streams &bull; {bridgeStatus.ssdTier.readAheadMb || 32} MB Read-Ahead
+                </span>
+              </div>
+
+              <div style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: '12px',
+                fontSize: '0.71rem',
+                color: 'var(--text-secondary)'
+              }}>
+                <span>
+                  L1 RAM: <strong>{formatBytes(bridgeStatus.ssdTier.ramCacheUsedBytes || 0)}</strong> / {formatBytes(bridgeStatus.ssdTier.ramCacheMaxBytes || 0)}
+                </span>
+                <span>
+                  L2 Disk Cache: <strong>{formatBytes((bridgeStatus.ssdTier.vfsCacheUsedBytes || 0) + (bridgeStatus.ssdTier.readCacheUsedBytes || 0))}</strong> / {bridgeStatus.ssdTier.cacheMaxGb || 10} GB cap
+                </span>
+              </div>
+
+              <div>
+                <div style={{ fontSize: '0.69rem', color: 'var(--text-muted)', marginBottom: '5px' }}>
+                  Rolling Local SSD Cache Cap (auto-evicts oldest cold blocks)
+                </div>
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                  {[2, 5, 10, 20, 50].map(gb => {
+                    const active = Number(ssdCacheGb) === gb;
+                    return (
+                      <button
+                        key={gb}
+                        type="button"
+                        onClick={() => setSsdCacheGb(gb)}
+                        style={{
+                          padding: '4px 10px',
+                          borderRadius: '5px',
+                          fontSize: '0.72rem',
+                          fontWeight: 600,
+                          border: active ? '1px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
+                          background: active ? 'rgba(99, 102, 241, 0.16)' : 'var(--bg-input)',
+                          color: active ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {gb} GB
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <input
+                  type="text"
+                  value={ssdCacheDir}
+                  onChange={(e) => setSsdCacheDir(e.target.value)}
+                  placeholder="Optional cache folder (e.g. G:\StorageBank-Cache — blank = AppData default)"
+                  style={{
+                    flex: '1 1 200px',
+                    minWidth: 0,
+                    padding: '6px 9px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--border-subtle)',
+                    background: 'var(--bg-input)',
+                    color: 'var(--text-primary)',
+                    fontSize: '0.72rem'
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => handleApplySsdCache(ssdCacheGb, ssdCacheDir)}
+                  disabled={applyingSsdConfig || clearingSsdCache}
+                  style={{ padding: '6px 11px', fontSize: '0.72rem', borderRadius: '6px' }}
+                >
+                  {applyingSsdConfig ? 'Applying...' : 'Apply & Tune'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleClearSsdCache}
+                  disabled={applyingSsdConfig || clearingSsdCache}
+                  style={{ padding: '6px 10px', fontSize: '0.72rem', borderRadius: '6px' }}
+                >
+                  {clearingSsdCache ? 'Clearing...' : 'Clear Cache'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {(mountedDrives.length > 0 || bridgeOnline) && (
             <div>
