@@ -9,7 +9,7 @@ $StorageStatus = "10 TB free of 10 TB"
 $UncTarget = "\\127.0.0.1@8080\DavWWWRoot\vault"
 
 Write-Host "=========================================================================" -ForegroundColor Cyan
-Write-Host "      STORAGEBANK CLOUD DRIVE ($Letter) — NATIVE WinFsp NTFS" -ForegroundColor Cyan
+Write-Host "      STORAGEBANK CLOUD DRIVE ($Letter) - NATIVE WinFsp NTFS" -ForegroundColor Cyan
 Write-Host "=========================================================================" -ForegroundColor Cyan
 Write-Host " Drive Name     : $DriveName"
 Write-Host " Cloud Capacity : $StorageStatus" -ForegroundColor Green
@@ -48,7 +48,8 @@ for ($code = 65; $code -le 90; $code++) {
 try {
     Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class SbShNotifyMount { [DllImport("shell32.dll")] public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2); }' -ErrorAction SilentlyContinue
     [SbShNotifyMount]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
-} catch {}
+}
+catch {}
 
 # 1. Ensure WinFsp signed kernel driver is installed (1-time setup per PC)
 function Find-WinFspDll {
@@ -63,60 +64,63 @@ function Find-WinFspDll {
 
 if (-not (Find-WinFspDll)) {
     Write-Host "Installing WinFsp native kernel NTFS driver (approve UAC prompt if shown)..." -ForegroundColor Yellow
-    $winget = Get-Command winget -ErrorAction SilentlyContinue
-    if ($winget) {
-        & winget install -e --id WinFsp.WinFsp --accept-package-agreements --accept-source-agreements
-    }
+    $msiUrl = "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi"
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/winfsp/winfsp/releases/latest" -Headers @{ "User-Agent" = "StorageBank-Installer" } -UseBasicParsing -TimeoutSec 15
+        $msi = $rel.assets | Where-Object { $_.name -like "*.msi" } | Select-Object -First 1
+        if ($msi -and $msi.browser_download_url) { $msiUrl = $msi.browser_download_url }
+    } catch {}
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $msiPath = Join-Path $env:TEMP "winfsp-installer.msi"
+        Invoke-WebRequest -Uri $msiUrl -Headers @{ "User-Agent" = "StorageBank-Installer" } -OutFile $msiPath -UseBasicParsing -TimeoutSec 60
+        Start-Process msiexec.exe -ArgumentList "/i", "`"$msiPath`"", "/passive", "REBOOT=ReallySuppress" -Verb RunAs -Wait
+        Remove-Item $msiPath -Force -ErrorAction SilentlyContinue
+    } catch {}
     if (-not (Find-WinFspDll)) {
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/winfsp/winfsp/releases/latest" -UseBasicParsing -TimeoutSec 20
-            $msi = $rel.assets | Where-Object { $_.name -like "*.msi" } | Select-Object -First 1
-            if ($msi) {
-                $msiPath = Join-Path $env:TEMP $msi.name
-                Invoke-WebRequest -Uri $msi.browser_download_url -OutFile $msiPath -UseBasicParsing -TimeoutSec 60
-                Start-Process msiexec.exe -ArgumentList "/i", "`"$msiPath`"", "/qn", "REBOOT=ReallySuppress" -Verb RunAs -Wait
-                Remove-Item $msiPath -Force -ErrorAction SilentlyContinue
-            }
-        } catch {}
+        $winget = Get-Command winget -ErrorAction SilentlyContinue
+        if ($winget) {
+            & winget install -e --id WinFsp.WinFsp --accept-package-agreements --accept-source-agreements
+        }
     }
 }
+try { Start-Service -Name "WinFsp.Launcher" -ErrorAction SilentlyContinue } catch {}
 
 # 2. Ensure Rclone VFS binary is available
 function Find-RcloneExe {
-    $cmd = Get-Command rclone -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-    if ($cmd -and (Test-Path $cmd)) { return $cmd }
     $cands = @(
         "$env:LOCALAPPDATA\StorageBank\bin\rclone.exe",
+        (Get-Command rclone -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
         "$env:LOCALAPPDATA\Microsoft\WinGet\Links\rclone.exe",
         "$env:ProgramFiles\rclone\rclone.exe",
         "$env:ProgramData\chocolatey\bin\rclone.exe"
     )
-    foreach ($c in $cands) { if (Test-Path $c) { return $c } }
+    foreach ($c in $cands) { if ($c -and (Test-Path $c)) { return $c } }
     $wgPkg = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Rclone.Rclone*" -Filter "rclone.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
     if ($wgPkg -and (Test-Path $wgPkg)) { return $wgPkg }
     return $null
 }
 
 if (-not (Find-RcloneExe)) {
-    Write-Host "Installing Rclone native VFS streaming engine..." -ForegroundColor Cyan
-    $winget = Get-Command winget -ErrorAction SilentlyContinue
-    if ($winget) {
-        & winget install -e --id Rclone.Rclone --accept-package-agreements --accept-source-agreements
-    }
+    Write-Host "Downloading portable Rclone native VFS engine..." -ForegroundColor Cyan
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $zipPath = Join-Path $env:TEMP "rclone-win.zip"
+        $extDir = Join-Path $env:TEMP "rclone-extract"
+        Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $zipPath -UseBasicParsing -TimeoutSec 90
+        if (Test-Path $extDir) { Remove-Item $extDir -Recurse -Force -ErrorAction SilentlyContinue }
+        Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
+        $rcBin = Get-ChildItem -Path $extDir -Filter "rclone.exe" -Recurse | Select-Object -First 1
+        if ($rcBin) { Copy-Item $rcBin.FullName -Destination (Join-Path $binDir "rclone.exe") -Force }
+        Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+        Remove-Item $extDir -Recurse -Force -ErrorAction SilentlyContinue
+    } catch {}
     if (-not (Find-RcloneExe)) {
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            $zipPath = Join-Path $env:TEMP "rclone-win.zip"
-            $extDir = Join-Path $env:TEMP "rclone-extract"
-            Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $zipPath -UseBasicParsing -TimeoutSec 60
-            if (Test-Path $extDir) { Remove-Item $extDir -Recurse -Force }
-            Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
-            $rcBin = Get-ChildItem -Path $extDir -Filter "rclone.exe" -Recurse | Select-Object -First 1
-            if ($rcBin) { Copy-Item $rcBin.FullName -Destination (Join-Path $binDir "rclone.exe") -Force }
-            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-            Remove-Item $extDir -Recurse -Force -ErrorAction SilentlyContinue
-        } catch {}
+        $winget = Get-Command winget -ErrorAction SilentlyContinue
+        if ($winget) {
+            & winget install -e --id Rclone.Rclone --accept-package-agreements --accept-source-agreements
+        }
     }
 }
 
@@ -137,7 +141,8 @@ if (-not $bridgeActive) {
 try {
     $mountBody = @{ driveLetter = $Letter; driveName = "StorageBank Cloud"; openExplorer = $false } | ConvertTo-Json
     Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/mount" -Method Post -ContentType "application/json" -Body $mountBody | Out-Null
-} catch {}
+}
+catch {}
 
 # 4. Wait for real kernel Z:\ drive (or fallback UNC if WinFsp wasn't approved) and open in Explorer
 $nativeReady = $false
@@ -150,9 +155,11 @@ Start-Process "explorer.exe" "shell:MyComputerFolder"
 if ($nativeReady) {
     Start-Process "explorer.exe" "$Letter\"
     Write-Host "SUCCESS: $DriveName mounted as real WinFsp NTFS disk ($Letter\)!" -ForegroundColor Green
-} elseif ([System.IO.Directory]::Exists($UncTarget)) {
+}
+elseif ([System.IO.Directory]::Exists($UncTarget)) {
     Start-Process "explorer.exe" "`"$UncTarget`""
     Write-Host "Mounted via WebDAV fallback. Approve WinFsp install for native NTFS speed." -ForegroundColor Yellow
-} else {
+}
+else {
     Write-Host "Drive registered. Ensure StorageBank Bridge v7.0 & WinFsp are active." -ForegroundColor Yellow
 }
