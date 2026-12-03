@@ -885,9 +885,31 @@ export function WindowsDriveModal() {
                   background: 'rgba(16, 185, 129, 0.12)',
                   color: 'var(--accent-emerald)'
                 }}>
-                  WinFsp NTFS &bull; {bridgeStatus.ssdTier.readStreams || 6}x Streams &bull; {bridgeStatus.ssdTier.readAheadMb || 32} MB Read-Ahead
+                  WinFsp NTFS &bull; Adaptive {bridgeStatus.ssdTier.adaptiveChunking || '256K-16M'} &bull; Cloud Packing
                 </span>
               </div>
+
+              {bridgeStatus.syncQueue && (
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  padding: '6px 9px',
+                  borderRadius: '6px',
+                  fontSize: '0.7rem',
+                  fontWeight: 500,
+                  background: bridgeStatus.syncQueue.pendingFiles > 0 ? 'rgba(245, 158, 11, 0.1)' : 'rgba(16, 185, 129, 0.08)',
+                  color: bridgeStatus.syncQueue.pendingFiles > 0 ? '#f59e0b' : 'var(--accent-emerald)',
+                  border: bridgeStatus.syncQueue.pendingFiles > 0 ? '1px solid rgba(245, 158, 11, 0.25)' : '1px solid rgba(16, 185, 129, 0.2)'
+                }}>
+                  <span>
+                    {bridgeStatus.syncQueue.pendingFiles > 0
+                      ? `Syncing ${bridgeStatus.syncQueue.pendingFiles} file(s) to cloud (${bridgeStatus.syncQueue.activeUploads || 0} active)${bridgeStatus.syncQueue.rateLimitWaitSec > 0 ? ` · Cooldown ${bridgeStatus.syncQueue.rateLimitWaitSec}s` : ''}`
+                      : `All PC Drive files synced to cloud${bridgeStatus.syncQueue.packedUploadsTotal > 0 ? ` · ${bridgeStatus.syncQueue.packedUploadsTotal} packed` : ''}`}
+                  </span>
+                </div>
+              )}
 
               <div style={{
                 display: 'flex',
@@ -939,7 +961,7 @@ export function WindowsDriveModal() {
                   type="text"
                   value={ssdCacheDir}
                   onChange={(e) => setSsdCacheDir(e.target.value)}
-                  placeholder="Optional cache folder (e.g. G:\StorageBank-Cache — blank = AppData default)"
+                  placeholder="Optional NVMe/SSD cache folder (e.g. E:\StorageBank-Cache — avoid HDDs)"
                   style={{
                     flex: '1 1 200px',
                     minWidth: 0,

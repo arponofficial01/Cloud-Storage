@@ -1,9 +1,9 @@
-// StorageBank Native Windows Cloud Drive Engine (v8.0 — SSD-Tier Virtual NTFS Cloud Drive)
+// StorageBank Native Windows Cloud Drive Engine (v8.1 — SSD-Tier Adaptive NTFS + Cloud Packing)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true kernel NTFS drive (Z:) under "This PC > Devices and drives" via WinFsp + Rclone VFS
 // - Auto-prunes removed/inactive ghost Explorer drives locally & across devices via Supabase
-// - 4 MiB block-aligned chunking, 6x parallel read streams, 32 MB read-ahead, configurable persistent SSD cache
-// - Multi-channel round-robin upload sharding (TELEGRAM_CHAT_IDS) & Priority-FIFO download queue
+// - Adaptive 256K-16M VFS streaming (zero CPU spin), 4 MiB aligned chunks, persistent L1 RAM + L2 SSD cache
+// - Automatic Cloud Packing for small PC Drive files (<=2.1 MB) + multi-channel round-robin sharding
 
 const http = require('http');
 const https = require('https');
@@ -286,7 +286,7 @@ function refreshVfsCacheUsedBytesAsync() {
 
 function buildSsdTierStatus() {
   return {
-    version: '8.0',
+    version: '8.1',
     cacheMaxGb: getEffectiveSsdCacheMaxGb(),
     cacheDir: getEffectiveCacheBaseDir(),
     customCacheDir: typeof bridgeConfig.ssdCacheDir === 'string' ? bridgeConfig.ssdCacheDir : '',
@@ -296,8 +296,9 @@ function buildSsdTierStatus() {
     ramCacheUsedBytes: currentCacheBytes,
     ramCacheMaxBytes: MAX_CACHE_BYTES,
     chunkSizeBytes: getUploadChunkSizeBytes(),
-    readStreams: 6,
-    readAheadMb: 32,
+    readStreams: 1,
+    readAheadMb: 1,
+    adaptiveChunking: '256K-16M',
     maxConcurrentDownloads: MAX_CONCURRENT_TG_DOWNLOADS
   };
 }
@@ -1163,6 +1164,153 @@ function enqueueTelegramUpload(taskFn) {
   pumpTelegramUploadQueue();
 }
 
+function applyUploadedCloudMetaForFile(fileId, tgInfo) {
+  if (!fileId || !tgInfo || !tgInfo.fileId) return;
+  const idx = vaultState.files.findIndex(f => f.id === fileId);
+  if (idx < 0) return;
+  const hasPackRange =
+    Number.isFinite(tgInfo.packOffset) &&
+    Number.isFinite(tgInfo.packLength) &&
+    tgInfo.packLength >= 0;
+  vaultState.files[idx] = {
+    ...vaultState.files[idx],
+    storageProvider: 'telegram',
+    telegramFileId: tgInfo.fileId,
+    telegramMessageId: tgInfo.messageId,
+    packOffset: hasPackRange ? tgInfo.packOffset : null,
+    packLength: hasPackRange ? tgInfo.packLength : null,
+    parts: tgInfo.parts || null,
+    isChunked: Boolean(tgInfo.isChunked)
+  };
+  trackExplorerMutation(fileId, 'file');
+  markVaultIndexDirty();
+  lastSyncPayloadSig = '';
+  pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...vaultState.files[idx] } });
+  mirrorFileUpsertToSupabase(vaultState.files[idx]);
+}
+
+// Debounced Cloud Packer for small PC Drive files (<=2.1 MB -> <=4 MiB packs)
+const PC_PACK_MAX_BYTES = 4 * 1024 * 1024;
+const PC_PACK_MAX_FILE_BYTES = Math.floor(2.1 * 1024 * 1024);
+let pendingSmallPackItems = [];
+let pendingSmallPackBytes = 0;
+let smallPackFlushTimer = null;
+let packedUploadsTotal = 0;
+
+function flushSmallFilePackQueue() {
+  if (smallPackFlushTimer) {
+    clearTimeout(smallPackFlushTimer);
+    smallPackFlushTimer = null;
+  }
+  if (pendingSmallPackItems.length === 0) return;
+  const batch = pendingSmallPackItems;
+  pendingSmallPackItems = [];
+  pendingSmallPackBytes = 0;
+
+  const liveItems = batch.filter(it =>
+    vaultState.files.some(f => f && f.id === it.fileId && !f.inTrash)
+  );
+  if (liveItems.length === 0) {
+    for (const it of batch) {
+      pendingBackgroundUploadIds.delete(it.fileId);
+      if (it.spilledPath) releaseSpoolFile(it.fileId);
+    }
+    return;
+  }
+
+  if (liveItems.length === 1) {
+    const single = liveItems[0];
+    enqueueTelegramUpload(async () => {
+      try {
+        const tgInfo = single.spilledPath
+          ? await uploadSpoolFileToTelegramCloud(single.fileName, single.spilledPath, single.size)
+          : await uploadBufferToTelegramCloud(single.fileName, single.buffer);
+        applyUploadedCloudMetaForFile(single.fileId, tgInfo);
+        flushPendingSupabaseMirrors();
+        schedulePersistState();
+      } catch (err) {
+        console.warn('[Cloud Drive] Single small upload warning:', err.message);
+      } finally {
+        pendingBackgroundUploadIds.delete(single.fileId);
+        markVaultIndexDirty();
+        if (single.spilledPath) releaseSpoolFile(single.fileId);
+      }
+    });
+    return;
+  }
+
+  enqueueTelegramUpload(async () => {
+    try {
+      const manifest = [];
+      const buffers = [];
+      let cursor = 0;
+      for (const item of liveItems) {
+        let itemBuf = item.buffer;
+        if (!itemBuf && item.spilledPath) {
+          itemBuf = await fs.promises.readFile(item.spilledPath);
+        }
+        if (!itemBuf || itemBuf.length === 0) continue;
+        buffers.push(itemBuf);
+        manifest.push({
+          fileId: item.fileId,
+          offset: cursor,
+          length: itemBuf.length
+        });
+        cursor += itemBuf.length;
+      }
+      if (manifest.length === 0) return;
+
+      const packBuf = Buffer.concat(buffers);
+      const packName = `vault_pack_${manifest.length}_files_${Date.now().toString(36)}.sbank`;
+      const tgRes = await uploadSingleChunkToTelegram(
+        packName,
+        packBuf,
+        `StorageBank PC Pack (${manifest.length} files)`
+      );
+      if (tgRes && tgRes.fileId) {
+        const tgKey = `tg:${String(tgRes.fileId).toLowerCase()}`;
+        cacheBufferInRam(tgKey, packBuf);
+        writeReadCacheAsync(tgKey, packBuf);
+        for (const m of manifest) {
+          applyUploadedCloudMetaForFile(m.fileId, {
+            fileId: tgRes.fileId,
+            messageId: tgRes.messageId,
+            packOffset: m.offset,
+            packLength: m.length,
+            parts: null,
+            isChunked: false
+          });
+        }
+        packedUploadsTotal += manifest.length;
+        flushPendingSupabaseMirrors();
+        schedulePersistState();
+      }
+    } catch (err) {
+      console.warn('[Cloud Drive] Cloud Pack upload warning:', err.message);
+    } finally {
+      for (const item of liveItems) {
+        pendingBackgroundUploadIds.delete(item.fileId);
+        if (item.spilledPath) releaseSpoolFile(item.fileId);
+      }
+      markVaultIndexDirty();
+    }
+  });
+}
+
+function enqueueSmallFileForCloudPack(entry) {
+  if (!entry || !entry.fileId || entry.size <= 0) return;
+  if (pendingSmallPackItems.length > 0 && pendingSmallPackBytes + entry.size > PC_PACK_MAX_BYTES) {
+    flushSmallFilePackQueue();
+  }
+  pendingSmallPackItems.push(entry);
+  pendingSmallPackBytes += entry.size;
+  if (pendingSmallPackBytes >= PC_PACK_MAX_BYTES || pendingSmallPackItems.length >= 25) {
+    flushSmallFilePackQueue();
+  } else if (!smallPackFlushTimer) {
+    smallPackFlushTimer = setTimeout(flushSmallFilePackQueue, 750);
+  }
+}
+
 async function uploadBufferToTelegramCloud(filename, buffer) {
   const CHUNK_SIZE = getUploadChunkSizeBytes();
   if (buffer.length <= CHUNK_SIZE) {
@@ -1243,10 +1391,10 @@ async function withBridgeRetry(fn, attempts = 3) {
 const bridgeTgPathCache = new Map(); // fileId -> { filePath, expiresAt }
 const inFlightPartFetches = new Map(); // tgKey -> Promise<Buffer>
 
-// Bounded Priority-FIFO download semaphore (12 concurrent streams for multi-block SSD streaming)
+// Bounded Priority-FIFO download semaphore (6 concurrent streams tuned for smooth streaming without queue timeouts)
 const tgDownloadQueue = [];
 let activeTgDownloads = 0;
-const MAX_CONCURRENT_TG_DOWNLOADS = 12;
+const MAX_CONCURRENT_TG_DOWNLOADS = 6;
 
 function pumpTgDownloadQueue() {
   const now = Date.now();
@@ -1258,7 +1406,7 @@ function pumpTgDownloadQueue() {
       item.reject(new Error('Request aborted'));
       continue;
     }
-    if (now - item.queuedAt > 15000) {
+    if (now - item.queuedAt > 60000) {
       const busyErr = new Error('Download queue busy — retry shortly');
       busyErr.statusCode = 503;
       item.reject(busyErr);
@@ -1581,7 +1729,12 @@ async function supabaseRestPaginated(restPathBase, pageSize = 1000, maxRows = 50
 function encodeStoragePathForSupabase(fileRecord) {
   if (!fileRecord) return null;
   if (fileRecord.telegramFileId) {
+    const hasPackMeta =
+      Number.isFinite(fileRecord.packOffset) &&
+      Number.isFinite(fileRecord.packLength) &&
+      fileRecord.packLength >= 0;
     const hasRich = Boolean(
+      hasPackMeta ||
       (fileRecord.isChunked && Array.isArray(fileRecord.parts)) ||
       fileRecord.isEncrypted ||
       fileRecord.originalName ||
@@ -1592,6 +1745,7 @@ function encodeStoragePathForSupabase(fileRecord) {
       ? JSON.stringify({
         tg: fileRecord.telegramFileId,
         msg: fileRecord.telegramMessageId || null,
+        ...(hasPackMeta ? { off: fileRecord.packOffset, len: fileRecord.packLength } : {}),
         ...(fileRecord.isChunked && Array.isArray(fileRecord.parts) ? { parts: fileRecord.parts } : {}),
         ...(fileRecord.isEncrypted ? { enc: true, origName: fileRecord.originalName || null, origMime: fileRecord.originalMime || null } : {}),
         ...(fileRecord.sha256 ? { sha256: fileRecord.sha256 } : {})
@@ -2419,19 +2573,18 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
           '--vfs-cache-max-age', '168h',
           '--vfs-cache-min-free-space', '2G',
           '--cache-dir', vfsCacheDir,
-          '--vfs-read-chunk-size', '4M',
-          '--vfs-read-chunk-size-limit', '64M',
-          '--vfs-read-chunk-streams', '6',
-          '--vfs-read-ahead', '32M',
+          '--vfs-read-chunk-size', '256K',
+          '--vfs-read-chunk-size-limit', '16M',
+          '--vfs-read-ahead', '1M',
           '--vfs-fast-fingerprint',
-          '--buffer-size', '32M',
-          '--vfs-write-back', '3s',
-          '--dir-cache-time', '30s',
-          '--attr-timeout', '5s',
+          '--buffer-size', '16M',
+          '--vfs-write-back', '2s',
+          '--dir-cache-time', '60s',
+          '--attr-timeout', '10s',
           '--low-level-retries', '3',
           '--retries', '2',
-          '--transfers', '8',
-          '--checkers', '16',
+          '--transfers', '4',
+          '--checkers', '8',
           '--contimeout', '15s',
           '--timeout', '45s',
           '--no-modtime',
@@ -2447,7 +2600,7 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
         });
 
         const logPath = path.join(STORAGEBANK_DATA_DIR, `rclone-${cleanLetter}.log`);
-        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v8.0 SSD-Tier ${cacheMaxGb}G)\n`, 'utf8'); } catch { }
+        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v8.1 Adaptive ${cacheMaxGb}G)\n`, 'utf8'); } catch { }
         let errText = '';
         let logFlushPending = false;
         proc.stderr.on('data', (d) => {
@@ -2946,6 +3099,14 @@ const server = http.createServer(async (req, res) => {
           folderCount: vaultState.folders.length,
           mountedDrives: liveDrives,
           ssdTier: buildSsdTierStatus(),
+          syncQueue: {
+            pendingFiles: pendingBackgroundUploadIds.size,
+            queuedJobs: telegramUploadQueue.length,
+            activeUploads: activeTelegramUploads,
+            pendingPackFiles: pendingSmallPackItems.length,
+            packedUploadsTotal,
+            rateLimitWaitSec: Math.max(0, Math.ceil((tgBridgeRateLimitUntil - Date.now()) / 1000))
+          },
           explorerEvents: []
         }));
       }
@@ -3668,6 +3829,50 @@ const server = http.createServer(async (req, res) => {
 
         const checkAborted = () => aborted;
 
+        // Fast packed byte-range extraction (reads cached/fetched 4 MiB Cloud Pack & slices exact { off, len })
+        const hasPackRange =
+          !cachedWhole &&
+          !targetFile.isChunked &&
+          Boolean(targetFile.telegramFileId) &&
+          Number.isFinite(targetFile.packOffset) &&
+          Number.isFinite(targetFile.packLength) &&
+          targetFile.packLength >= 0;
+
+        if (hasPackRange) {
+          const packBuf = targetFile.packLength > 0
+            ? await fetchBufferFromTelegramCloud(targetFile.telegramFileId, checkAborted)
+            : Buffer.alloc(0);
+          if (aborted) return;
+          const sliced = packBuf.subarray(targetFile.packOffset, targetFile.packOffset + targetFile.packLength);
+          const unpackedBuf = Buffer.from(sliced);
+          if (unpackedBuf.length > 0) {
+            cacheBufferInRam(fileCacheKey, unpackedBuf);
+          }
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Type', contentType);
+          res.setHeader('ETag', `"${targetFile.id}-${unpackedBuf.length}"`);
+          res.setHeader('Last-Modified', lastModUtc);
+          res.setHeader('Cache-Control', 'private, max-age=300');
+          if (rangeHeader && unpackedBuf.length > 0) {
+            const parsedRange = parseHttpRange(rangeHeader, unpackedBuf.length);
+            if (parsedRange.invalid) {
+              res.setHeader('Content-Range', `bytes */${unpackedBuf.length}`);
+              res.writeHead(416);
+              return res.end();
+            }
+            if (parsedRange.isRange) {
+              const slice = unpackedBuf.subarray(parsedRange.start, parsedRange.end + 1);
+              res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${unpackedBuf.length}`);
+              res.setHeader('Content-Length', slice.length);
+              res.writeHead(206);
+              return res.end(slice);
+            }
+          }
+          res.setHeader('Content-Length', unpackedBuf.length);
+          res.writeHead(200);
+          return res.end(unpackedBuf);
+        }
+
         // Zero-buffer fetch() streaming fast-path for uncached single-part Telegram files (with upstream Range passthrough)
         if (!cachedWhole && !targetFile.isChunked && targetFile.telegramFileId && BOT_TOKEN) {
           const parsedReqRange = rangeHeader ? parseHttpRange(rangeHeader, metaSize || 512 * 1024) : null;
@@ -3731,7 +3936,11 @@ const server = http.createServer(async (req, res) => {
                 return;
               }
 
-              const shouldCacheWhole = upStatus === 200 && !rangeHeader && finalTotalLen <= 48 * 1024 * 1024;
+              const shouldCacheWhole =
+                finalTotalLen > 0 &&
+                finalTotalLen <= 48 * 1024 * 1024 &&
+                ((upStatus === 200 && !rangeHeader) ||
+                  (parsedReqRange && parsedReqRange.start === 0 && parsedReqRange.end >= finalTotalLen - 1));
               const collected = shouldCacheWhole ? [] : null;
               let bytesWritten = 0;
               for await (const rawChunk of upstreamRes.body) {
@@ -4354,21 +4563,31 @@ const server = http.createServer(async (req, res) => {
 
         if (buffer.length > 0 && canStreamCloud) {
           const uploadSize = buffer.length;
-          const uploadBuf = spilledPath ? null : buffer;
-          enqueueTelegramUpload(async () => {
-            try {
-              const tgInfo = spilledPath
-                ? await uploadSpoolFileToTelegramCloud(baseName, spilledPath, uploadSize)
-                : await uploadBufferToTelegramCloud(baseName, uploadBuf);
-              commitUploadedCloudMeta(tgInfo);
-            } catch (err) {
-              console.warn('[Cloud Drive] Async cloud upload warning:', err.message);
-            } finally {
-              pendingBackgroundUploadIds.delete(targetFileId);
-              markVaultIndexDirty();
-              if (spilledPath) releaseSpoolFile(targetFileId);
-            }
-          });
+          if (uploadSize <= PC_PACK_MAX_FILE_BYTES) {
+            enqueueSmallFileForCloudPack({
+              fileId: targetFileId,
+              fileName: baseName,
+              size: uploadSize,
+              buffer: spilledPath ? null : buffer,
+              spilledPath
+            });
+          } else {
+            const uploadBuf = spilledPath ? null : buffer;
+            enqueueTelegramUpload(async () => {
+              try {
+                const tgInfo = spilledPath
+                  ? await uploadSpoolFileToTelegramCloud(baseName, spilledPath, uploadSize)
+                  : await uploadBufferToTelegramCloud(baseName, uploadBuf);
+                commitUploadedCloudMeta(tgInfo);
+              } catch (err) {
+                console.warn('[Cloud Drive] Async cloud upload warning:', err.message);
+              } finally {
+                pendingBackgroundUploadIds.delete(targetFileId);
+                markVaultIndexDirty();
+                if (spilledPath) releaseSpoolFile(targetFileId);
+              }
+            });
+          }
         }
       });
       return;
@@ -4770,6 +4989,8 @@ function parseSupabaseStoragePath(rawPath) {
   let telegramMessageId = null;
   let parts = null;
   let isChunked = false;
+  let packOffset = null;
+  let packLength = null;
   let storagePath = rawPath || null;
 
   if (typeof rawPath === 'string' && rawPath.startsWith('tg:')) {
@@ -4785,11 +5006,15 @@ function parseSupabaseStoragePath(rawPath) {
         telegramMessageId = parsed.msg || null;
         parts = Array.isArray(parsed.parts) ? parsed.parts : null;
         isChunked = Boolean(parts && parts.length > 0);
+        if (Number.isFinite(parsed.off) && Number.isFinite(parsed.len) && parsed.len >= 0) {
+          packOffset = parsed.off;
+          packLength = parsed.len;
+        }
         storagePath = null;
       }
     } catch { }
   }
-  return { storageProvider, telegramFileId, telegramMessageId, parts, isChunked, storagePath };
+  return { storageProvider, telegramFileId, telegramMessageId, parts, isChunked, packOffset, packLength, storagePath };
 }
 
 let lastHeadlessRemoteSig = '';
@@ -4836,6 +5061,8 @@ async function runHeadlessSupabaseReconcile() {
     const hasPending =
       pendingMirrorFiles.size > 0 ||
       pendingMirrorFolders.size > 0 ||
+      pendingSmallPackItems.length > 0 ||
+      pendingBackgroundUploadIds.size > 0 ||
       activeTelegramUploads > 0 ||
       (Date.now() - lastExplorerMutationAt < 5000);
     if (!hasPending) {
@@ -4883,6 +5110,8 @@ async function runHeadlessSupabaseReconcile() {
             telegramMessageId: sp.telegramMessageId,
             parts: sp.parts,
             isChunked: sp.isChunked,
+            packOffset: sp.packOffset,
+            packLength: sp.packLength,
             starred: Boolean(item.starred),
             inTrash: Boolean(item.in_trash),
             createdAt: item.created_at,
@@ -4945,11 +5174,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v8.0] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v8.0] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp SSD-Tier Virtual NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v8.0] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
-  console.log(`[StorageBank Cloud Drive v8.0] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v8.0] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v8.1] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v8.1] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Adaptive SSD-Tier NTFS + Cloud Packing' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v8.1] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
+  console.log(`[StorageBank Cloud Drive v8.1] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v8.1] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();
