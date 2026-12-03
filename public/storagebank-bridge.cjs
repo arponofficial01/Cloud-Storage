@@ -2568,6 +2568,8 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
           '--webdav-url', `http://127.0.0.1:${PORT}/vault`,
           '--webdav-vendor', 'other',
           '--volname', volLabel,
+          '--file-perms', '0777',
+          '--dir-perms', '0777',
           '--vfs-cache-mode', 'full',
           '--vfs-cache-max-size', `${cacheMaxGb}G`,
           '--vfs-cache-max-age', '168h',
