@@ -192,6 +192,29 @@ export async function deleteFileFromSupabase(id) {
   }
 }
 
+export async function deleteFilesBulkFromSupabase(ids = []) {
+  const valid = (Array.isArray(ids) ? ids : []).filter(Boolean).map(String);
+  if (valid.length === 0) return true;
+  let allOk = true;
+  const BATCH = 100;
+  for (let i = 0; i < valid.length; i += BATCH) {
+    const batch = valid.slice(i, i + BATCH);
+    try {
+      const { error } = await withTimeout(
+        supabase.from('vault_files').delete().in('id', batch),
+        8000
+      );
+      if (error) {
+        console.warn('[Supabase] bulkDeleteFiles error:', error.message);
+        allOk = false;
+      }
+    } catch {
+      allOk = false;
+    }
+  }
+  return allOk;
+}
+
 // ── Delete Folder ─────────────────────────────────────────────────────────────
 export async function deleteFolderFromSupabase(id) {
   if (!id) return false;
@@ -209,6 +232,29 @@ export async function deleteFolderFromSupabase(id) {
     // Offline or timed out - safe to ignore
     return false;
   }
+}
+
+export async function deleteFoldersBulkFromSupabase(ids = []) {
+  const valid = (Array.isArray(ids) ? ids : []).filter(Boolean).map(String);
+  if (valid.length === 0) return true;
+  let allOk = true;
+  const BATCH = 100;
+  for (let i = 0; i < valid.length; i += BATCH) {
+    const batch = valid.slice(i, i + BATCH);
+    try {
+      const { error } = await withTimeout(
+        supabase.from('vault_folders').delete().in('id', batch),
+        8000
+      );
+      if (error) {
+        console.warn('[Supabase] bulkDeleteFolders error:', error.message);
+        allOk = false;
+      }
+    } catch {
+      allOk = false;
+    }
+  }
+  return allOk;
 }
 
 // ── O(1) Row Mappers & PC Drive Namespace Isolation ──────────────────────────

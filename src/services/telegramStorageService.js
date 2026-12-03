@@ -117,7 +117,10 @@ export const setLocalBridgeUploadReady = (ready) => {
   localBridgeUploadReady = Boolean(ready);
 };
 
-// Shared Telegram Bot / Channel rate-limit coordinator & adaptive pacer (~20 msg/min ceiling)
+// Shared Telegram Bot / Channel rate-limit coordinator & proactive 18-per-62s sliding-window pacer
+const TG_RATE_WINDOW_MS = 62000;
+const TG_MAX_SENDS_PER_WINDOW = 18;
+const tgSendTimestamps = [];
 let tgRateLimitUntil = 0;
 let tgAdaptiveSpacingMs = 120;
 let tgLastDispatchAt = 0;
@@ -136,11 +139,24 @@ function recordTelegramRateLimit(retryAfterSec) {
 
 function waitForTelegramUploadSlot(onRateLimit = null) {
   const run = async () => {
-    while (Date.now() < tgRateLimitUntil) {
-      const remainingMs = tgRateLimitUntil - Date.now();
-      const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000));
-      if (onRateLimit) onRateLimit(remainingSec);
-      await new Promise(r => setTimeout(r, Math.min(1000, Math.max(80, remainingMs))));
+    while (true) {
+      const now = Date.now();
+      while (tgSendTimestamps.length > 0 && now - tgSendTimestamps[0] >= TG_RATE_WINDOW_MS) {
+        tgSendTimestamps.shift();
+      }
+      const windowWaitUntil =
+        tgSendTimestamps.length >= TG_MAX_SENDS_PER_WINDOW
+          ? tgSendTimestamps[0] + TG_RATE_WINDOW_MS
+          : 0;
+      const waitUntil = Math.max(tgRateLimitUntil, windowWaitUntil);
+      if (waitUntil > now) {
+        const remainingMs = waitUntil - now;
+        const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000));
+        if (onRateLimit) onRateLimit(remainingSec);
+        await new Promise(r => setTimeout(r, Math.min(1000, Math.max(80, remainingMs))));
+        continue;
+      }
+      break;
     }
     if (onRateLimit) onRateLimit(0);
     if (tgLastDispatchAt > 0 && Date.now() - tgLastDispatchAt > 90000) {
@@ -150,7 +166,12 @@ function waitForTelegramUploadSlot(onRateLimit = null) {
     if (tgLastDispatchAt > 0 && elapsed < tgAdaptiveSpacingMs) {
       await new Promise(r => setTimeout(r, tgAdaptiveSpacingMs - elapsed));
     }
-    tgLastDispatchAt = Date.now();
+    const dispatchedAt = Date.now();
+    while (tgSendTimestamps.length > 0 && dispatchedAt - tgSendTimestamps[0] >= TG_RATE_WINDOW_MS) {
+      tgSendTimestamps.shift();
+    }
+    tgSendTimestamps.push(dispatchedAt);
+    tgLastDispatchAt = dispatchedAt;
   };
   const next = tgGateChain.then(run, run);
   tgGateChain = next.catch(() => {});

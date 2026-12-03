@@ -253,6 +253,16 @@ function deleteLS(key, id) {
   } catch {}
 }
 
+function deleteLSBulk(key, ids = []) {
+  if (!Array.isArray(ids) || ids.length === 0) return;
+  try {
+    const idSet = new Set(ids.map(String));
+    const items = getLS(key).filter(i => !idSet.has(String(i.id)));
+    lsCacheMap.set(key, items);
+    scheduleLSFlush(key);
+  } catch {}
+}
+
 export async function getFileById(id) {
   try {
     const db = await initDB();
@@ -441,6 +451,24 @@ export async function deleteFile(id) {
   } catch {}
 }
 
+export async function deleteFilesBulk(ids = []) {
+  const valid = (Array.isArray(ids) ? ids : []).filter(Boolean);
+  if (valid.length === 0) return;
+  deleteLSBulk(LS_FILES_KEY, valid);
+  try {
+    const db = await initDB();
+    if (!db || !db.objectStoreNames.contains('files')) return;
+    return new Promise((resolve) => {
+      const tx = db.transaction('files', 'readwrite');
+      const store = tx.objectStore('files');
+      for (const id of valid) store.delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {}
+}
+
 // ── Folders Operations ────────────────────────────────────────────────────────
 export async function getAllFolders() {
   const lsFolders = getLS(LS_FOLDERS_KEY);
@@ -512,6 +540,24 @@ export async function deleteFolder(id) {
       tx.objectStore('folders').delete(id);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+    });
+  } catch {}
+}
+
+export async function deleteFoldersBulk(ids = []) {
+  const valid = (Array.isArray(ids) ? ids : []).filter(Boolean);
+  if (valid.length === 0) return;
+  deleteLSBulk(LS_FOLDERS_KEY, valid);
+  try {
+    const db = await initDB();
+    if (!db || !db.objectStoreNames.contains('folders')) return;
+    return new Promise((resolve) => {
+      const tx = db.transaction('folders', 'readwrite');
+      const store = tx.objectStore('folders');
+      for (const id of valid) store.delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     });
   } catch {}
 }

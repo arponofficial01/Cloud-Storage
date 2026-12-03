@@ -8,10 +8,11 @@ import {
   saveFile as dbSaveFile,
   saveFilesBulk,
   deleteFile as dbDeleteFile,
+  deleteFilesBulk,
   getAllFolders,
   saveFolder as dbSaveFolder,
   saveFoldersBulk,
-  deleteFolder as dbDeleteFolder,
+  deleteFoldersBulk,
   logActivityDB,
   getActivityLogsDB,
   clearActivityLogsDB,
@@ -25,7 +26,8 @@ import {
   syncFoldersBulkToSupabase,
   syncActivityLogToSupabase,
   deleteFileFromSupabase,
-  deleteFolderFromSupabase,
+  deleteFilesBulkFromSupabase,
+  deleteFoldersBulkFromSupabase,
   deleteActivityLogsFromSupabase,
   fetchFilesFromSupabaseWithStatus,
   fetchFoldersFromSupabaseWithStatus,
@@ -1694,7 +1696,7 @@ export function StorageProvider({ children }) {
           totalBytes: batchTotal,
           percentage: pct,
           speedBytesPerSec,
-          statusNote: isCooldown ? `Telegram cooldown (${prog.rateLimitSeconds}s)...` : ''
+          statusNote: isCooldown ? `Cloud sync pacing (${prog.rateLimitSeconds}s)...` : ''
         };
         setUploadProgress(cloudProg);
         if (onProgress) onProgress(cloudProg);
@@ -1720,7 +1722,7 @@ export function StorageProvider({ children }) {
           totalBytes: settled.totalBatchBytes,
           percentage: pct,
           speedBytesPerSec,
-          statusNote: (settled.rateLimitSeconds || 0) > 0 ? `Telegram cooldown (${settled.rateLimitSeconds}s)...` : ''
+          statusNote: (settled.rateLimitSeconds || 0) > 0 ? `Cloud sync pacing (${settled.rateLimitSeconds}s)...` : ''
         };
         setUploadProgress(cloudProg);
         if (onProgress) onProgress(cloudProg);
@@ -2113,21 +2115,22 @@ export function StorageProvider({ children }) {
     const now = new Date().toISOString();
     if (isFolder) {
       const { folderIds, fileIds } = collectFolderSubtree([id], foldersRef.current, filesRef.current);
-      const targetFolders = foldersRef.current.filter(f => folderIds.has(String(f.id)));
-      const targetFiles = filesRef.current.filter(f => fileIds.has(String(f.id)));
+      const updatedFolders = foldersRef.current
+        .filter(f => folderIds.has(String(f.id)))
+        .map(f => ({ ...f, inTrash: true, updatedAt: now }));
+      const updatedFiles = filesRef.current
+        .filter(f => fileIds.has(String(f.id)))
+        .map(f => ({ ...f, inTrash: true, updatedAt: now }));
       foldersRef.current = foldersRef.current.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f);
       filesRef.current = filesRef.current.map(f => fileIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f);
       setFolders(prev => prev.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f));
       setFiles(prev => prev.map(f => fileIds.has(String(f.id)) ? { ...f, inTrash: true, updatedAt: now } : f));
+      const safeFiles = updatedFiles.map(f => (f.size || 0) > IDB_BLOB_LIMIT ? { ...f, blob: null } : f);
       await Promise.all([
-        ...targetFolders.map(f => {
-          const u = { ...f, inTrash: true, updatedAt: now };
-          return Promise.all([dbSaveFolder(u), syncFolderToSupabase(u)]);
-        }),
-        ...targetFiles.map(f => {
-          const u = { ...f, inTrash: true, updatedAt: now };
-          return Promise.all([dbSaveFile(u), syncFileToSupabase(u)]);
-        })
+        updatedFolders.length > 0 ? saveFoldersBulk(updatedFolders) : Promise.resolve(),
+        safeFiles.length > 0 ? saveFilesBulk(safeFiles) : Promise.resolve(),
+        updatedFolders.length > 0 ? syncFoldersBulkToSupabase(updatedFolders) : Promise.resolve(),
+        safeFiles.length > 0 ? syncFilesBulkToSupabase(safeFiles) : Promise.resolve()
       ]);
     } else {
       const existing = filesRef.current.find(f => f.id === id);
@@ -2146,21 +2149,22 @@ export function StorageProvider({ children }) {
     const now = new Date().toISOString();
     if (isFolder) {
       const { folderIds, fileIds } = collectFolderSubtree([id], foldersRef.current, filesRef.current);
-      const targetFolders = foldersRef.current.filter(f => folderIds.has(String(f.id)));
-      const targetFiles = filesRef.current.filter(f => fileIds.has(String(f.id)));
+      const updatedFolders = foldersRef.current
+        .filter(f => folderIds.has(String(f.id)))
+        .map(f => ({ ...f, inTrash: false, updatedAt: now }));
+      const updatedFiles = filesRef.current
+        .filter(f => fileIds.has(String(f.id)))
+        .map(f => ({ ...f, inTrash: false, updatedAt: now }));
       foldersRef.current = foldersRef.current.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f);
       filesRef.current = filesRef.current.map(f => fileIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f);
       setFolders(prev => prev.map(f => folderIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f));
       setFiles(prev => prev.map(f => fileIds.has(String(f.id)) ? { ...f, inTrash: false, updatedAt: now } : f));
+      const safeFiles = updatedFiles.map(f => (f.size || 0) > IDB_BLOB_LIMIT ? { ...f, blob: null } : f);
       await Promise.all([
-        ...targetFolders.map(f => {
-          const u = { ...f, inTrash: false, updatedAt: now };
-          return Promise.all([dbSaveFolder(u), syncFolderToSupabase(u)]);
-        }),
-        ...targetFiles.map(f => {
-          const u = { ...f, inTrash: false, updatedAt: now };
-          return Promise.all([dbSaveFile(u), syncFileToSupabase(u)]);
-        })
+        updatedFolders.length > 0 ? saveFoldersBulk(updatedFolders) : Promise.resolve(),
+        safeFiles.length > 0 ? saveFilesBulk(safeFiles) : Promise.resolve(),
+        updatedFolders.length > 0 ? syncFoldersBulkToSupabase(updatedFolders) : Promise.resolve(),
+        safeFiles.length > 0 ? syncFilesBulkToSupabase(safeFiles) : Promise.resolve()
       ]);
     } else {
       const existing = filesRef.current.find(f => f.id === id);
@@ -2178,15 +2182,19 @@ export function StorageProvider({ children }) {
   const deletePermanently = async (id, isFolder) => {
     if (isFolder) {
       const { folderIds, fileIds } = collectFolderSubtree([id], foldersRef.current, filesRef.current);
-      folderIds.forEach(fid => recentlyDeletedIdsRef.current.add(fid));
-      fileIds.forEach(fileId => recentlyDeletedIdsRef.current.add(fileId));
+      const folderIdList = Array.from(folderIds);
+      const fileIdList = Array.from(fileIds);
+      folderIdList.forEach(fid => recentlyDeletedIdsRef.current.add(fid));
+      fileIdList.forEach(fileId => recentlyDeletedIdsRef.current.add(fileId));
       foldersRef.current = foldersRef.current.filter(f => !folderIds.has(String(f.id)));
       filesRef.current = filesRef.current.filter(f => !fileIds.has(String(f.id)));
       setFolders(prev => prev.filter(f => !folderIds.has(String(f.id))));
       setFiles(prev => prev.filter(f => !fileIds.has(String(f.id))));
       await Promise.all([
-        ...Array.from(folderIds).map(fid => Promise.all([dbDeleteFolder(fid), deleteFolderFromSupabase(fid)])),
-        ...Array.from(fileIds).map(fileId => Promise.all([dbDeleteFile(fileId), deleteFileFromSupabase(fileId)]))
+        deleteFoldersBulk(folderIdList),
+        deleteFilesBulk(fileIdList),
+        deleteFoldersBulkFromSupabase(folderIdList),
+        deleteFilesBulkFromSupabase(fileIdList)
       ]);
     } else {
       recentlyDeletedIdsRef.current.add(id);
@@ -2322,9 +2330,14 @@ export function StorageProvider({ children }) {
     setFiles(prev => prev.filter(f => !allFileIds.has(String(f.id))));
     clearSelection();
 
+    const folderIdList = Array.from(folderIds);
+    const fileIdList = Array.from(allFileIds);
+
     await Promise.all([
-      ...Array.from(folderIds).map(id => Promise.all([dbDeleteFolder(id), deleteFolderFromSupabase(id)])),
-      ...Array.from(allFileIds).map(id => Promise.all([dbDeleteFile(id), deleteFileFromSupabase(id)]))
+      deleteFoldersBulk(folderIdList),
+      deleteFilesBulk(fileIdList),
+      deleteFoldersBulkFromSupabase(folderIdList),
+      deleteFilesBulkFromSupabase(fileIdList)
     ]);
 
     addToast(`Permanently deleted ${selected.length} item(s)`, 'info');
