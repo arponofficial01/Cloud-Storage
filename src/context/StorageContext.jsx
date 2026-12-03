@@ -48,7 +48,9 @@ import {
   isTelegramCloudEnabled,
   uploadFileToTelegram,
   downloadTelegramFileBlob,
-  setLocalBridgeUploadReady
+  setLocalBridgeUploadReady,
+  getTelegramUploadCapacity,
+  syncUploadCapacityOnce
 } from '../services/telegramStorageService';
 import {
   hasZipMagicBytes,
@@ -704,6 +706,8 @@ export function StorageProvider({ children }) {
           telegramFileId: rf.telegramFileId || existing?.telegramFileId || null,
           parts: rf.parts || existing?.parts || null,
           isChunked: rf.isChunked || existing?.isChunked || false,
+          packOffset: Number.isFinite(rf.packOffset) ? rf.packOffset : (Number.isFinite(existing?.packOffset) ? existing.packOffset : null),
+          packLength: Number.isFinite(rf.packLength) ? rf.packLength : (Number.isFinite(existing?.packLength) ? existing.packLength : null),
           storageProvider: rf.storageProvider || existing?.storageProvider || null,
           isEncrypted: rf.isEncrypted ?? existing?.isEncrypted ?? false,
           originalName: rf.originalName || existing?.originalName || null,
@@ -960,6 +964,8 @@ export function StorageProvider({ children }) {
           telegramMessageId: rf.telegramMessageId || existing?.telegramMessageId || null,
           parts: rf.parts || existing?.parts || null,
           isChunked: rf.isChunked || existing?.isChunked || false,
+          packOffset: Number.isFinite(rf.packOffset) ? rf.packOffset : (Number.isFinite(existing?.packOffset) ? existing.packOffset : null),
+          packLength: Number.isFinite(rf.packLength) ? rf.packLength : (Number.isFinite(existing?.packLength) ? existing.packLength : null),
           storageProvider: rf.storageProvider || existing?.storageProvider || null,
           storagePath: rf.storagePath || existing?.storagePath || null,
           isEncrypted: localIsNewer ? existing.isEncrypted : (rf.isEncrypted ?? existing?.isEncrypted ?? false),
@@ -1370,7 +1376,7 @@ export function StorageProvider({ children }) {
       })
       : Promise.resolve();
 
-    let nextUploadIdx = 0;
+    let nextJobIdx = 0;
     let completedFiles = 0;
     let syncedCount = 0;
     let failedCount = 0;
@@ -1383,8 +1389,52 @@ export function StorageProvider({ children }) {
       for (const v of inFlightBytesMap.values()) inFlight += v;
       return Math.min(totalBatchBytes, syncedBytes + inFlight);
     };
+
+    // Build upload jobs: greedily pack eligible <=2.1 MB files into <=4.2 MB Cloud Packs
+    // to multiply upload throughput across small/medium file batches without hitting per-message limits.
+    const MAX_PACK_BYTES = Math.floor(4.2 * 1024 * 1024);
+    const MAX_PACKABLE_FILE_BYTES = Math.floor(2.1 * 1024 * 1024);
+    const useCloudPacking = isTelegramCloudEnabled();
+    const uploadJobs = [];
+    let currentBucket = [];
+    let currentBucketBytes = 0;
+
+    const flushPackBucket = () => {
+      if (currentBucket.length === 0) return;
+      if (currentBucket.length >= 2) {
+        uploadJobs.push({ kind: 'pack', items: currentBucket, totalBytes: currentBucketBytes });
+      } else {
+        uploadJobs.push({ kind: 'single', record: currentBucket[0].record, rIdx: currentBucket[0].rIdx });
+      }
+      currentBucket = [];
+      currentBucketBytes = 0;
+    };
+
+    recordsToSync.forEach((r, rIdx) => {
+      const sz = r?.blob instanceof Blob ? r.blob.size : 0;
+      const canPack =
+        useCloudPacking &&
+        r?.blob instanceof Blob &&
+        !r.telegramFileId &&
+        !r.storagePath &&
+        sz > 0 &&
+        sz <= MAX_PACKABLE_FILE_BYTES &&
+        !recentlyDeletedIdsRef.current.has(r.id);
+
+      if (canPack) {
+        if (currentBucket.length > 0 && currentBucketBytes + sz > MAX_PACK_BYTES) {
+          flushPackBucket();
+        }
+        currentBucket.push({ record: r, size: sz, rIdx });
+        currentBucketBytes += sz;
+      } else {
+        uploadJobs.push({ kind: 'single', record: r, rIdx });
+      }
+    });
+    flushPackBucket();
+
     const MAX_CONCURRENT_FILE_UPLOADS = 4;
-    const workerCount = Math.min(MAX_CONCURRENT_FILE_UPLOADS, recordsToSync.length);
+    const workerCount = Math.min(MAX_CONCURRENT_FILE_UPLOADS, uploadJobs.length);
 
     // Coalesce rapid upload finishes into bulk state + IndexedDB + Supabase commits (avoids N full-tree re-renders)
     const pendingPatchMap = new Map();
@@ -1443,58 +1493,153 @@ export function StorageProvider({ children }) {
       }
     };
 
+    const runSingleUpload = async (r, rIdx) => {
+      await trackCloudUpload(
+        (async () => {
+          let uploadedOk = (r.size || 0) === 0 || Boolean(r.telegramFileId || r.storagePath);
+          try {
+            if (recentlyDeletedIdsRef.current.has(r.id)) {
+              uploadedOk = true;
+              return;
+            }
+            await bulkSyncPromise;
+            if (r.blob && isTelegramCloudEnabled()) {
+              const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
+                inFlightBytesMap.set(r.id, Math.min(r.size || 0, prog?.loadedBytes || 0));
+                activeRateLimitSec = prog?.rateLimitSeconds || 0;
+                if (onChunkProgress) {
+                  onChunkProgress(r, rIdx, {
+                    ...prog,
+                    liveLoadedBytes: getLiveLoadedBytes(),
+                    totalBatchBytes,
+                    completedFiles,
+                    failedCount,
+                    totalFiles: recordsToSync.length,
+                    rateLimitSeconds: activeRateLimitSec
+                  });
+                }
+              });
+              if (tgResult && tgResult.fileId) {
+                uploadedOk = true;
+                queueFinalPatch(r, {
+                  storageProvider: 'telegram',
+                  telegramFileId: tgResult.fileId,
+                  telegramMessageId: tgResult.messageId,
+                  parts: tgResult.parts || null,
+                  isChunked: tgResult.isChunked || false
+                });
+              }
+            } else if (r.blob) {
+              const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
+              if (storagePath) {
+                uploadedOk = true;
+                queueFinalPatch(r, { storagePath });
+              }
+            }
+          } finally {
+            inFlightBytesMap.delete(r.id);
+            if (uploadedOk) syncedCount += 1;
+            else failedCount += 1;
+            completedFiles += 1;
+            syncedBytes += (r.size || 0);
+            if (onFileSettled) {
+              onFileSettled({
+                completedFiles,
+                totalFiles: recordsToSync.length,
+                syncedCount,
+                failedCount,
+                syncedBytes,
+                liveLoadedBytes: getLiveLoadedBytes(),
+                totalBatchBytes,
+                fileName: r.name,
+                rateLimitSeconds: activeRateLimitSec
+              });
+            }
+          }
+        })(),
+        r.name
+      );
+    };
+
     const workerPromises = Array.from({ length: workerCount }, async () => {
-      while (nextUploadIdx < recordsToSync.length) {
-        const rIdx = nextUploadIdx++;
-        const r = recordsToSync[rIdx];
+      while (nextJobIdx < uploadJobs.length) {
+        const job = uploadJobs[nextJobIdx++];
+        if (job.kind === 'single') {
+          await runSingleUpload(job.record, job.rIdx);
+          continue;
+        }
+
+        const activeItems = job.items.filter(it => !recentlyDeletedIdsRef.current.has(it.record.id) && it.record.blob instanceof Blob);
+        if (activeItems.length === 0) {
+          for (const it of job.items) {
+            syncedCount += 1;
+            completedFiles += 1;
+            syncedBytes += (it.record.size || 0);
+          }
+          continue;
+        }
+        if (activeItems.length === 1) {
+          await runSingleUpload(activeItems[0].record, activeItems[0].rIdx);
+          continue;
+        }
+
+        let packOffsetCursor = 0;
+        const slices = [];
+        const manifest = [];
+        for (const it of activeItems) {
+          const len = it.record.blob.size;
+          slices.push(it.record.blob);
+          manifest.push({ record: it.record, rIdx: it.rIdx, offset: packOffsetCursor, length: len });
+          packOffsetCursor += len;
+        }
+        const packBlob = new Blob(slices, { type: 'application/octet-stream' });
+        const packName = `vault_pack_${manifest.length}_files_${Date.now().toString(36)}.sbank`;
+        const packKey = `pack_${manifest[0].record.id}`;
+
         await trackCloudUpload(
           (async () => {
-            let uploadedOk = (r.size || 0) === 0 || Boolean(r.telegramFileId || r.storagePath);
+            let packUploadedOk = false;
             try {
-              if (recentlyDeletedIdsRef.current.has(r.id)) {
-                uploadedOk = true;
-                return;
-              }
               await bulkSyncPromise;
-              if (r.blob && isTelegramCloudEnabled()) {
-                const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
-                  inFlightBytesMap.set(r.id, Math.min(r.size || 0, prog?.loadedBytes || 0));
-                  activeRateLimitSec = prog?.rateLimitSeconds || 0;
-                  if (onChunkProgress) {
-                    onChunkProgress(r, rIdx, {
-                      ...prog,
-                      liveLoadedBytes: getLiveLoadedBytes(),
-                      totalBatchBytes,
-                      completedFiles,
-                      failedCount,
-                      totalFiles: recordsToSync.length,
-                      rateLimitSeconds: activeRateLimitSec
-                    });
-                  }
-                });
-                if (tgResult && tgResult.fileId) {
-                  uploadedOk = true;
-                  queueFinalPatch(r, {
+              const tgResult = await uploadFileToTelegram(packName, packBlob, (prog) => {
+                inFlightBytesMap.set(packKey, Math.min(packOffsetCursor, prog?.loadedBytes || 0));
+                activeRateLimitSec = prog?.rateLimitSeconds || 0;
+                if (onChunkProgress) {
+                  onChunkProgress(manifest[0].record, manifest[0].rIdx, {
+                    ...prog,
+                    packCount: manifest.length,
+                    packDisplayName: `${manifest[0].record.name} (+${manifest.length - 1} packed)`,
+                    liveLoadedBytes: getLiveLoadedBytes(),
+                    totalBatchBytes,
+                    completedFiles,
+                    failedCount,
+                    totalFiles: recordsToSync.length,
+                    rateLimitSeconds: activeRateLimitSec
+                  });
+                }
+              });
+              if (tgResult && tgResult.fileId) {
+                packUploadedOk = true;
+                for (const item of manifest) {
+                  queueFinalPatch(item.record, {
                     storageProvider: 'telegram',
                     telegramFileId: tgResult.fileId,
                     telegramMessageId: tgResult.messageId,
-                    parts: tgResult.parts || null,
-                    isChunked: tgResult.isChunked || false
+                    packOffset: item.offset,
+                    packLength: item.length,
+                    parts: null,
+                    isChunked: false
                   });
-                }
-              } else if (r.blob) {
-                const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
-                if (storagePath) {
-                  uploadedOk = true;
-                  queueFinalPatch(r, { storagePath });
                 }
               }
             } finally {
-              inFlightBytesMap.delete(r.id);
-              if (uploadedOk) syncedCount += 1;
-              else failedCount += 1;
-              completedFiles += 1;
-              syncedBytes += (r.size || 0);
+              inFlightBytesMap.delete(packKey);
+              for (const item of manifest) {
+                if (packUploadedOk) syncedCount += 1;
+                else failedCount += 1;
+                completedFiles += 1;
+                syncedBytes += (item.record.size || 0);
+              }
               if (onFileSettled) {
                 onFileSettled({
                   completedFiles,
@@ -1504,13 +1649,14 @@ export function StorageProvider({ children }) {
                   syncedBytes,
                   liveLoadedBytes: getLiveLoadedBytes(),
                   totalBatchBytes,
-                  fileName: r.name,
+                  fileName: manifest[manifest.length - 1].record.name,
+                  packCount: manifest.length,
                   rateLimitSeconds: activeRateLimitSec
                 });
               }
             }
           })(),
-          r.name
+          packName
         );
       }
     });
@@ -1678,13 +1824,17 @@ export function StorageProvider({ children }) {
     let lastSpeedSampleBytes = 0;
     let smoothedSpeedBps = 0;
 
+    syncUploadCapacityOnce();
+
     const computeTelemetry = (nowMs, batchLoaded, batchTotal, completed, rlSec) => {
+      const { maxPerMinute } = getTelegramUploadCapacity();
       if (rlSec > 0) {
         lastSpeedSampleAt = nowMs;
         lastSpeedSampleBytes = batchLoaded;
         const remainingFiles = Math.max(0, totalFiles - completed);
-        const estEta = remainingFiles > 18
-          ? Math.ceil((remainingFiles / 18) * 60)
+        const capPerMin = Math.max(18, maxPerMinute || 18);
+        const estEta = remainingFiles > capPerMin
+          ? Math.ceil((remainingFiles / capPerMin) * 60)
           : rlSec + Math.ceil(Math.max(0, batchTotal - batchLoaded) / Math.max(250000, smoothedSpeedBps || 1500000));
         return { speedBytesPerSec: smoothedSpeedBps, etaSeconds: estEta };
       }
@@ -1738,10 +1888,14 @@ export function StorageProvider({ children }) {
         const pct = batchTotal > 0
           ? Math.min(99, Math.round((batchLoaded / batchTotal) * 100))
           : Math.min(99, Math.round((completed / Math.max(1, totalFiles)) * 100));
+        const { maxPerMinute, channelCount } = getTelegramUploadCapacity();
+        const quotaLabel = channelCount > 1
+          ? `${maxPerMinute}/min across ${channelCount} channels`
+          : `${maxPerMinute}/min quota`;
         const cloudProg = {
           active: true,
           phase: isCooldown ? 'pacing' : 'uploading',
-          fileName: r.name,
+          fileName: prog.packDisplayName || r.name,
           chunkLabel: prog.totalChunks > 1 ? `Part ${prog.chunk}/${prog.totalChunks}` : '',
           fileIndex: Math.min(totalFiles, completed + 1),
           completedFiles: completed,
@@ -1753,7 +1907,9 @@ export function StorageProvider({ children }) {
           speedBytesPerSec,
           etaSeconds,
           rateLimitSeconds: rlSec,
-          statusNote: isCooldown ? `Next cloud batch in ${rlSec}s (18/min limit)` : ''
+          statusNote: isCooldown
+            ? `${quotaLabel} — resuming in ${rlSec}s`
+            : (prog.packCount > 1 ? `Cloud Pack: bundling ${prog.packCount} files per stream` : '')
         };
         setUploadProgress(cloudProg);
         if (onProgress) onProgress(cloudProg);
@@ -1775,6 +1931,10 @@ export function StorageProvider({ children }) {
         const pct = settled.totalBatchBytes > 0
           ? Math.min(99, Math.round((batchLoaded / settled.totalBatchBytes) * 100))
           : Math.min(99, Math.round((settled.completedFiles / Math.max(1, settled.totalFiles)) * 100));
+        const { maxPerMinute, channelCount } = getTelegramUploadCapacity();
+        const quotaLabel = channelCount > 1
+          ? `${maxPerMinute}/min across ${channelCount} channels`
+          : `${maxPerMinute}/min quota`;
         const cloudProg = {
           active: true,
           phase: isCooldown ? 'pacing' : 'uploading',
@@ -1790,7 +1950,9 @@ export function StorageProvider({ children }) {
           speedBytesPerSec,
           etaSeconds,
           rateLimitSeconds: rlSec,
-          statusNote: isCooldown ? `Next cloud batch in ${rlSec}s (18/min limit)` : ''
+          statusNote: isCooldown
+            ? `${quotaLabel} — resuming in ${rlSec}s`
+            : (settled.packCount > 1 ? `Cloud Pack synced (${settled.packCount} files)` : '')
         };
         setUploadProgress(cloudProg);
         if (onProgress) onProgress(cloudProg);

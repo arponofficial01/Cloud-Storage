@@ -58,8 +58,8 @@ export function TransferDock() {
   const pct = hasLivePct
     ? Math.max(4, Math.min(99, displayPct))
     : isActive
-    ? 60
-    : 100;
+      ? 60
+      : 100;
 
   const summary = uploadProgress?.summary;
   const completedCount = uploadProgress?.completedFiles ?? 0;
@@ -73,40 +73,40 @@ export function TransferDock() {
       ? '1px solid rgba(245, 158, 11, 0.42)'
       : '1px solid rgba(16, 185, 129, 0.35)'
     : isPacing
-    ? '1px solid rgba(245, 158, 11, 0.4)'
-    : '1px solid var(--border-strong)';
+      ? '1px solid rgba(245, 158, 11, 0.4)'
+      : '1px solid var(--border-strong)';
 
   const barColor = justCompleted
     ? failedCount > 0
       ? '#f59e0b'
       : 'var(--accent-emerald)'
     : isPacing
-    ? '#f59e0b'
-    : 'var(--accent-primary)';
+      ? '#f59e0b'
+      : 'var(--accent-primary)';
 
   const headerTitle = justCompleted
     ? failedCount > 0
       ? `Synced with ${failedCount} issue${failedCount === 1 ? '' : 's'}`
       : 'Web Vault Synced'
     : isStaging
-    ? 'Preparing Web Vault...'
-    : isPacing
-    ? `Cloud Queue Pacing · ${rateLimitSec}s`
-    : cloudSyncCount > 0
-    ? `Web Vault Sync (${cloudSyncCount} stream${cloudSyncCount === 1 ? '' : 's'})`
-    : 'Syncing Web Vault';
+      ? 'Preparing Web Vault...'
+      : isPacing
+        ? `Cloud Queue Pacing · ${rateLimitSec}s`
+        : cloudSyncCount > 0
+          ? `Web Vault Sync (${cloudSyncCount} stream${cloudSyncCount === 1 ? '' : 's'})`
+          : 'Syncing Web Vault';
 
   const badgeText = isPacing
     ? `${displayPct}%`
     : hasLivePct
-    ? `${displayPct}%`
-    : 'Syncing';
+      ? `${displayPct}%`
+      : 'Syncing';
 
   const rightMetricText = isPacing
     ? `Next batch in ${rateLimitSec}s${etaText ? ` · ${etaText}` : ''}`
     : uploadProgress?.speedBytesPerSec > 0
-    ? `${formatBytes(uploadProgress.speedBytesPerSec)}/s${etaText ? ` · ${etaText}` : ''}`
-    : etaText;
+      ? `${formatBytes(uploadProgress.speedBytesPerSec)}/s${etaText ? ` · ${etaText}` : ''}`
+      : etaText;
 
   return (
     <div
@@ -219,8 +219,8 @@ export function TransferDock() {
                 {failedCount > 0
                   ? `${summary?.syncedCount ?? 0} synced · ${failedCount} stayed local only`
                   : summary?.syncedCount
-                  ? `${summary.syncedCount} file(s) synced across web devices.`
-                  : 'All changes synced across web devices.'}
+                    ? `${summary.syncedCount} file(s) synced across web devices.`
+                    : 'All changes synced across web devices.'}
               </span>
             </div>
           ) : (
@@ -285,10 +285,16 @@ export function TransferDock() {
                 )}
               </div>
 
-              {/* Optional pacing banner explaining 18/min window */}
-              {isPacing && (
-                <div style={{ fontSize: '0.68rem', color: '#f59e0b', fontWeight: 500 }}>
-                  18/min cloud limit — resuming in {rateLimitSec}s
+              {/* Optional dynamic quota pacing or Cloud Pack telemetry */}
+              {(isPacing || uploadProgress?.statusNote) && (
+                <div
+                  style={{
+                    fontSize: '0.68rem',
+                    color: isPacing ? '#f59e0b' : 'var(--text-muted)',
+                    fontWeight: isPacing ? 500 : 400
+                  }}
+                >
+                  {uploadProgress?.statusNote || `Resuming cloud upload in ${rateLimitSec}s`}
                 </div>
               )}
 

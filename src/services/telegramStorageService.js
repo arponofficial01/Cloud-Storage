@@ -117,10 +117,13 @@ export const setLocalBridgeUploadReady = (ready) => {
   localBridgeUploadReady = Boolean(ready);
 };
 
-// Shared Telegram Bot / Channel rate-limit coordinator & proactive 18-per-62s sliding-window pacer
+// Shared Telegram rate-limit coordinator & auto-scaling sliding-window pacer
 const TG_RATE_WINDOW_MS = 62000;
-const TG_MAX_SENDS_PER_WINDOW = 18;
 const tgSendTimestamps = [];
+let tgMaxSendsPerWindow = 18;
+let tgChannelCount = 1;
+let tgCapacityChecked = false;
+let tgCapacityPromise = null;
 let tgRateLimitUntil = 0;
 let tgAdaptiveSpacingMs = 120;
 let tgLastDispatchAt = 0;
@@ -131,21 +134,70 @@ const isHttpsProductionOrigin = () =>
   /^https:/i.test(window.location.protocol) &&
   !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
 
+export const getTelegramUploadCapacity = () => ({
+  channelCount: tgChannelCount,
+  maxPerMinute: tgMaxSendsPerWindow
+});
+
+function updateUploadCapacityFromResponse(data) {
+  if (!data || typeof data !== 'object') return;
+  if (Number.isFinite(data.channelCount) && data.channelCount >= 1) {
+    tgChannelCount = Math.max(1, Math.round(data.channelCount));
+  }
+  if (Number.isFinite(data.maxPerMinute) && data.maxPerMinute >= 18) {
+    tgMaxSendsPerWindow = Math.max(18, Math.round(data.maxPerMinute));
+    if (tgMaxSendsPerWindow >= 60 && Date.now() > tgRateLimitUntil) {
+      tgAdaptiveSpacingMs = Math.min(tgAdaptiveSpacingMs, 80);
+    }
+  }
+}
+
+export async function syncUploadCapacityOnce() {
+  if (tgCapacityChecked) return getTelegramUploadCapacity();
+  if (tgCapacityPromise) return tgCapacityPromise;
+  tgCapacityPromise = (async () => {
+    try {
+      if (prodUploadEndpointAvailable && isHttpsProductionOrigin() && typeof fetch === 'function') {
+        const res = await fetch('/api/telegram-upload', {
+          method: 'GET',
+          signal: AbortSignal.timeout(2500)
+        });
+        if (res.ok) {
+          const ct = res.headers.get('content-type') || '';
+          if (ct.includes('application/json')) {
+            const data = await res.json().catch(() => null);
+            updateUploadCapacityFromResponse(data);
+          }
+        }
+      }
+    } catch { }
+    tgCapacityChecked = true;
+    return getTelegramUploadCapacity();
+  })();
+  return tgCapacityPromise;
+}
+
 function recordTelegramRateLimit(retryAfterSec) {
   const sec = Math.min(120, Math.max(2, Number(retryAfterSec) || 5));
   tgRateLimitUntil = Math.max(tgRateLimitUntil, Date.now() + (sec + 1) * 1000);
-  tgAdaptiveSpacingMs = Math.max(tgAdaptiveSpacingMs, 3100);
+  tgAdaptiveSpacingMs = Math.max(tgAdaptiveSpacingMs, tgChannelCount > 1 ? 1200 : 3100);
 }
 
 function waitForTelegramUploadSlot(onRateLimit = null) {
   const run = async () => {
+    if (!tgCapacityChecked && isHttpsProductionOrigin()) {
+      await Promise.race([
+        syncUploadCapacityOnce(),
+        new Promise(r => setTimeout(r, 800))
+      ]);
+    }
     while (true) {
       const now = Date.now();
       while (tgSendTimestamps.length > 0 && now - tgSendTimestamps[0] >= TG_RATE_WINDOW_MS) {
         tgSendTimestamps.shift();
       }
       const windowWaitUntil =
-        tgSendTimestamps.length >= TG_MAX_SENDS_PER_WINDOW
+        tgSendTimestamps.length >= tgMaxSendsPerWindow
           ? tgSendTimestamps[0] + TG_RATE_WINDOW_MS
           : 0;
       const waitUntil = Math.max(tgRateLimitUntil, windowWaitUntil);
@@ -159,8 +211,9 @@ function waitForTelegramUploadSlot(onRateLimit = null) {
       break;
     }
     if (onRateLimit) onRateLimit(0);
+    const baselineSpacing = tgMaxSendsPerWindow >= 60 ? 80 : 120;
     if (tgLastDispatchAt > 0 && Date.now() - tgLastDispatchAt > 90000) {
-      tgAdaptiveSpacingMs = 120;
+      tgAdaptiveSpacingMs = baselineSpacing;
     }
     const elapsed = Date.now() - tgLastDispatchAt;
     if (tgLastDispatchAt > 0 && elapsed < tgAdaptiveSpacingMs) {
@@ -320,6 +373,7 @@ async function uploadSliceViaProxy(sliceBlob, sliceName, caption, options = {}) 
         if (res.ok) {
           if (res.contentType.includes('application/json')) {
             const data = res.json();
+            updateUploadCapacityFromResponse(data);
             if (data?.ok && data?.fileId) return data;
           } else {
             prodUploadEndpointAvailable = false;
@@ -327,6 +381,7 @@ async function uploadSliceViaProxy(sliceBlob, sliceName, caption, options = {}) 
           }
         } else if (res.status === 429) {
           const errJson = res.json() || {};
+          updateUploadCapacityFromResponse(errJson);
           recordTelegramRateLimit(errJson.retryAfter || 5);
           rlAttempt++;
           continue;
@@ -604,10 +659,25 @@ import { inferMimeType } from './dbService';
  * 2) Vite Dev Proxy (/tg-file/bot...) — bypasses browser CORS
  * 3) Direct Telegram CDN URL fallback
  */
-const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => {
+const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '', packRange = null) => {
   const config = getTelegramConfig();
   const { botToken } = config;
   const resolvedMime = inferMimeType(fileName, mimeType);
+  const hasPackRange =
+    Boolean(packRange) &&
+    Number.isFinite(packRange.offset) &&
+    Number.isFinite(packRange.length) &&
+    packRange.offset >= 0 &&
+    packRange.length >= 0;
+  if (hasPackRange && packRange.length === 0) {
+    return new Blob([], { type: resolvedMime });
+  }
+  const packStart = hasPackRange ? packRange.offset : 0;
+  const packEnd = hasPackRange ? packStart + packRange.length - 1 : 0;
+  const slicePackBuffer = (buf) =>
+    hasPackRange
+      ? new Blob([buf.slice(packStart, packStart + packRange.length)], { type: resolvedMime })
+      : new Blob([buf], { type: resolvedMime });
 
   // 1. Try Serverless / Production API Proxy (/api/telegram-file) — works on Vercel & production domains
   if (prodFileEndpointAvailable) {
@@ -634,12 +704,20 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
     };
 
     try {
-      const firstUrl = `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&allowChunked=1`;
+      const firstUrl = hasPackRange
+        ? `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&start=${packStart}&end=${packEnd}`
+        : `/api/telegram-file?fileId=${encodeURIComponent(fileId)}&name=${encodeURIComponent(fileName)}&allowChunked=1`;
       const prodProxyRes = await fetchProdProxyOnce(firstUrl);
       if (prodProxyRes && (prodProxyRes.ok || prodProxyRes.status === 206)) {
         const ct = prodProxyRes.headers.get('content-type') || '';
         if (!ct.includes('text/html') && !ct.includes('application/json')) {
           const firstBuf = await prodProxyRes.arrayBuffer();
+          if (hasPackRange) {
+            if (prodProxyRes.status === 206 || prodProxyRes.headers.get('content-range')) {
+              return new Blob([firstBuf], { type: resolvedMime });
+            }
+            return slicePackBuffer(firstBuf);
+          }
           const totalHeader = parseInt(prodProxyRes.headers.get('x-total-length') || '0', 10);
           if (prodProxyRes.status === 206 && totalHeader > firstBuf.byteLength) {
             const SLICE_SIZE = Math.floor(4.0 * 1024 * 1024);
@@ -685,7 +763,7 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
     if (bridgeRes.ok) {
       const buf = await bridgeRes.arrayBuffer();
       if (buf.byteLength > 0) {
-        return new Blob([buf], { type: resolvedMime });
+        return slicePackBuffer(buf);
       }
     }
   } catch {}
@@ -700,7 +778,7 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
       const contentType = proxyRes.headers.get('content-type') || '';
       if (!contentType.includes('text/html')) {
         const buf = await proxyRes.arrayBuffer();
-        return new Blob([buf], { type: resolvedMime });
+        return slicePackBuffer(buf);
       }
     }
   } catch {}
@@ -709,7 +787,7 @@ const fetchTelegramBinaryBlob = async (fileId, fileName = '', mimeType = '') => 
   const directRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`);
   if (!directRes.ok) throw new Error(`HTTP error ${directRes.status} downloading file.`);
   const buf = await directRes.arrayBuffer();
-  return new Blob([buf], { type: resolvedMime });
+  return slicePackBuffer(buf);
 };
 
 /**
@@ -736,9 +814,13 @@ export const getTelegramDownloadUrl = async (fileId) => {
 export const downloadTelegramFileBlob = async (fileRecord) => {
   const resolvedMime = inferMimeType(fileRecord.name, fileRecord.type);
 
-  // Single-part download
+  // Single-part (or packed binary range) download
+  const packRange =
+    Number.isFinite(fileRecord.packOffset) && Number.isFinite(fileRecord.packLength)
+      ? { offset: fileRecord.packOffset, length: fileRecord.packLength }
+      : null;
   if (!fileRecord.isChunked && fileRecord.telegramFileId) {
-    return await fetchTelegramBinaryBlob(fileRecord.telegramFileId, fileRecord.name, resolvedMime);
+    return await fetchTelegramBinaryBlob(fileRecord.telegramFileId, fileRecord.name, resolvedMime, packRange);
   }
 
   // Multi-part reassembly with concurrent worker pool (8 concurrent streams for maximum speed)

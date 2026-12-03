@@ -45,7 +45,11 @@ function getServerThumbUrl(file) {
   if (/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname)) return null;
   if (!file || file.category !== 'image' || file.blob instanceof Blob) return null;
   if (!file.isChunked && file.telegramFileId) {
-    return `/api/telegram-file?fileId=${encodeURIComponent(file.telegramFileId)}&thumb=1&w=380`;
+    const rangeQs =
+      Number.isFinite(file.packOffset) && Number.isFinite(file.packLength) && file.packLength > 0
+        ? `&start=${file.packOffset}&end=${file.packOffset + file.packLength - 1}`
+        : '';
+    return `/api/telegram-file?fileId=${encodeURIComponent(file.telegramFileId)}${rangeQs}&thumb=1&w=380`;
   }
   if (file.isChunked && Array.isArray(file.parts) && file.parts.length > 0 && file.parts.length <= 8) {
     const partIds = [...file.parts]

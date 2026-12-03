@@ -13,7 +13,12 @@ const withTimeout = (promise, ms = 4000) =>
 const buildSupabaseFileRow = (fileRecord) => {
   let encodedStoragePath = fileRecord.storagePath || null;
   if (fileRecord.telegramFileId) {
+    const hasPackMeta =
+      Number.isFinite(fileRecord.packOffset) &&
+      Number.isFinite(fileRecord.packLength) &&
+      fileRecord.packLength >= 0;
     const hasRichMeta = Boolean(
+      hasPackMeta ||
       (fileRecord.isChunked && Array.isArray(fileRecord.parts)) ||
       fileRecord.isEncrypted ||
       fileRecord.originalName ||
@@ -24,6 +29,7 @@ const buildSupabaseFileRow = (fileRecord) => {
       ? JSON.stringify({
           tg: fileRecord.telegramFileId,
           msg: fileRecord.telegramMessageId || null,
+          ...(hasPackMeta ? { off: fileRecord.packOffset, len: fileRecord.packLength } : {}),
           ...(fileRecord.isChunked && Array.isArray(fileRecord.parts) ? { parts: fileRecord.parts } : {}),
           ...(fileRecord.isEncrypted
             ? {
@@ -308,6 +314,8 @@ export function mapSupabaseFileRow(item) {
   let telegramMessageId = null;
   let parts = null;
   let isChunked = false;
+  let packOffset = null;
+  let packLength = null;
   let isEncrypted = Boolean(item.name?.endsWith('.sbank.enc'));
   let originalName = null;
   let originalMime = null;
@@ -327,6 +335,10 @@ export function mapSupabaseFileRow(item) {
         telegramMessageId = parsed.msg || null;
         parts = Array.isArray(parsed.parts) ? parsed.parts : null;
         isChunked = Boolean(parts && parts.length > 0);
+        if (Number.isFinite(parsed.off) && Number.isFinite(parsed.len) && parsed.len >= 0) {
+          packOffset = parsed.off;
+          packLength = parsed.len;
+        }
         isEncrypted = Boolean(parsed.enc || item.name?.endsWith('.sbank.enc'));
         originalName = parsed.origName || null;
         originalMime = parsed.origMime || null;
@@ -350,6 +362,8 @@ export function mapSupabaseFileRow(item) {
     telegramMessageId,
     parts,
     isChunked,
+    packOffset,
+    packLength,
     isEncrypted,
     originalName,
     originalMime,

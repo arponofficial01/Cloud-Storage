@@ -193,7 +193,11 @@ function AppContent() {
       let thumbSrc = null;
       if (isProdOrigin && !(f.blob instanceof Blob)) {
         if (!f.isChunked && f.telegramFileId) {
-          thumbSrc = `/api/telegram-file?fileId=${encodeURIComponent(f.telegramFileId)}&thumb=1&w=380`;
+          const rangeQs =
+            Number.isFinite(f.packOffset) && Number.isFinite(f.packLength) && f.packLength > 0
+              ? `&start=${f.packOffset}&end=${f.packOffset + f.packLength - 1}`
+              : '';
+          thumbSrc = `/api/telegram-file?fileId=${encodeURIComponent(f.telegramFileId)}${rangeQs}&thumb=1&w=380`;
         } else if (f.isChunked && Array.isArray(f.parts) && f.parts.length > 0 && f.parts.length <= 8) {
           const partIds = [...f.parts]
             .sort((a, b) => (a.partIndex ?? 0) - (b.partIndex ?? 0))

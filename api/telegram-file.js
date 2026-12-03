@@ -71,6 +71,14 @@ export default async function handler(req, res) {
       buffer = await fetchSingleTelegramBuffer(botToken, fileId, directPath);
     }
 
+    if ((thumb === '1' || thumb === 'true') && (qStart !== undefined || qEnd !== undefined)) {
+      const s = Math.max(0, parseInt(qStart, 10) || 0);
+      const e = qEnd !== undefined ? Math.min(buffer.length - 1, parseInt(qEnd, 10)) : buffer.length - 1;
+      if (Number.isFinite(e) && e >= s && s < buffer.length) {
+        buffer = buffer.subarray(s, e + 1);
+      }
+    }
+
     if (thumb === '1' || thumb === 'true') {
       try {
         const targetW = Math.min(800, Math.max(120, parseInt(w, 10) || 380));
