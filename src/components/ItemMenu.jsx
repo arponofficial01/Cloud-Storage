@@ -1,4 +1,5 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useStorage } from '../context/StorageContext';
 import { useAuth } from '../context/AuthContext';
 import { inferMimeType } from '../services/dbService';
@@ -45,6 +46,8 @@ export function ItemMenu({
   } = useStorage();
   const { user } = useAuth();
   const menuRef = useRef(null);
+  const anchorRef = useRef(null);
+  const [coords, setCoords] = useState(null);
 
   const isEncryptedFile = !isFolder && (item?.isEncrypted || item?.name?.endsWith('.sbank.enc'));
 
@@ -100,14 +103,51 @@ export function ItemMenu({
     }
   };
 
+  useLayoutEffect(() => {
+    if (!item || !anchorRef.current || !menuRef.current) return;
+    const rect = anchorRef.current.getBoundingClientRect();
+    const menuRect = menuRef.current.getBoundingClientRect();
+    const menuWidth = menuRect?.width || 184;
+    const menuHeight = menuRect?.height || 220;
+
+    const left = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, rect.right - menuWidth));
+    const shouldFlipUp = flipUp || (rect.bottom + menuHeight + 12 > window.innerHeight && rect.top - menuHeight - 8 > 8);
+    const top = shouldFlipUp
+      ? Math.max(8, rect.top - menuHeight - 4)
+      : Math.max(8, Math.min(window.innerHeight - menuHeight - 8, rect.bottom + 4));
+
+    setCoords({ top, left });
+  }, [item?.id, isFolder, flipUp]);
+
   useEffect(() => {
     const handleGlobalClick = (e) => {
       if (menuRef.current && !menuRef.current.contains(e.target)) {
         onClose();
       }
     };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    const handleScroll = (e) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      onClose();
+    };
+    const handleResize = () => onClose();
+
     window.addEventListener('click', handleGlobalClick);
-    return () => window.removeEventListener('click', handleGlobalClick);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('click', handleGlobalClick);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', handleResize);
+    };
   }, [onClose]);
 
   if (!item) return null;
@@ -135,36 +175,42 @@ export function ItemMenu({
 
   return (
     <>
-      <div
-        className="vault-item-menu-backdrop"
-        onClick={(e) => {
-          e.stopPropagation();
-          onClose();
-        }}
-      />
-      <div
-        ref={menuRef}
-        className="vault-item-menu"
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          position: 'absolute',
-          ...(flipUp ? { bottom: '100%', marginBottom: '4px' } : { top: '100%', marginTop: '4px' }),
-          right: '0',
-          width: '180px',
-          background: 'var(--bg-modal)',
-          border: '1px solid var(--border-subtle)',
-          borderRadius: '7px',
-          boxShadow: '0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--border-subtle)',
-          padding: '5px',
-          zIndex: 1000,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '1px'
-        }}
-      >
-        <div className="vault-item-menu-title">
-          <span>{item.name}</span>
-        </div>
+      <span ref={anchorRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
+      {typeof document !== 'undefined' && createPortal(
+        <>
+          <div
+            className="vault-item-menu-backdrop"
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose();
+            }}
+          />
+          <div
+            ref={menuRef}
+            className="vault-item-menu"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: 'fixed',
+              top: coords ? `${coords.top}px` : '-9999px',
+              left: coords ? `${coords.left}px` : '-9999px',
+              visibility: coords ? 'visible' : 'hidden',
+              width: '184px',
+              maxHeight: 'calc(100vh - 16px)',
+              overflowY: 'auto',
+              background: 'var(--bg-modal)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: '7px',
+              boxShadow: '0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--border-subtle)',
+              padding: '5px',
+              zIndex: 2900,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1px'
+            }}
+          >
+            <div className="vault-item-menu-title">
+              <span>{item.name}</span>
+            </div>
       {!item.inTrash ? (
         <>
           {isFolder && onOpenFolder && (
@@ -365,7 +411,10 @@ export function ItemMenu({
           </button>
         </>
       )}
-      </div>
+          </div>
+        </>,
+        document.body
+      )}
     </>
   );
 }
