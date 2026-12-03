@@ -16,6 +16,8 @@ import {
   logActivityDB,
   getActivityLogsDB,
   clearActivityLogsDB,
+  getSyncedIdbCacheStats,
+  pruneSyncedIdbBlobs,
   inferMimeType
 } from '../services/dbService';
 
@@ -35,6 +37,8 @@ import {
   fetchActivityLogsFromSupabase,
   syncDriveStateToSupabase,
   fetchDriveStatesFromSupabase,
+  syncCachePolicyToSupabase,
+  fetchCachePolicyFromSupabase,
   mapSupabaseFileRow,
   mapSupabaseFolderRow,
   subscribeToSupabaseRealtime,
@@ -66,6 +70,23 @@ const StorageContext = createContext(null);
 const IDB_BLOB_LIMIT = 50 * 1024 * 1024;
 const IDB_SYNCED_BLOB_LIMIT = 256 * 1024;
 const HASH_SKIP_THRESHOLD = 64 * 1024 * 1024;
+const DEFAULT_CACHE_POLICY = {
+  autoCleanEnabled: true,
+  maxPcCacheMb: 512,
+  vfsMaxAgeMin: 5,
+  maxWebCacheMb: 150,
+  minFreeGb: 2
+};
+
+function normalizeCachePolicy(raw = {}) {
+  return {
+    autoCleanEnabled: raw?.autoCleanEnabled !== false,
+    maxPcCacheMb: Math.min(2048, Math.max(128, Number(raw?.maxPcCacheMb) || 512)),
+    vfsMaxAgeMin: Math.min(60, Math.max(2, Number(raw?.vfsMaxAgeMin) || 5)),
+    maxWebCacheMb: Math.min(1024, Math.max(25, Number(raw?.maxWebCacheMb) || 150)),
+    minFreeGb: Math.min(10, Math.max(1, Number(raw?.minFreeGb) || 2))
+  };
+}
 
 function collectFolderSubtree(rootFolderIds, allFolders = [], allFiles = []) {
   const existingFolderIdSet = new Set((allFolders || []).map(fd => String(fd.id)));
@@ -196,6 +217,103 @@ export function StorageProvider({ children }) {
   const [isDriveModalOpen, setIsDriveModalOpen] = useState(false);
   const [zipExtractPrompt, setZipExtractPrompt] = useState(null);
   const closeZipExtractPrompt = useCallback(() => setZipExtractPrompt(null), []);
+
+  const [cachePolicy, setCachePolicy] = useState(() => {
+    try {
+      const uid = user?.id;
+      const saved = (uid && localStorage.getItem(`storagebank_cache_policy_${uid}`)) || localStorage.getItem('storagebank_cache_policy_global');
+      if (saved) return normalizeCachePolicy(JSON.parse(saved));
+    } catch { }
+    return DEFAULT_CACHE_POLICY;
+  });
+  const cachePolicyRef = React.useRef(cachePolicy);
+  cachePolicyRef.current = cachePolicy;
+
+  const [webCacheStats, setWebCacheStats] = useState({
+    totalBlobBytes: 0,
+    syncedBlobBytes: 0,
+    unsyncedBlobBytes: 0,
+    blobCount: 0,
+    syncedBlobCount: 0,
+    unsyncedBlobCount: 0,
+    lastCleanedAt: null,
+    lastFreedBytes: 0
+  });
+
+  const refreshWebCacheStats = useCallback(async () => {
+    const stats = await getSyncedIdbCacheStats();
+    setWebCacheStats(prev => ({ ...prev, ...stats }));
+    return stats;
+  }, []);
+
+  const runAutomatedCacheCleanup = useCallback(async ({ aggressive = false, silent = false } = {}) => {
+    const policy = cachePolicyRef.current || DEFAULT_CACHE_POLICY;
+    const capBytes = aggressive ? 0 : policy.maxWebCacheMb * 1024 * 1024;
+    const webRes = await pruneSyncedIdbBlobs(capBytes);
+    let pcFreedBytes = 0;
+    let pcStats = null;
+
+    if (bridgeConnectedRef.current) {
+      try {
+        const cleanRes = await fetch('http://127.0.0.1:8080/api/clean-cache', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ aggressive: Boolean(aggressive), policy })
+        });
+        const cleanJson = await cleanRes.json().catch(() => null);
+        if (cleanJson?.ok) {
+          pcFreedBytes = Number(cleanJson.freedBytes || 0);
+          pcStats = cleanJson.cacheStats || null;
+        }
+      } catch { }
+    }
+
+    const updatedStats = await getSyncedIdbCacheStats();
+    setWebCacheStats({
+      ...updatedStats,
+      lastCleanedAt: new Date().toISOString(),
+      lastFreedBytes: (webRes.freedBytes || 0) + pcFreedBytes
+    });
+
+    if (!silent) {
+      const totalFreed = (webRes.freedBytes || 0) + pcFreedBytes;
+      if (totalFreed > 1024) {
+        const mb = (totalFreed / (1024 * 1024)).toFixed(1);
+        addToast(`Auto-cleaned ${mb} MB of safe temporary cache (main files untouched).`, 'success');
+      } else {
+        addToast('Caches are already clean under cap (all main files & active uploads safe).', 'info');
+      }
+    }
+    return { webRes, pcFreedBytes, pcStats };
+  }, []);
+
+  const updateCachePolicy = useCallback(async (partial = {}) => {
+    const next = normalizeCachePolicy({ ...cachePolicyRef.current, ...partial });
+    cachePolicyRef.current = next;
+    setCachePolicy(next);
+    try {
+      const json = JSON.stringify(next);
+      localStorage.setItem('storagebank_cache_policy_global', json);
+      if (user?.id) localStorage.setItem(`storagebank_cache_policy_${user.id}`, json);
+    } catch { }
+    if (user?.id) {
+      syncCachePolicyToSupabase(user.id, next).catch(() => { });
+    }
+    if (next.autoCleanEnabled) {
+      await pruneSyncedIdbBlobs(next.maxWebCacheMb * 1024 * 1024);
+      refreshWebCacheStats();
+    }
+    if (bridgeConnectedRef.current) {
+      try {
+        await fetch('http://127.0.0.1:8080/api/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: user?.id || null, cachePolicy: next })
+        });
+      } catch { }
+    }
+    return next;
+  }, [user?.id, refreshWebCacheStats]);
 
   // Instant drive registration & strict 1-drive-per-device cross-device sync
   const registerDrive = (driveName, driveLetter, extraInfo = {}) => {
@@ -894,6 +1012,42 @@ export function StorageProvider({ children }) {
 
     reloadVaultRef.current();
 
+    // Load synced cache cap policy and run automatic non-destructive web cache enforcement
+    let policyLoaded = false;
+    try {
+      const localPol = localStorage.getItem(`storagebank_cache_policy_${user.id}`) || localStorage.getItem('storagebank_cache_policy_global');
+      if (localPol) {
+        const norm = normalizeCachePolicy(JSON.parse(localPol));
+        cachePolicyRef.current = norm;
+        setCachePolicy(norm);
+        policyLoaded = true;
+      }
+    } catch { }
+    fetchCachePolicyFromSupabase(user.id).then(async (remotePol) => {
+      const effective = remotePol ? normalizeCachePolicy(remotePol) : (policyLoaded ? cachePolicyRef.current : DEFAULT_CACHE_POLICY);
+      cachePolicyRef.current = effective;
+      setCachePolicy(effective);
+      try {
+        const rawPol = JSON.stringify(effective);
+        localStorage.setItem('storagebank_cache_policy_global', rawPol);
+        localStorage.setItem(`storagebank_cache_policy_${user.id}`, rawPol);
+      } catch { }
+      if (effective.autoCleanEnabled) {
+        await pruneSyncedIdbBlobs(effective.maxWebCacheMb * 1024 * 1024);
+      }
+      refreshWebCacheStats();
+    }).catch(() => {
+      refreshWebCacheStats();
+    });
+
+    const idbAutoCleanTimer = setInterval(() => {
+      if (document.visibilityState === 'visible' && cachePolicyRef.current?.autoCleanEnabled) {
+        pruneSyncedIdbBlobs(cachePolicyRef.current.maxWebCacheMb * 1024 * 1024)
+          .then(() => refreshWebCacheStats())
+          .catch(() => { });
+      }
+    }, 120000);
+
     // Throttled focus sync so switching tabs refreshes silently without hammering DB
     let debounceTimer = null;
     const throttledFocusReload = () => {
@@ -1039,6 +1193,19 @@ export function StorageProvider({ children }) {
           } catch { }
           return;
         }
+        if (row.action === 'CACHE_POLICY') {
+          try {
+            const rawPol = typeof row.details === 'string' ? JSON.parse(row.details) : row.details;
+            if (rawPol) {
+              const eff = normalizeCachePolicy(rawPol);
+              cachePolicyRef.current = eff;
+              setCachePolicy(eff);
+              localStorage.setItem('storagebank_cache_policy_global', JSON.stringify(eff));
+              localStorage.setItem(`storagebank_cache_policy_${user.id}`, JSON.stringify(eff));
+            }
+          } catch { }
+          return;
+        }
         if (payload.eventType === 'INSERT') {
           const mappedLog = {
             id: row.id,
@@ -1064,11 +1231,12 @@ export function StorageProvider({ children }) {
 
     return () => {
       clearTimeout(debounceTimer);
+      clearInterval(idbAutoCleanTimer);
       window.removeEventListener('focus', throttledFocusReload);
       document.removeEventListener('visibilitychange', handleVaultFocus);
       unsubscribe();
     };
-  }, [user?.id]);
+  }, [user?.id, refreshWebCacheStats]);
 
   // Control-plane sync with local Windows Cloud Drive Bridge (http://127.0.0.1:8080)
   // Web Vault files & PC Cloud Drive files remain completely isolated (50/50 quota split + 1 drive per PC).
@@ -1170,24 +1338,21 @@ export function StorageProvider({ children }) {
         }
 
         const unmountLetters = Array.from(pendingRemoteUnmountLettersRef.current);
+        const cp = cachePolicyRef.current || DEFAULT_CACHE_POLICY;
+        const planObj = getPlanQuota(user?.plan);
+        const syncSig = `${user.id}|${planObj.pcQuotaBytes}|${planObj.displayName}|u:${unmountLetters.join(',')}|cp:${cp.autoCleanEnabled}:${cp.maxPcCacheMb}:${cp.vfsMaxAgeMin}:${cp.minFreeGb}`;
         const refState = lastPushedBridgeRefsRef.current;
         if (
           unmountLetters.length === 0 &&
-          lastPushedBridgeSigRef.current &&
+          lastPushedBridgeSigRef.current === syncSig &&
           refState.userId === user.id &&
           refState.plan === user?.plan
         ) {
           return;
         }
 
-        const planObj = getPlanQuota(user?.plan);
-        const syncSig = `${user.id}|${planObj.pcQuotaBytes}|${planObj.displayName}|u:${unmountLetters.join(',')}`;
         refState.userId = user.id;
         refState.plan = user?.plan;
-
-        if (syncSig === lastPushedBridgeSigRef.current && unmountLetters.length === 0) {
-          return;
-        }
 
         let sessionTokens = {};
         try {
@@ -1215,7 +1380,8 @@ export function StorageProvider({ children }) {
               ...sessionTokens
             },
             quotaBytes: planObj.pcQuotaBytes,
-            planName: planObj.displayName
+            planName: planObj.displayName,
+            cachePolicy: cp
           })
         });
         if (syncRes.ok) {
@@ -1986,6 +2152,13 @@ export function StorageProvider({ children }) {
         );
       } else {
         addToast(`Synced ${addedRecords.length} file(s) to Cloud Vault!`, 'success');
+      }
+      if (cachePolicyRef.current?.autoCleanEnabled) {
+        setTimeout(() => {
+          pruneSyncedIdbBlobs(cachePolicyRef.current.maxWebCacheMb * 1024 * 1024)
+            .then(() => refreshWebCacheStats())
+            .catch(() => { });
+        }, 1200);
       }
     });
   };
@@ -3858,6 +4031,11 @@ export function StorageProvider({ children }) {
       ensureCardBlob,
       cloudSyncCount,
       bridgeConnected,
+      cachePolicy,
+      webCacheStats,
+      updateCachePolicy,
+      runAutomatedCacheCleanup,
+      refreshWebCacheStats,
       confirmDialog,
       requestConfirm,
       closeConfirmDialog,

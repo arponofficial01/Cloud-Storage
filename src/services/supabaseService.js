@@ -491,6 +491,7 @@ export async function fetchActivityLogsFromSupabase(userId) {
         .select('*')
         .eq('user_id', userId)
         .neq('action', 'PC_DRIVE_STATE')
+        .neq('action', 'CACHE_POLICY')
         .order('timestamp', { ascending: false })
         .limit(200),
       2000
@@ -524,7 +525,8 @@ export async function deleteActivityLogsFromSupabase(userId) {
         .delete()
         .eq('user_id', userId)
         .neq('action', 'BKASH_REQUEST')
-        .neq('action', 'PC_DRIVE_STATE'),
+        .neq('action', 'PC_DRIVE_STATE')
+        .neq('action', 'CACHE_POLICY'),
       4000
     );
     if (error) {
@@ -612,6 +614,45 @@ export async function deleteDriveStateFromSupabase(driveId) {
     return !error;
   } catch {
     return false;
+  }
+}
+
+export async function syncCachePolicyToSupabase(userId, policy) {
+  if (!userId || !policy) return false;
+  try {
+    const now = new Date().toISOString();
+    const { error } = await withTimeout(
+      supabase.from('activity_logs').upsert({
+        id: `cache_policy_${userId}`,
+        user_id: userId,
+        action: 'CACHE_POLICY',
+        details: JSON.stringify({ ...policy, updatedAt: now }),
+        timestamp: now,
+        status: policy.autoCleanEnabled ? 'active' : 'paused'
+      }, { onConflict: 'id' }),
+      4000
+    );
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchCachePolicyFromSupabase(userId) {
+  if (!userId) return null;
+  try {
+    const { data, error } = await withTimeout(
+      supabase
+        .from('activity_logs')
+        .select('details')
+        .eq('id', `cache_policy_${userId}`)
+        .limit(1),
+      4000
+    );
+    if (error || !Array.isArray(data) || !data[0]?.details) return null;
+    return typeof data[0].details === 'string' ? JSON.parse(data[0].details) : data[0].details;
+  } catch {
+    return null;
   }
 }
 

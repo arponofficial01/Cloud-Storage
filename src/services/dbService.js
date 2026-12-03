@@ -698,3 +698,154 @@ export async function deleteConvertedBlob(id) {
     return null;
   }
 }
+
+export async function getSyncedIdbCacheStats() {
+  const empty = {
+    totalBlobBytes: 0,
+    syncedBlobBytes: 0,
+    unsyncedBlobBytes: 0,
+    blobCount: 0,
+    syncedBlobCount: 0,
+    unsyncedBlobCount: 0
+  };
+  try {
+    const db = await initDB();
+    if (!db || !db.objectStoreNames.contains('files')) return empty;
+    return await new Promise((resolve) => {
+      const tx = db.transaction('files', 'readonly');
+      const req = tx.objectStore('files').getAll();
+      req.onsuccess = () => {
+        const list = Array.isArray(req.result) ? req.result : [];
+        let totalBlobBytes = 0;
+        let syncedBlobBytes = 0;
+        let unsyncedBlobBytes = 0;
+        let blobCount = 0;
+        let syncedBlobCount = 0;
+        let unsyncedBlobCount = 0;
+        for (const rec of list) {
+          if (!rec || !rec.blob) continue;
+          const bLen = rec.blob.size ?? rec.blob.byteLength ?? 0;
+          if (bLen <= 0) continue;
+          const isCloudBacked = Boolean(
+            rec.telegramFileId ||
+            (Array.isArray(rec.parts) && rec.parts.length > 0) ||
+            rec.storagePath
+          ) && rec.syncedToCloud !== false;
+          blobCount++;
+          totalBlobBytes += bLen;
+          if (isCloudBacked) {
+            syncedBlobCount++;
+            syncedBlobBytes += bLen;
+          } else {
+            unsyncedBlobCount++;
+            unsyncedBlobBytes += bLen;
+          }
+        }
+        resolve({
+          totalBlobBytes,
+          syncedBlobBytes,
+          unsyncedBlobBytes,
+          blobCount,
+          syncedBlobCount,
+          unsyncedBlobCount
+        });
+      };
+      req.onerror = () => resolve(empty);
+    });
+  } catch {
+    return empty;
+  }
+}
+
+// Safely evicts ONLY local IndexedDB blob copies of files ALREADY safely stored in Cloud Vault.
+// NEVER deletes file metadata records and NEVER clears unsynced local uploads.
+export async function pruneSyncedIdbBlobs(maxSyncedBytes = 150 * 1024 * 1024, { keepThumbBytes = 128 * 1024 } = {}) {
+  const result = {
+    beforeBytes: 0,
+    afterBytes: 0,
+    freedBytes: 0,
+    clearedCount: 0,
+    unsyncedProtectedCount: 0
+  };
+  try {
+    const db = await initDB();
+    if (!db || !db.objectStoreNames.contains('files')) return result;
+
+    const allRecs = await new Promise((resolve) => {
+      const tx = db.transaction('files', 'readonly');
+      const req = tx.objectStore('files').getAll();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => resolve([]);
+    });
+
+    const syncedWithBlob = [];
+    for (const rec of allRecs) {
+      if (!rec || !rec.blob) continue;
+      const bLen = rec.blob.size ?? rec.blob.byteLength ?? 0;
+      if (bLen <= 0) continue;
+      const isCloudBacked = Boolean(
+        rec.telegramFileId ||
+        (Array.isArray(rec.parts) && rec.parts.length > 0) ||
+        rec.storagePath
+      ) && rec.syncedToCloud !== false;
+      if (isCloudBacked) {
+        result.beforeBytes += bLen;
+        syncedWithBlob.push({ rec, bLen });
+      } else {
+        result.unsyncedProtectedCount++;
+      }
+    }
+
+    const cap = Math.max(0, Number(maxSyncedBytes) || 0);
+    if (result.beforeBytes <= cap) {
+      result.afterBytes = result.beforeBytes;
+      return result;
+    }
+
+    // Evict large/older synced blobs first while keeping small thumbnails longest when cap > 0
+    syncedWithBlob.sort((a, b) => {
+      if (cap > 0) {
+        const aSmall = a.bLen <= keepThumbBytes ? 1 : 0;
+        const bSmall = b.bLen <= keepThumbBytes ? 1 : 0;
+        if (aSmall !== bSmall) return aSmall - bSmall;
+      }
+      const aTs = Date.parse(a.rec.updatedAt || a.rec.createdAt || 0) || 0;
+      const bTs = Date.parse(b.rec.updatedAt || b.rec.createdAt || 0) || 0;
+      return aTs - bTs;
+    });
+
+    let remainingBytes = result.beforeBytes;
+    const toClear = [];
+    for (const item of syncedWithBlob) {
+      if (remainingBytes <= cap) break;
+      toClear.push(item.rec);
+      remainingBytes = Math.max(0, remainingBytes - item.bLen);
+      result.freedBytes += item.bLen;
+      result.clearedCount++;
+    }
+    result.afterBytes = remainingBytes;
+
+    if (toClear.length === 0) return result;
+
+    await new Promise((resolve) => {
+      const tx = db.transaction('files', 'readwrite');
+      const store = tx.objectStore('files');
+      for (const rec of toClear) {
+        store.put({ ...rec, blob: null });
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+
+    // Strip blobs from LS backup too without deleting file metadata
+    putLSBulk(
+      LS_FILES_KEY,
+      toClear.map(rec => ({ ...rec, blob: null }))
+    );
+
+    return result;
+  } catch {
+    return result;
+  }
+}

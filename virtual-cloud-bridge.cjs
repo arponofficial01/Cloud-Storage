@@ -1,7 +1,7 @@
-// StorageBank Native Windows Cloud Drive Engine (v8.1 - Global NTFS + Clipboard & Direct Copy)
+// StorageBank Native Windows Cloud Drive Engine (v8.3 - Auto-Clean + Cap + Global NTFS + Clipboard)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true global kernel NTFS drive (Z:) visible to Explorer, UAC installers (BlueStacks/MSI), and SYSTEM services
-// - Supports full-folder Windows Clipboard copy/cut (CF_HDROP) & direct Chrome drag-out downloads
+// - Automatic zero-data-loss local cache cleaner + strict MB cap linked live with Web Vault for all users
 
 const http = require('http');
 const https = require('https');
@@ -96,8 +96,30 @@ let bridgeConfig = {
   userId: null,
   userEmail: null,
   accessToken: null,
-  refreshToken: null
+  refreshToken: null,
+  cachePolicy: {
+    autoCleanEnabled: true,
+    maxPcCacheMb: 512,
+    vfsMaxAgeMin: 5,
+    maxWebCacheMb: 150,
+    minFreeGb: 2
+  }
 };
+
+function normalizeBridgeCachePolicy(raw = {}) {
+  return {
+    autoCleanEnabled: raw?.autoCleanEnabled !== false,
+    maxPcCacheMb: Math.min(2048, Math.max(128, Number(raw?.maxPcCacheMb) || 512)),
+    vfsMaxAgeMin: Math.min(60, Math.max(2, Number(raw?.vfsMaxAgeMin) || 5)),
+    maxWebCacheMb: Math.min(1024, Math.max(25, Number(raw?.maxWebCacheMb) || 150)),
+    minFreeGb: Math.min(10, Math.max(1, Number(raw?.minFreeGb) || 2))
+  };
+}
+
+function getEffectiveReadCacheCapBytes() {
+  const cp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
+  return Math.min(256 * 1024 * 1024, Math.max(32 * 1024 * 1024, Math.floor(cp.maxPcCacheMb * 0.25) * 1024 * 1024));
+}
 
 function loadBridgeConfig() {
   try {
@@ -109,7 +131,8 @@ function loadBridgeConfig() {
         ...bridgeConfig,
         ...parsed,
         supabaseUrl: parsed.supabaseUrl || DEFAULT_SUPABASE_URL,
-        supabaseAnonKey: parsed.supabaseAnonKey || DEFAULT_SUPABASE_KEY
+        supabaseAnonKey: parsed.supabaseAnonKey || DEFAULT_SUPABASE_KEY,
+        cachePolicy: normalizeBridgeCachePolicy(parsed.cachePolicy || bridgeConfig.cachePolicy)
       };
     }
   } catch { }
@@ -119,9 +142,12 @@ function saveBridgeConfig(patch = {}) {
   try {
     let changed = false;
     for (const [k, v] of Object.entries(patch)) {
-      if (v !== undefined && v !== null && v !== '' && bridgeConfig[k] !== v) {
-        bridgeConfig[k] = v;
-        changed = true;
+      if (v !== undefined && v !== null && v !== '') {
+        const nextVal = k === 'cachePolicy' && typeof v === 'object' ? normalizeBridgeCachePolicy(v) : v;
+        if (JSON.stringify(bridgeConfig[k]) !== JSON.stringify(nextVal)) {
+          bridgeConfig[k] = nextVal;
+          changed = true;
+        }
       }
     }
     if (!changed && fs.existsSync(BRIDGE_CONFIG_FILE)) return;
@@ -399,7 +425,7 @@ async function writeReadCacheAsync(key, buf) {
     const hashKey = `hash:${safeName}`;
     deleteReadCacheKey(k);
     deleteReadCacheKey(hashKey);
-    while (diskReadCacheBytes + buf.length > MAX_READ_CACHE_BYTES && diskReadCacheMap.size > 0) {
+    while (diskReadCacheBytes + buf.length > getEffectiveReadCacheCapBytes() && diskReadCacheMap.size > 0) {
       const oldestKey = diskReadCacheMap.keys().next().value;
       deleteReadCacheKey(oldestKey);
     }
@@ -423,7 +449,7 @@ let persistStateTimer = null;
 
 function wipeAllPersistentVfsCaches() {
   try {
-    const dirs = [os.tmpdir(), path.join(LOCAL_APPDATA_DIR, 'StorageBank')];
+    const dirs = [os.tmpdir(), path.join(LOCAL_APPDATA_DIR, 'StorageBank'), SYSTEM_CACHE_ROOT];
     for (const root of dirs) {
       if (!fs.existsSync(root)) continue;
       for (const entry of fs.readdirSync(root)) {
@@ -433,6 +459,243 @@ function wipeAllPersistentVfsCaches() {
       }
     }
   } catch { }
+}
+
+let lastAutoCleanAt = null;
+let lastAutoCleanFreedBytes = 0;
+let autoCleanScheduleTimer = null;
+let cleanRunning = false;
+
+function getDirSizeAndCountSync(dirPath, maxEntries = 4000) {
+  let bytes = 0;
+  let filesCount = 0;
+  const stack = [dirPath];
+  while (stack.length > 0 && filesCount < maxEntries) {
+    const cur = stack.pop();
+    let list;
+    try { list = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+    for (const ent of list) {
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+      } else if (ent.isFile()) {
+        try {
+          bytes += fs.statSync(full).size || 0;
+          filesCount++;
+        } catch { }
+      }
+    }
+  }
+  return { bytes, filesCount };
+}
+
+async function queryLiveCacheStats() {
+  const cp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
+  let vfsCacheBytes = 0;
+  let vfsFileCount = 0;
+  let vfsUploadsQueued = 0;
+
+  for (const m of activeWinFspMounts.values()) {
+    let gotRc = false;
+    if (m.rcPort) {
+      try {
+        const rcRes = await fetch(`http://127.0.0.1:${m.rcPort}/vfs/stats`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(600)
+        });
+        if (rcRes.ok) {
+          const st = await rcRes.json().catch(() => null);
+          if (st?.diskCache) {
+            vfsCacheBytes += Number(st.diskCache.bytesUsed || 0);
+            vfsFileCount += Number(st.diskCache.files || 0);
+            vfsUploadsQueued += Number(st.diskCache.uploadsInProgress || 0) + Number(st.diskCache.uploadsQueued || 0);
+            gotRc = true;
+          }
+        }
+      } catch { }
+    }
+    if (!gotRc && m.vfsCacheDir && fs.existsSync(m.vfsCacheDir)) {
+      const s = getDirSizeAndCountSync(m.vfsCacheDir);
+      vfsCacheBytes += s.bytes;
+      vfsFileCount += s.filesCount;
+    }
+  }
+
+  const spoolStats = fs.existsSync(SPOOL_DIR) ? getDirSizeAndCountSync(SPOOL_DIR, 2000) : { bytes: 0, filesCount: 0 };
+  const clipStats = fs.existsSync(CLIPBOARD_STAGE_DIR) ? getDirSizeAndCountSync(CLIPBOARD_STAGE_DIR, 2000) : { bytes: 0, filesCount: 0 };
+  let cDriveFreeBytes = null;
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const sfs = fs.statfsSync(LOCAL_APPDATA_DIR);
+      cDriveFreeBytes = Number(sfs.bavail || 0) * Number(sfs.bsize || 4096);
+    }
+  } catch { }
+
+  const readCacheBytes = Math.max(0, diskReadCacheBytes);
+  const totalDiskCacheBytes = vfsCacheBytes + readCacheBytes + spoolStats.bytes + clipStats.bytes;
+  return {
+    totalDiskCacheBytes,
+    vfsCacheBytes,
+    vfsFileCount,
+    readCacheBytes,
+    spoolBytes: spoolStats.bytes,
+    clipboardBytes: clipStats.bytes,
+    activeUploadsCount: activeTelegramUploads + telegramUploadQueue.length + activeSpoolFiles.size + pendingBackgroundUploadIds.size + vfsUploadsQueued,
+    cDriveFreeBytes,
+    maxPcCacheBytes: cp.maxPcCacheMb * 1024 * 1024,
+    lastCleanedAt: lastAutoCleanAt,
+    lastFreedBytes: lastAutoCleanFreedBytes
+  };
+}
+
+// Safely cleans ONLY disposable caches & dead orphans. NEVER deletes cloud vault files or active uploads.
+async function runSafeCacheCleaner({ aggressive = false } = {}) {
+  if (cleanRunning) return { freedBytes: 0, cacheStats: await queryLiveCacheStats() };
+  cleanRunning = true;
+  let freedBytes = 0;
+  try {
+    const cp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
+    let readCap = getEffectiveReadCacheCapBytes();
+
+    let cFree = null;
+    try {
+      if (typeof fs.statfsSync === 'function') {
+        const sfs = fs.statfsSync(LOCAL_APPDATA_DIR);
+        cFree = Number(sfs.bavail || 0) * Number(sfs.bsize || 4096);
+      }
+    } catch { }
+    if (cFree !== null && cFree < cp.minFreeGb * 1024 * 1024 * 1024) {
+      readCap = Math.min(readCap, 32 * 1024 * 1024);
+    }
+
+    // 1. ReadCache cleanup (purely read-through copies of files already stored in Telegram Cloud)
+    if (aggressive) {
+      freedBytes += diskReadCacheBytes;
+      clearAllReadCache();
+      // Trim RAM cache down to 32 MB on manual clean
+      while (currentCacheBytes > 32 * 1024 * 1024 && memoryBlobCache.size > 0) {
+        const oldK = memoryBlobCache.keys().next().value;
+        const oldB = memoryBlobCache.get(oldK);
+        memoryBlobCache.delete(oldK);
+        if (oldB) currentCacheBytes = Math.max(0, currentCacheBytes - oldB.length);
+      }
+    } else {
+      while (diskReadCacheBytes > readCap && diskReadCacheMap.size > 0) {
+        const oldestKey = diskReadCacheMap.keys().next().value;
+        const entry = diskReadCacheMap.get(oldestKey);
+        freedBytes += entry?.size || 0;
+        deleteReadCacheKey(oldestKey);
+      }
+    }
+
+    // 2. Unreferenced orphan .spool cleanup (> 2h old AND never in activeSpoolFiles)
+    if (fs.existsSync(SPOOL_DIR)) {
+      const activePaths = new Set(Array.from(activeSpoolFiles.values()).map(e => path.resolve(e.spoolPath || '')));
+      const spoolCut = Date.now() - 2 * 60 * 60 * 1000;
+      for (const name of fs.readdirSync(SPOOL_DIR)) {
+        const full = path.join(SPOOL_DIR, name);
+        if (activePaths.has(path.resolve(full))) continue;
+        try {
+          const st = fs.statSync(full);
+          if ((st.mtimeMs || st.ctimeMs || 0) < spoolCut) {
+            fs.unlinkSync(full);
+            freedBytes += st.size || 0;
+          }
+        } catch { }
+      }
+    }
+
+    // 3. Clipboard staging cleanup (keeps active/recent < 20m or trims if over 256MB)
+    if (fs.existsSync(CLIPBOARD_STAGE_DIR)) {
+      const clipMaxAge = aggressive ? 15 * 1000 : 20 * 60 * 1000;
+      const nowMs = Date.now();
+      const kept = [];
+      for (const entry of fs.readdirSync(CLIPBOARD_STAGE_DIR)) {
+        const full = path.join(CLIPBOARD_STAGE_DIR, entry);
+        try {
+          const st = fs.statSync(full);
+          const sz = getDirSizeAndCountSync(full, 2000).bytes;
+          if (nowMs - (st.mtimeMs || st.ctimeMs || 0) > clipMaxAge) {
+            fs.rmSync(full, { recursive: true, force: true });
+            freedBytes += sz;
+          } else {
+            kept.push({ full, mtime: st.mtimeMs || st.ctimeMs || 0, sz });
+          }
+        } catch { }
+      }
+      let clipTotal = kept.reduce((acc, k) => acc + k.sz, 0);
+      const maxClipBytes = Math.max(128, Math.floor(cp.maxPcCacheMb * 0.5)) * 1024 * 1024;
+      kept.sort((a, b) => a.mtime - b.mtime);
+      while (clipTotal > maxClipBytes && kept.length > 1) {
+        const victim = kept.shift();
+        try {
+          fs.rmSync(victim.full, { recursive: true, force: true });
+          clipTotal -= victim.sz;
+          freedBytes += victim.sz;
+        } catch { break; }
+      }
+    }
+
+    // 4. Stale temp op-*.ps1 PowerShell helper files (> 5 minutes)
+    if (fs.existsSync(STORAGEBANK_DATA_DIR)) {
+      const psCut = Date.now() - 5 * 60 * 1000;
+      for (const name of fs.readdirSync(STORAGEBANK_DATA_DIR)) {
+        if (!/^op-.*\.ps1$/i.test(name)) continue;
+        const full = path.join(STORAGEBANK_DATA_DIR, name);
+        try {
+          const st = fs.statSync(full);
+          if ((st.mtimeMs || st.ctimeMs || 0) < psCut) {
+            fs.unlinkSync(full);
+            freedBytes += st.size || 0;
+          }
+        } catch { }
+      }
+    }
+
+    // 5. Inactive unmounted VfsCache-<otherLetter> directories
+    const activeLtrs = new Set(Array.from(activeWinFspMounts.keys()).map(l => `vfscache-${l.toLowerCase()}`));
+    for (const root of [path.join(LOCAL_APPDATA_DIR, 'StorageBank'), SYSTEM_CACHE_ROOT, os.tmpdir()]) {
+      if (!fs.existsSync(root)) continue;
+      for (const entry of fs.readdirSync(root)) {
+        const lower = entry.toLowerCase();
+        if (!/^(?:storagebank-)?vfscache-[a-z]$/i.test(entry)) continue;
+        const suffix = lower.replace(/^storagebank-/, '');
+        if (activeLtrs.has(suffix)) continue;
+        const full = path.join(root, entry);
+        try {
+          const sz = getDirSizeAndCountSync(full, 4000).bytes;
+          fs.rmSync(full, { recursive: true, force: true });
+          freedBytes += sz;
+        } catch { }
+      }
+    }
+
+    // 6. Ask active rclone RC mounts to release clean metadata cache & run Go GC (never touches queued uploads)
+    if (aggressive) {
+      for (const m of activeWinFspMounts.values()) {
+        if (!m.rcPort) continue;
+        postRcloneRc(m.rcPort, '/fscache/clear', 800);
+        postRcloneRc(m.rcPort, '/vfs/forget', 800);
+        postRcloneRc(m.rcPort, '/core/gc', 800);
+      }
+    }
+
+    lastAutoCleanAt = new Date().toISOString();
+    lastAutoCleanFreedBytes = freedBytes;
+    const cacheStats = await queryLiveCacheStats();
+    return { freedBytes, cacheStats };
+  } finally {
+    cleanRunning = false;
+  }
+}
+
+function scheduleAutoCacheClean(delayMs = 5000) {
+  const cp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
+  if (!cp.autoCleanEnabled || autoCleanScheduleTimer) return;
+  autoCleanScheduleTimer = setTimeout(() => {
+    autoCleanScheduleTimer = null;
+    runSafeCacheCleaner({ aggressive: false }).catch(() => { });
+  }, delayMs);
 }
 
 function switchUserVaultIfNeeded(incomingUserId) {
@@ -1078,6 +1341,9 @@ function pumpTelegramUploadQueue() {
       .catch(() => { })
       .finally(() => {
         activeTelegramUploads = Math.max(0, activeTelegramUploads - 1);
+        if (activeTelegramUploads === 0 && telegramUploadQueue.length === 0) {
+          scheduleAutoCacheClean(6000);
+        }
         pumpTelegramUploadQueue();
       });
   }
@@ -2466,6 +2732,7 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
       stopWinFspMount(cleanLetter, () => {
         runBridgePsScript(prepPs, () => {
           try { fs.mkdirSync(vfsCacheDir, { recursive: true }); } catch { }
+          const effCp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
           const rcArgs = [
             'mount',
             ':webdav:',
@@ -2482,9 +2749,9 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
             '--dir-perms', '0777',
             '--vfs-links',
             '--vfs-cache-mode', 'full',
-            '--vfs-cache-max-size', '512M',
-            '--vfs-cache-min-free-space', '2G',
-            '--vfs-cache-max-age', '5m',
+            '--vfs-cache-max-size', `${effCp.maxPcCacheMb}M`,
+            '--vfs-cache-min-free-space', `${effCp.minFreeGb}G`,
+            '--vfs-cache-max-age', `${effCp.vfsMaxAgeMin}m`,
             '--vfs-cache-poll-interval', '30s',
             '--cache-dir', vfsCacheDir,
             '--vfs-read-chunk-size', '256K',
@@ -2570,10 +2837,17 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
     if (globalSystemInstalled) {
       (async () => {
         const curSpec = readSystemMountSpec();
+        const sysCp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
         let letterAlive = false;
         try { letterAlive = fs.existsSync(`${fullLetter}\\`); } catch { }
         const rcAlive = letterAlive ? await postRcloneRc(rcPort, '/rc/noop', 1200) : false;
-        if (letterAlive && rcAlive && curSpec && curSpec.enabled === true && curSpec.letter === cleanLetter && curSpec.volName === volLabel) {
+        const capMatches = Boolean(
+          curSpec &&
+          curSpec.vfsMaxSize === `${sysCp.maxPcCacheMb}M` &&
+          curSpec.vfsMaxAge === `${sysCp.vfsMaxAgeMin}m` &&
+          curSpec.vfsMinFree === `${sysCp.minFreeGb}G`
+        );
+        if (letterAlive && rcAlive && curSpec && curSpec.enabled === true && curSpec.letter === cleanLetter && curSpec.volName === volLabel && capMatches) {
           activeWinFspMounts.set(cleanLetter, {
             proc: null,
             isSystemGlobal: true,
@@ -2592,6 +2866,9 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
           letter: cleanLetter,
           volName: volLabel,
           rcPort,
+          vfsMaxSize: `${sysCp.maxPcCacheMb}M`,
+          vfsMaxAge: `${sysCp.vfsMaxAgeMin}m`,
+          vfsMinFree: `${sysCp.minFreeGb}G`,
           updatedAt: new Date().toISOString()
         });
 
@@ -3022,6 +3299,7 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
       if (method === 'GET' && cleanUrl === '/api/status') {
+        req.resume();
         const freeBytes = Math.max(0, vaultState.quotaBytes - vaultState.usedBytes);
         const liveSubtitle = `${formatBytesClean(freeBytes)} free of ${formatBytesClean(vaultState.quotaBytes)}`;
         const liveDrives = (vaultState.mountedDrives || []).map(d => ({
@@ -3041,37 +3319,96 @@ const server = http.createServer(async (req, res) => {
         for (const ltr of activeWinFspMounts.keys()) {
           try { if (fs.existsSync(`${ltr}:\\`)) mountedLetters.push(ltr); } catch { }
         }
-        res.writeHead(200);
-        return res.end(JSON.stringify({
-          online: true,
-          bridgeVersion: '8.1',
-          isElevated: IS_BRIDGE_ELEVATED,
-          globalMountInstalled: isGlobalSystemMountInstalled(),
-          globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
-          fileSystemName: 'NTFS',
-          mountedReady: mountedLetters.length > 0,
-          mountedLetters,
-          port: PORT,
-          endpoint: `http://127.0.0.1:${PORT}/vault`,
-          deviceId: DEVICE_ID,
-          deviceName: DEVICE_NAME,
-          userId: vaultState.userId || bridgeConfig.userId || null,
-          driveName: vaultState.driveName,
-          driveLetter: vaultState.driveLetter,
-          planName: vaultState.planName,
-          quotaBytes: vaultState.quotaBytes,
-          usedBytes: vaultState.usedBytes,
-          is4gbEnabled,
-          webdavLimitBytes,
-          winfspInstalled: hasWinFsp,
-          rcloneInstalled: hasRclone,
-          directTelegramUpload: hasDirectTelegramCreds(),
-          mountEngine: hasWinFsp && hasRclone ? 'winfsp' : 'webdav',
-          fileCount: vaultState.files.length,
-          folderCount: vaultState.folders.length,
-          mountedDrives: liveDrives,
-          explorerEvents: []
-        }));
+        const effPolicy = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
+        queryLiveCacheStats().then((cacheStats) => {
+          res.writeHead(200);
+          res.end(JSON.stringify({
+            online: true,
+            bridgeVersion: '8.3',
+            isElevated: IS_BRIDGE_ELEVATED,
+            globalMountInstalled: isGlobalSystemMountInstalled(),
+            globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
+            fileSystemName: 'NTFS',
+            cachePolicy: effPolicy,
+            cacheStats,
+            mountedReady: mountedLetters.length > 0,
+            mountedLetters,
+            port: PORT,
+            endpoint: `http://127.0.0.1:${PORT}/vault`,
+            deviceId: DEVICE_ID,
+            deviceName: DEVICE_NAME,
+            userId: vaultState.userId || bridgeConfig.userId || null,
+            driveName: vaultState.driveName,
+            driveLetter: vaultState.driveLetter,
+            planName: vaultState.planName,
+            quotaBytes: vaultState.quotaBytes,
+            usedBytes: vaultState.usedBytes,
+            is4gbEnabled,
+            webdavLimitBytes,
+            winfspInstalled: hasWinFsp,
+            rcloneInstalled: hasRclone,
+            directTelegramUpload: hasDirectTelegramCreds(),
+            mountEngine: hasWinFsp && hasRclone ? 'winfsp' : 'webdav',
+            fileCount: vaultState.files.length,
+            folderCount: vaultState.folders.length,
+            mountedDrives: liveDrives,
+            explorerEvents: []
+          }));
+        }).catch(() => {
+          res.writeHead(200);
+          res.end(JSON.stringify({
+            online: true,
+            bridgeVersion: '8.3',
+            isElevated: IS_BRIDGE_ELEVATED,
+            globalMountInstalled: isGlobalSystemMountInstalled(),
+            globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
+            fileSystemName: 'NTFS',
+            cachePolicy: effPolicy,
+            mountedReady: mountedLetters.length > 0,
+            mountedLetters,
+            port: PORT,
+            endpoint: `http://127.0.0.1:${PORT}/vault`,
+            deviceId: DEVICE_ID,
+            deviceName: DEVICE_NAME,
+            userId: vaultState.userId || bridgeConfig.userId || null,
+            driveName: vaultState.driveName,
+            driveLetter: vaultState.driveLetter,
+            planName: vaultState.planName,
+            quotaBytes: vaultState.quotaBytes,
+            usedBytes: vaultState.usedBytes,
+            is4gbEnabled,
+            webdavLimitBytes,
+            winfspInstalled: hasWinFsp,
+            rcloneInstalled: hasRclone,
+            directTelegramUpload: hasDirectTelegramCreds(),
+            mountEngine: hasWinFsp && hasRclone ? 'winfsp' : 'webdav',
+            fileCount: vaultState.files.length,
+            folderCount: vaultState.folders.length,
+            mountedDrives: liveDrives,
+            explorerEvents: []
+          }));
+        });
+        return;
+      }
+
+      if (method === 'POST' && cleanUrl === '/api/clean-cache') {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', async () => {
+          try {
+            const payload = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
+            if (payload.policy && typeof payload.policy === 'object') {
+              saveBridgeConfig({ cachePolicy: normalizeBridgeCachePolicy(payload.policy) });
+            }
+            const out = await runSafeCacheCleaner({ aggressive: Boolean(payload.aggressive ?? true) });
+            res.writeHead(200);
+            res.end(JSON.stringify({ ok: true, ...out, cachePolicy: normalizeBridgeCachePolicy(bridgeConfig.cachePolicy) }));
+          } catch (e) {
+            res.writeHead(500);
+            res.end(JSON.stringify({ ok: false, error: e?.message || 'Cache clean failed' }));
+          }
+        });
+        return;
       }
 
       if (method === 'POST' && cleanUrl === '/api/enable-4gb') {
@@ -3119,6 +3456,27 @@ const server = http.createServer(async (req, res) => {
             if (payload.planName) vaultState.planName = normalizeBridgePlanName(payload.planName);
             vaultState.quotaBytes = getPlanQuotaBytes(vaultState.planName);
             vaultState.usedBytes = (vaultState.files || []).filter(f => !f.inTrash).reduce((acc, f) => acc + (f.size || 0), 0);
+
+            if (payload.cachePolicy && typeof payload.cachePolicy === 'object') {
+              const prevPol = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
+              const nextPol = normalizeBridgeCachePolicy(payload.cachePolicy);
+              saveBridgeConfig({ cachePolicy: nextPol });
+              const capChanged = prevPol.maxPcCacheMb !== nextPol.maxPcCacheMb || prevPol.vfsMaxAgeMin !== nextPol.vfsMaxAgeMin || prevPol.minFreeGb !== nextPol.minFreeGb;
+              if (nextPol.autoCleanEnabled) scheduleAutoCacheClean(800);
+              if (capChanged && activeWinFspMounts.size > 0 && activeTelegramUploads === 0 && telegramUploadQueue.length === 0) {
+                const curDrive = vaultState.mountedDrives?.[0];
+                if (curDrive?.driveLetter) {
+                  setTimeout(() => {
+                    executeWindowsMount({
+                      driveLetter: curDrive.driveLetter,
+                      driveName: curDrive.name || vaultState.driveName || 'StorageBank Cloud',
+                      planName: vaultState.planName,
+                      openExplorer: false
+                    });
+                  }, 500);
+                }
+              }
+            }
 
             updateMountedDrivesStorageSubtitle();
             schedulePersistState();
@@ -5270,11 +5628,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v8.1] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v8.1] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v8.1] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
-  console.log(`[StorageBank Cloud Drive v8.1] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v8.1] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v8.3] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v8.3] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v8.3] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
+  console.log(`[StorageBank Cloud Drive v8.3] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v8.3] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();
@@ -5297,6 +5655,14 @@ server.listen(PORT, '127.0.0.1', () => {
 
   setInterval(runHeadlessSupabaseReconcile, 20000);
   setTimeout(runHeadlessSupabaseReconcile, 1200);
+  setInterval(() => {
+    const cp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
+    if (cp.autoCleanEnabled) runSafeCacheCleaner({ aggressive: false }).catch(() => { });
+  }, 45000);
+  setTimeout(() => {
+    const cp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
+    if (cp.autoCleanEnabled) runSafeCacheCleaner({ aggressive: false }).catch(() => { });
+  }, 4000);
 });
 
 function shutdownWinFspMountsSync() {

@@ -15,7 +15,9 @@ import {
   RefreshCw,
   Zap,
   Loader2,
-  Laptop
+  Laptop,
+  ShieldCheck,
+  HardDrive
 } from 'lucide-react';
 
 const BRIDGE_API = 'http://127.0.0.1:8080';
@@ -30,7 +32,12 @@ export function WindowsDriveModal() {
     registerDrive,
     disconnectWindowsFolder,
     reconnectBridge,
-    addToast
+    addToast,
+    cachePolicy,
+    webCacheStats,
+    updateCachePolicy,
+    runAutomatedCacheCleanup,
+    refreshWebCacheStats
   } = useStorage();
   const { user } = useAuth();
 
@@ -42,6 +49,8 @@ export function WindowsDriveModal() {
   const [mountingLive, setMountingLive] = useState(false);
   const [syncingBridge, setSyncingBridge] = useState(false);
   const [cleaningDrives, setCleaningDrives] = useState(false);
+  const [cleaningCache, setCleaningCache] = useState(false);
+  const [updatingPolicy, setUpdatingPolicy] = useState(false);
 
   const localDrives = mountedDrives.filter(
     d => !d.deviceId || d.deviceId === localDeviceInfo?.deviceId || d.deviceId === 'local'
@@ -72,11 +81,13 @@ export function WindowsDriveModal() {
       accessToken,
       refreshToken,
       planName: planInfo.displayName,
-      quotaBytes
+      quotaBytes,
+      cachePolicy
     };
-  }, [user?.id, user?.email, planInfo.displayName, quotaBytes]);
+  }, [user?.id, user?.email, planInfo.displayName, quotaBytes, cachePolicy]);
 
   const checkAndSyncBridge = useCallback(async () => {
+    refreshWebCacheStats?.().catch(() => {});
     try {
       const res = await fetch(`${BRIDGE_API}/api/status?peek=1`);
       if (!res.ok) throw new Error('Offline');
@@ -93,7 +104,8 @@ export function WindowsDriveModal() {
           userId: user?.id || null,
           config,
           quotaBytes,
-          planName: planInfo.displayName
+          planName: planInfo.displayName,
+          cachePolicy
         })
       });
       const syncJson = await syncRes.json().catch(() => null);
@@ -103,13 +115,15 @@ export function WindowsDriveModal() {
           fileCount: syncJson.syncedFiles ?? prev?.fileCount ?? 0,
           folderCount: syncJson.syncedFolders ?? prev?.folderCount ?? 0,
           usedBytes: syncJson.usedBytes ?? prev?.usedBytes ?? 0,
-          quotaBytes: syncJson.quotaBytes ?? quotaBytes
+          quotaBytes: syncJson.quotaBytes ?? quotaBytes,
+          cacheStats: syncJson.cacheStats ?? statusData?.cacheStats ?? prev?.cacheStats,
+          cachePolicy: syncJson.cachePolicy ?? statusData?.cachePolicy ?? prev?.cachePolicy
         }));
       }
     } catch {
       setBridgeOnline(false);
     }
-  }, [quotaBytes, planInfo.displayName, user?.id, buildBridgeConfig]);
+  }, [quotaBytes, planInfo.displayName, user?.id, buildBridgeConfig, cachePolicy, refreshWebCacheStats]);
 
   useEffect(() => {
     if (isDriveModalOpen) {
@@ -173,6 +187,35 @@ export function WindowsDriveModal() {
     addToast('Synchronized vault files & storage quota with Windows Cloud Drive', 'success');
   };
 
+  const handleCleanSafeCachesNow = async () => {
+    setCleaningCache(true);
+    try {
+      const res = await runAutomatedCacheCleanup({ aggressive: true });
+      await checkAndSyncBridge();
+      const webFreed = res?.web?.freedBytes || 0;
+      const pcFreed = res?.pc?.freedBytes || 0;
+      const totalFreed = webFreed + pcFreed;
+      const msg = totalFreed > 0
+        ? `Cleared ${formatBytes(totalFreed)} of safe temporary cache (main files & queued uploads kept 100% safe).`
+        : 'Safe caches are already clean (active & queued uploads untouched).';
+      addToast(msg, 'success');
+    } catch {
+      addToast('Cache cleaner could not reach local engine.', 'warning');
+    } finally {
+      setCleaningCache(false);
+    }
+  };
+
+  const handleChangeCachePolicy = async (patch) => {
+    setUpdatingPolicy(true);
+    try {
+      await updateCachePolicy(patch);
+      setTimeout(() => { checkAndSyncBridge().catch(() => {}); }, 350);
+    } finally {
+      setUpdatingPolicy(false);
+    }
+  };
+
   const handleUnmountDrive = async (drive) => {
     await unmountDrive(drive);
   };
@@ -212,7 +255,8 @@ export function WindowsDriveModal() {
       planName: planInfo.displayName,
       quotaBytes,
       driveName: safeName,
-      driveLetter: letter
+      driveLetter: letter,
+      cachePolicy
     });
     const cfgBytes = new TextEncoder().encode(embeddedConfig);
     let cfgBin = '';
@@ -416,16 +460,16 @@ export function WindowsDriveModal() {
       `}`,
       `Write-Host "[OK] Node.js ready: $nodeExe" -ForegroundColor Green`,
       ``,
-      `# [3/6] Install or update standalone virtual-cloud-bridge.cjs (v8.1 Global Native NTFS) from StorageBank web app`,
+      `# [3/6] Install or update standalone virtual-cloud-bridge.cjs (v8.3 Global Native NTFS + Auto-Cleaner) from StorageBank web app`,
       `$installedBridge = Join-Path $appDir "virtual-cloud-bridge.cjs"`,
       `$scriptFolder = if ($env:SB_SCRIPT_DIR) { $env:SB_SCRIPT_DIR.TrimEnd('\\') } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }`,
       `$localBridge = Join-Path $scriptFolder "virtual-cloud-bridge.cjs"`,
       `if (Test-Path $localBridge) {`,
       `    Copy-Item -Path $localBridge -Destination $installedBridge -Force`,
       `} elseif ($AppOrigin) {`,
-      `    Write-Host "[3/6] Downloading StorageBank Cloud Bridge v8.1 engine..." -ForegroundColor Cyan`,
+      `    Write-Host "[3/6] Downloading StorageBank Cloud Bridge v8.3 engine..." -ForegroundColor Cyan`,
       `    try {`,
-      `        Download-FastFile -Url "$AppOrigin/storagebank-bridge.cjs?v=8.1" -OutFile $installedBridge -TimeoutSec 60 | Out-Null`,
+      `        Download-FastFile -Url "$AppOrigin/storagebank-bridge.cjs?v=8.3" -OutFile $installedBridge -TimeoutSec 60 | Out-Null`,
       `    } catch {`,
       `        Write-Host "Could not download bridge from $AppOrigin/storagebank-bridge.cjs : $($_.Exception.Message)" -ForegroundColor Red`,
       `    }`,
@@ -434,7 +478,7 @@ export function WindowsDriveModal() {
       `    Write-Host "ERROR: Cloud Bridge engine file missing or incomplete. Check internet access and retry." -ForegroundColor Red`,
       `    return`,
       `}`,
-      `Write-Host "[OK] Cloud Bridge v8.1 ready" -ForegroundColor Green`,
+      `Write-Host "[OK] Cloud Bridge v8.3 ready" -ForegroundColor Green`,
       ``,
       `# [4/6] Ensure WinFsp native kernel NTFS driver is installed (direct MSI download + UAC)`,
       `function Find-WinFspDll {`,
@@ -548,7 +592,7 @@ export function WindowsDriveModal() {
       `        if ((Test-Path $sysScriptPath) -and (Test-Path $sysRcloneExe) -and (Test-Path $sysStateDir)) {`,
       `            $curSysTxt = Get-Content $sysScriptPath -Raw -ErrorAction SilentlyContinue`,
       `            & schtasks.exe /Query /TN $gmTaskName 2>&1 | Out-Null`,
-      `            if (($LASTEXITCODE -eq 0) -and $curSysTxt -and ($curSysTxt -match 'SB_GLOBAL_MOUNT_V82')) {`,
+      `            if (($LASTEXITCODE -eq 0) -and $curSysTxt -and ($curSysTxt -match 'SB_GLOBAL_MOUNT_V83')) {`,
       `                $gmInstalledOk = $true`,
       `            }`,
       `        }`,
@@ -556,7 +600,7 @@ export function WindowsDriveModal() {
       `    if (-not $gmInstalledOk) {`,
       `        Write-Host "[5b] Configuring Global NTFS Driver Service for Software Installers (1-time UAC prompt)..." -ForegroundColor Cyan`,
       `        $sysLines = @(`,
-      `            '# SB_GLOBAL_MOUNT_V82 - StorageBank Global Native NTFS Mount Service (NT AUTHORITY\\SYSTEM)',`,
+      `            '# SB_GLOBAL_MOUNT_V83 - StorageBank Global Native NTFS Mount Service (NT AUTHORITY\\SYSTEM)',`,
       `            '$ErrorActionPreference = "SilentlyContinue"',`,
       `            '$sysRoot = Join-Path $env:ProgramData "StorageBank"',`,
       `            '$sysBin = Join-Path $sysRoot "bin"',`,
@@ -585,6 +629,12 @@ export function WindowsDriveModal() {
       `            '        $vn = ([string]$spec.volName -replace "[^A-Za-z0-9 _.-]", "").Trim()',`,
       `            '        if (!$vn) { $vn = "StorageBank Cloud" }',`,
       `            '        if ($vn.Length -gt 32) { $vn = $vn.Substring(0, 32) }',`,
+      `            '        $vMaxSz = "512M"',`,
+      `            '        $vMaxAge = "5m"',`,
+      `            '        $vMinFree = "2G"',`,
+      `            '        try { if (([string]$spec.vfsMaxSize) -match "^(128|256|512|1024|2048)M$") { $vMaxSz = $Matches[0] } } catch {}',`,
+      `            '        try { if (([string]$spec.vfsMaxAge) -match "^(2|5|15|30|60)m$") { $vMaxAge = $Matches[0] } } catch {}',`,
+      `            '        try { if (([string]$spec.vfsMinFree) -match "^(1|2|3|5|10)G$") { $vMinFree = $Matches[0] } } catch {}',`,
       `            '        if (!(Find-WinFspDllSys)) { Start-Sleep -Seconds 2; continue }',`,
       `            '        $bridgeReady = $false',`,
       `            '        while ($true) {',`,
@@ -615,8 +665,8 @@ export function WindowsDriveModal() {
       `            '            "-o", "FileSecurity=D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)",',`,
       `            '            "-o", "uid=-1", "-o", "gid=-1",',`,
       `            '            "--file-perms", "0777", "--dir-perms", "0777", "--vfs-links",',`,
-      `            '            "--vfs-cache-mode", "full", "--vfs-cache-max-size", "512M",',`,
-      `            '            "--vfs-cache-min-free-space", "2G", "--vfs-cache-max-age", "5m",',`,
+      `            '            "--vfs-cache-mode", "full", "--vfs-cache-max-size", $vMaxSz,',`,
+      `            '            "--vfs-cache-min-free-space", $vMinFree, "--vfs-cache-max-age", $vMaxAge,',`,
       `            '            "--vfs-cache-poll-interval", "30s",',`,
       `            '            "--cache-dir", (''"'' + $cDir + ''"''),',`,
       `            '            "--vfs-read-chunk-size", "256K", "--vfs-read-chunk-size-limit", "16M",',`,
@@ -718,7 +768,7 @@ export function WindowsDriveModal() {
       `    Start-Process -FilePath "wscript.exe" -ArgumentList "\`"$vbsStart\`""`,
       `}`,
       ``,
-      `Write-Host "[6/6] Starting StorageBank Cloud Bridge v8.1 on 127.0.0.1:8080..." -ForegroundColor Cyan`,
+      `Write-Host "[6/6] Starting StorageBank Cloud Bridge v8.3 on 127.0.0.1:8080..." -ForegroundColor Cyan`,
       `$bridgeUp = $false`,
       `for ($t = 0; $t -lt 12; $t++) {`,
       `    try {`,
@@ -1200,6 +1250,229 @@ export function WindowsDriveModal() {
                   </button>
                 )}
               </div>
+            </div>
+          </div>
+
+          <div style={{
+            padding: '13px 15px',
+            borderRadius: '11px',
+            background: 'rgba(15, 23, 42, 0.45)',
+            border: '1px solid rgba(56, 189, 248, 0.2)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <ShieldCheck size={16} style={{ color: '#38bdf8' }} />
+                <div>
+                  <div style={{ fontSize: '0.84rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                    Automated Cache Cleaner &amp; C: Storage Cap
+                  </div>
+                  <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
+                    Hard limits keep C: &amp; browser storage low automatically across your account
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={updatingPolicy}
+                onClick={() => handleChangeCachePolicy({ autoCleanEnabled: !cachePolicy.autoCleanEnabled })}
+                style={{
+                  padding: '5px 11px',
+                  borderRadius: '999px',
+                  fontSize: '0.73rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  border: cachePolicy.autoCleanEnabled
+                    ? '1px solid rgba(16, 185, 129, 0.5)'
+                    : '1px solid rgba(148, 163, 184, 0.35)',
+                  background: cachePolicy.autoCleanEnabled
+                    ? 'rgba(16, 185, 129, 0.16)'
+                    : 'rgba(148, 163, 184, 0.12)',
+                  color: cachePolicy.autoCleanEnabled ? '#34d399' : 'var(--text-secondary)'
+                }}
+              >
+                {cachePolicy.autoCleanEnabled ? 'Auto-Clean ON' : 'Auto-Clean PAUSED'}
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px' }}>
+              <div style={{
+                padding: '9px 10px',
+                borderRadius: '8px',
+                background: 'rgba(255,255,255,0.025)',
+                border: '1px solid rgba(255,255,255,0.06)'
+              }}>
+                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                  <HardDrive size={12} />
+                  <span>Max PC Cache Cap</span>
+                </div>
+                <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                  {[
+                    { mb: 256, label: '256 MB' },
+                    { mb: 512, label: '512 MB' },
+                    { mb: 1024, label: '1 GB' },
+                    { mb: 2048, label: '2 GB' }
+                  ].map(opt => {
+                    const active = cachePolicy.maxPcCacheMb === opt.mb;
+                    return (
+                      <button
+                        key={opt.mb}
+                        type="button"
+                        disabled={updatingPolicy}
+                        onClick={() => handleChangeCachePolicy({ maxPcCacheMb: opt.mb })}
+                        style={{
+                          padding: '4px 8px',
+                          borderRadius: '6px',
+                          fontSize: '0.72rem',
+                          fontWeight: active ? 700 : 500,
+                          cursor: 'pointer',
+                          border: active ? '1px solid rgba(56, 189, 248, 0.65)' : '1px solid var(--border-color)',
+                          background: active ? 'rgba(56, 189, 248, 0.18)' : 'transparent',
+                          color: active ? '#7dd3fc' : 'var(--text-secondary)'
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div style={{
+                padding: '9px 10px',
+                borderRadius: '8px',
+                background: 'rgba(255,255,255,0.025)',
+                border: '1px solid rgba(255,255,255,0.06)'
+              }}>
+                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                  Auto-Clear Idle Files After
+                </div>
+                <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                  {[
+                    { min: 2, label: '2 min' },
+                    { min: 5, label: '5 min' },
+                    { min: 15, label: '15 min' }
+                  ].map(opt => {
+                    const active = cachePolicy.vfsMaxAgeMin === opt.min;
+                    return (
+                      <button
+                        key={opt.min}
+                        type="button"
+                        disabled={updatingPolicy}
+                        onClick={() => handleChangeCachePolicy({ vfsMaxAgeMin: opt.min })}
+                        style={{
+                          padding: '4px 8px',
+                          borderRadius: '6px',
+                          fontSize: '0.72rem',
+                          fontWeight: active ? 700 : 500,
+                          cursor: 'pointer',
+                          border: active ? '1px solid rgba(56, 189, 248, 0.65)' : '1px solid var(--border-color)',
+                          background: active ? 'rgba(56, 189, 248, 0.18)' : 'transparent',
+                          color: active ? '#7dd3fc' : 'var(--text-secondary)'
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div style={{
+                padding: '9px 10px',
+                borderRadius: '8px',
+                background: 'rgba(255,255,255,0.025)',
+                border: '1px solid rgba(255,255,255,0.06)'
+              }}>
+                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                  Browser Web Cache Cap
+                </div>
+                <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                  {[
+                    { mb: 50, label: '50 MB' },
+                    { mb: 150, label: '150 MB' },
+                    { mb: 300, label: '300 MB' }
+                  ].map(opt => {
+                    const active = cachePolicy.maxWebCacheMb === opt.mb;
+                    return (
+                      <button
+                        key={opt.mb}
+                        type="button"
+                        disabled={updatingPolicy}
+                        onClick={() => handleChangeCachePolicy({ maxWebCacheMb: opt.mb })}
+                        style={{
+                          padding: '4px 8px',
+                          borderRadius: '6px',
+                          fontSize: '0.72rem',
+                          fontWeight: active ? 700 : 500,
+                          cursor: 'pointer',
+                          border: active ? '1px solid rgba(56, 189, 248, 0.65)' : '1px solid var(--border-color)',
+                          background: active ? 'rgba(56, 189, 248, 0.18)' : 'transparent',
+                          color: active ? '#7dd3fc' : 'var(--text-secondary)'
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              flexWrap: 'wrap',
+              paddingTop: '2px'
+            }}>
+              <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                <div>
+                  {bridgeOnline && bridgeStatus?.cacheStats ? (
+                    <>
+                      <strong style={{ color: 'var(--text-primary)' }}>
+                        PC Temp Cache: {formatBytes(bridgeStatus.cacheStats.totalCacheBytes || 0)}
+                      </strong>
+                      {' / '}
+                      {cachePolicy.maxPcCacheMb >= 1024 ? `${cachePolicy.maxPcCacheMb / 1024} GB` : `${cachePolicy.maxPcCacheMb} MB`} cap
+                      {bridgeStatus.cacheStats.cDriveFreeBytes > 0 ? ` · C: Free: ${formatBytes(bridgeStatus.cacheStats.cDriveFreeBytes)}` : ''}
+                      {(bridgeStatus.cacheStats.uploadsActiveOrQueued || 0) > 0
+                        ? ` · Queued safe: ${bridgeStatus.cacheStats.uploadsActiveOrQueued}`
+                        : ''}
+                    </>
+                  ) : (
+                    <span>PC engine offline — your cap settings auto-apply when connected.</span>
+                  )}
+                </div>
+                <div>
+                  <strong style={{ color: 'var(--text-primary)' }}>
+                    Web Cache: {formatBytes(webCacheStats?.syncedBytes || 0)}
+                  </strong>
+                  {` / ${cachePolicy.maxWebCacheMb} MB cap`}
+                  {(webCacheStats?.unsyncedBytes || 0) > 0
+                    ? ` (${formatBytes(webCacheStats.unsyncedBytes)} pending upload protected)`
+                    : ''}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={cleaningCache}
+                onClick={handleCleanSafeCachesNow}
+                style={{ padding: '7px 12px', fontSize: '0.76rem', borderRadius: '8px', gap: '6px' }}
+              >
+                {cleaningCache ? <Loader2 size={13} className="spin" /> : <Trash2 size={13} />}
+                <span>{cleaningCache ? 'Cleaning...' : 'Clean Safe Caches Now'}</span>
+              </button>
+            </div>
+
+            <div style={{ fontSize: '0.71rem', color: '#34d399', display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <CheckCircle2 size={12} style={{ flexShrink: 0 }} />
+              <span>Protected: Your cloud files, folder metadata, and unsynced uploads are never deleted.</span>
             </div>
           </div>
 
