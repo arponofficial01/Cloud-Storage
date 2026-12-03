@@ -115,6 +115,7 @@ export function FileGrid() {
     moveItemsToFolder,
     addToast,
     ensureCardBlob,
+    getFileDragDownloadInfo,
     initialSyncDone
   } = useStorage();
 
@@ -543,6 +544,7 @@ export function FileGrid() {
             onPlayAudio={setActiveAudioTrack}
             onEnsureCardBlob={ensureCardBlob}
             getDragIds={getDragIds}
+            getFileDragDownloadInfo={getFileDragDownloadInfo}
           />
         ))}
       </div>
@@ -619,7 +621,7 @@ function FolderCard({
   const handleDragStart = (e) => {
     const dragIds = getDragIds(folder.id);
     e.dataTransfer.setData('application/json', JSON.stringify({ type: 'vault-items', itemIds: dragIds }));
-    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.effectAllowed = 'copyMove';
   };
 
   const handleDragOver = (e) => {
@@ -815,7 +817,8 @@ function FileGridCard({
   onShare,
   onPlayAudio,
   onEnsureCardBlob,
-  getDragIds
+  getDragIds,
+  getFileDragDownloadInfo
 }) {
   const [serverThumbFailed, setServerThumbFailed] = useState(false);
   const directServerThumb = !serverThumbFailed ? getServerThumbUrl(file) : null;
@@ -1056,7 +1059,13 @@ function FileGridCard({
   const handleDragStart = (e) => {
     const dragIds = getDragIds(file.id);
     e.dataTransfer.setData('application/json', JSON.stringify({ type: 'vault-items', itemIds: dragIds }));
-    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.effectAllowed = 'copyMove';
+    if (dragIds.length === 1 && typeof getFileDragDownloadInfo === 'function') {
+      const dlInfo = getFileDragDownloadInfo(file);
+      if (dlInfo?.url) {
+        e.dataTransfer.setData('DownloadURL', `${dlInfo.mime}:${dlInfo.name}:${dlInfo.url}`);
+      }
+    }
   };
 
   const formatSize = (bytes) => {

@@ -1,7 +1,7 @@
-// StorageBank Native Windows Cloud Drive Engine (v8.0 - Zero-Glitch Global Native WinFsp NTFS)
+// StorageBank Native Windows Cloud Drive Engine (v8.1 - Global NTFS + Clipboard & Direct Copy)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true global kernel NTFS drive (Z:) visible to Explorer, UAC installers (BlueStacks/MSI), and SYSTEM services
-// - Upgraded adaptive VFS streaming cache (up to 2G rolling with min 2G free guard), 0777 execute + NTFS SDDL + symlinks
+// - Supports full-folder Windows Clipboard copy/cut (CF_HDROP) & direct Chrome drag-out downloads
 
 const http = require('http');
 const https = require('https');
@@ -180,6 +180,99 @@ function cleanOrphanedSpools() {
   } catch { }
 }
 cleanOrphanedSpools();
+
+const CLIPBOARD_STAGE_DIR = path.join(os.tmpdir(), 'StorageBank-Clipboard');
+function cleanOldClipboardStages() {
+  try {
+    if (!fs.existsSync(CLIPBOARD_STAGE_DIR)) return;
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    for (const entry of fs.readdirSync(CLIPBOARD_STAGE_DIR)) {
+      const full = path.join(CLIPBOARD_STAGE_DIR, entry);
+      try {
+        const st = fs.statSync(full);
+        if ((st.mtimeMs || st.ctimeMs || 0) < cutoff) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch { }
+    }
+  } catch { }
+}
+cleanOldClipboardStages();
+
+function sanitizeWindowsSegment(seg, fallback = 'item') {
+  const cleaned = String(seg || '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+    .replace(/[. ]+$/g, '')
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
+  return cleaned.slice(0, 180);
+}
+
+function resolveSafeStagePath(stageRoot, relativePath) {
+  const rawParts = String(relativePath || '').split(/[\\/]+/).filter(Boolean);
+  if (rawParts.length === 0) return null;
+  const safeParts = rawParts.map((p, idx) => sanitizeWindowsSegment(p, idx === rawParts.length - 1 ? 'file' : 'folder'));
+  const target = path.resolve(stageRoot, ...safeParts);
+  const rootWithSep = stageRoot.endsWith(path.sep) ? stageRoot : stageRoot + path.sep;
+  if (!target.startsWith(rootWithSep)) return null;
+  return target;
+}
+
+async function resolveBufferForExternalFile(item, isAborted = null) {
+  if (!item) return null;
+  const idLower = item.id ? String(item.id).toLowerCase() : '';
+  const tgLower = item.telegramFileId ? `tg:${String(item.telegramFileId).toLowerCase()}` : null;
+  const isPackItem = !item.isChunked && Boolean(item.telegramFileId) && Number.isFinite(Number(item.packOffset)) && Number.isFinite(Number(item.packLength)) && Number(item.packLength) >= 0;
+
+  const spoolEntry = item.id ? activeSpoolFiles.get(item.id) : null;
+  if (spoolEntry && spoolEntry.ready && spoolEntry.spoolPath && fs.existsSync(spoolEntry.spoolPath)) {
+    return await fs.promises.readFile(spoolEntry.spoolPath);
+  }
+
+  const ramCached =
+    (idLower && memoryBlobCache.get(idLower)) ||
+    (!isPackItem && tgLower ? memoryBlobCache.get(tgLower) : null);
+  if (ramCached) return ramCached;
+
+  const readEntry =
+    (idLower && getReadCacheEntry(idLower)) ||
+    (!isPackItem && tgLower ? getReadCacheEntry(tgLower) : null);
+  if (readEntry) {
+    return await fs.promises.readFile(readEntry.filePath);
+  }
+
+  if (Number(item.size) === 0 && !item.telegramFileId && !item.storagePath && !(Array.isArray(item.parts) && item.parts.length > 0)) {
+    return Buffer.alloc(0);
+  }
+
+  if (isPackItem) {
+    const off = Number(item.packOffset);
+    const len = Number(item.packLength);
+    if (len === 0) return Buffer.alloc(0);
+    const packBuf = await fetchBufferFromTelegramCloud(item.telegramFileId, isAborted);
+    return Buffer.from(packBuf.subarray(off, off + len));
+  }
+
+  if (Array.isArray(item.parts) && item.parts.length > 0) {
+    const sorted = [...item.parts].sort((a, b) => (a.partIndex || 0) - (b.partIndex || 0));
+    const bufs = [];
+    for (const p of sorted) {
+      if (isAborted && isAborted()) throw new Error('Request aborted');
+      bufs.push(await fetchBufferFromTelegramCloud(p.fileId, isAborted));
+    }
+    return Buffer.concat(bufs);
+  }
+
+  if (item.telegramFileId) {
+    return await fetchBufferFromTelegramCloud(item.telegramFileId, isAborted);
+  }
+
+  if (item.storagePath) {
+    return await fetchSupabaseStorageBuffer(item.storagePath);
+  }
+
+  return null;
+}
 
 function releaseSpoolFile(fileId) {
   const entry = activeSpoolFiles.get(fileId);
@@ -2947,7 +3040,7 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200);
         return res.end(JSON.stringify({
           online: true,
-          bridgeVersion: '8.0',
+          bridgeVersion: '8.1',
           isElevated: IS_BRIDGE_ELEVATED,
           globalMountInstalled: isGlobalSystemMountInstalled(),
           globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -3105,6 +3198,216 @@ const server = http.createServer(async (req, res) => {
         }
         res.writeHead(404);
         return res.end(JSON.stringify({ ok: false, error: 'Not cached' }));
+      }
+
+      if (method === 'GET' && cleanUrl === '/api/direct-download') {
+        const params = new URLSearchParams(rawUrl.split('?')[1] || '');
+        const qId = params.get('id') || '';
+        const qName = params.get('name') || '';
+        const qTg = params.get('tg') || '';
+        const qPartsRaw = params.get('parts') || '';
+        const qOff = params.get('off');
+        const qLen = params.get('len');
+        const qSp = params.get('sp') || '';
+
+        const matched = qId ? vaultState.files.find(f => String(f.id) === String(qId)) : null;
+        let parsedParts = null;
+        if (qPartsRaw) {
+          try { parsedParts = JSON.parse(qPartsRaw); } catch { }
+        }
+
+        const targetItem = matched || {
+          id: qId || '',
+          name: qName || 'download',
+          telegramFileId: qTg || null,
+          parts: Array.isArray(parsedParts) ? parsedParts : null,
+          isChunked: Array.isArray(parsedParts) && parsedParts.length > 0,
+          packOffset: qOff !== null && qOff !== '' ? Number(qOff) : null,
+          packLength: qLen !== null && qLen !== '' ? Number(qLen) : null,
+          storagePath: qSp || null
+        };
+
+        const outName = sanitizeWindowsSegment(targetItem.name || qName || 'download', 'download');
+        const asciiName = outName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, "'");
+        let aborted = false;
+        res.on('close', () => {
+          if (!res.writableEnded) aborted = true;
+        });
+
+        (async () => {
+          try {
+            if (Array.isArray(targetItem.parts) && targetItem.parts.length > 0) {
+              const sorted = [...targetItem.parts].sort((a, b) => (a.partIndex || 0) - (b.partIndex || 0));
+              const totalLen = Number(targetItem.size || 0) || sorted.reduce((acc, p) => acc + Number(p.size || 0), 0);
+              res.setHeader('Content-Type', 'application/octet-stream');
+              res.setHeader('Content-Disposition', `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(outName)}`);
+              if (totalLen > 0) res.setHeader('Content-Length', totalLen);
+              res.writeHead(200);
+              for (const p of sorted) {
+                if (aborted) return;
+                const pBuf = await fetchBufferFromTelegramCloud(p.fileId, () => aborted);
+                if (aborted) return;
+                if (!res.write(pBuf)) {
+                  const okDrain = await waitForDrainOrAbort(res, () => aborted);
+                  if (!okDrain) return;
+                }
+              }
+              res.end();
+              return;
+            }
+
+            const buf = await resolveBufferForExternalFile(targetItem, () => aborted);
+            if (aborted) return;
+            if (!buf) {
+              res.writeHead(404);
+              return res.end(JSON.stringify({ ok: false, error: 'File binary unavailable' }));
+            }
+            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('Content-Length', buf.length);
+            res.setHeader('Content-Disposition', `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(outName)}`);
+            res.writeHead(200);
+            res.end(buf);
+          } catch (dlErr) {
+            if (!res.headersSent) {
+              res.writeHead(500);
+              res.end(JSON.stringify({ ok: false, error: dlErr?.message || 'Direct download failed' }));
+            } else {
+              try { res.end(); } catch { }
+            }
+          }
+        })();
+        return;
+      }
+
+      if (method === 'POST' && cleanUrl === '/api/copy-to-windows-clipboard') {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', async () => {
+          try {
+            const payload = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
+            const reqFolders = Array.isArray(payload.folders) ? payload.folders : [];
+            const reqFiles = Array.isArray(payload.files) ? payload.files : [];
+            const cutMode = Boolean(payload.cut);
+
+            if (reqFolders.length === 0 && reqFiles.length === 0) {
+              res.writeHead(400);
+              return res.end(JSON.stringify({ ok: false, error: 'Nothing selected to copy' }));
+            }
+
+            cleanOldClipboardStages();
+            const stageRoot = path.join(CLIPBOARD_STAGE_DIR, `sb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+            await fs.promises.mkdir(stageRoot, { recursive: true });
+
+            let folderCount = 0;
+            for (const fRel of reqFolders) {
+              const absDir = resolveSafeStagePath(stageRoot, fRel);
+              if (absDir) {
+                await fs.promises.mkdir(absDir, { recursive: true });
+                folderCount++;
+              }
+            }
+
+            let fileCount = 0;
+            let failedCount = 0;
+            await runConcurrentPool(reqFiles.length, 4, async (idx) => {
+              const item = reqFiles[idx];
+              if (!item || !item.relativePath) {
+                failedCount++;
+                return;
+              }
+              const absFile = resolveSafeStagePath(stageRoot, item.relativePath);
+              if (!absFile) {
+                failedCount++;
+                return;
+              }
+              await fs.promises.mkdir(path.dirname(absFile), { recursive: true });
+              try {
+                if (Array.isArray(item.parts) && item.parts.length > 0) {
+                  const sorted = [...item.parts].sort((a, b) => (a.partIndex || 0) - (b.partIndex || 0));
+                  const ws = fs.createWriteStream(absFile);
+                  try {
+                    for (const p of sorted) {
+                      const pBuf = await fetchBufferFromTelegramCloud(p.fileId);
+                      if (!ws.write(pBuf)) {
+                        await new Promise((resolve, reject) => {
+                          ws.once('drain', resolve);
+                          ws.once('error', reject);
+                        });
+                      }
+                    }
+                    await new Promise((resolve, reject) => {
+                      ws.once('finish', resolve);
+                      ws.once('error', reject);
+                      ws.end();
+                    });
+                    fileCount++;
+                    return;
+                  } catch (streamErr) {
+                    try { ws.destroy(); } catch { }
+                    throw streamErr;
+                  }
+                }
+
+                const resolvedItem = (!item.telegramFileId && !item.storagePath && item.id)
+                  ? (vaultState.files.find(f => String(f.id) === String(item.id)) || item)
+                  : item;
+                const buf = await resolveBufferForExternalFile(resolvedItem);
+                if (!buf) {
+                  failedCount++;
+                  return;
+                }
+                await fs.promises.writeFile(absFile, buf);
+                fileCount++;
+              } catch {
+                failedCount++;
+              }
+            });
+
+            const topEntries = fs.readdirSync(stageRoot).map(n => path.join(stageRoot, n));
+            if (topEntries.length === 0) {
+              res.writeHead(400);
+              return res.end(JSON.stringify({ ok: false, error: 'No staged items could be materialized' }));
+            }
+
+            const psClip = [
+              '$ErrorActionPreference = "Stop"',
+              'Add-Type -AssemblyName System.Windows.Forms',
+              '$col = New-Object System.Collections.Specialized.StringCollection',
+              ...topEntries.map(p => `$col.Add(${JSON.stringify(p)}) | Out-Null`),
+              '$dataObj = New-Object System.Windows.Forms.DataObject',
+              '$dataObj.SetFileDropList($col)',
+              `$eff = New-Object System.IO.MemoryStream(, [byte[]]@(${cutMode ? '2,0,0,0' : '5,0,0,0'}))`,
+              '$dataObj.SetData("Preferred DropEffect", $eff)',
+              '[System.Windows.Forms.Clipboard]::SetDataObject($dataObj, $true)'
+            ].join('\r\n');
+
+            const b64 = Buffer.from(psClip, 'utf16le').toString('base64');
+            await new Promise((resolve, reject) => {
+              execFile(
+                'powershell.exe',
+                ['-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64],
+                { windowsHide: true, timeout: 15000 },
+                (err, _stdout, stderr) => {
+                  if (err) reject(new Error(stderr || err.message));
+                  else resolve();
+                }
+              );
+            });
+
+            res.writeHead(200);
+            res.end(JSON.stringify({
+              ok: true,
+              copiedPaths: topEntries,
+              folderCount,
+              fileCount,
+              failedCount
+            }));
+          } catch (e) {
+            res.writeHead(500);
+            res.end(JSON.stringify({ ok: false, error: e?.message || 'Clipboard copy failed' }));
+          }
+        });
+        return;
       }
 
       if (method === 'POST' && cleanUrl === '/api/mount') {
@@ -4966,11 +5269,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v8.0] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v8.0] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v8.0] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
-  console.log(`[StorageBank Cloud Drive v8.0] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v8.0] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v8.1] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v8.1] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v8.1] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
+  console.log(`[StorageBank Cloud Drive v8.1] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v8.1] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();

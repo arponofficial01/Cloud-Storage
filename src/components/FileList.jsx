@@ -38,7 +38,8 @@ export function FileList() {
     moveItemsToFolder,
     uploadFiles,
     addToast,
-    downloadFile
+    downloadFile,
+    getFileDragDownloadInfo
   } = useStorage();
 
   const [activeMenuId, setActiveMenuId] = useState(null);
@@ -65,10 +66,16 @@ export function FileList() {
     lastSelectedIdRef.current = id;
   };
 
-  const handleDragStart = (e, item) => {
+  const handleDragStart = (e, item, isFolder = false) => {
     const dragIds = selectedItems.includes(item.id) ? selectedItems : [item.id];
     e.dataTransfer.setData('application/json', JSON.stringify({ type: 'vault-items', itemIds: dragIds }));
-    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.effectAllowed = 'copyMove';
+    if (!isFolder && dragIds.length === 1 && typeof getFileDragDownloadInfo === 'function') {
+      const dlInfo = getFileDragDownloadInfo(item);
+      if (dlInfo?.url) {
+        e.dataTransfer.setData('DownloadURL', `${dlInfo.mime}:${dlInfo.name}:${dlInfo.url}`);
+      }
+    }
   };
 
   const handleFolderDrop = async (e, folder) => {
@@ -214,7 +221,7 @@ export function FileList() {
                     setActiveMenuId(folder.id);
                   }}
                   draggable={!folder.inTrash}
-                  onDragStart={(e) => handleDragStart(e, folder)}
+                  onDragStart={(e) => handleDragStart(e, folder, true)}
                   onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); setDragOverFolderId(folder.id); }}
                   onDragLeave={(e) => { e.preventDefault(); e.stopPropagation(); setDragOverFolderId(null); }}
                   onDrop={(e) => handleFolderDrop(e, folder)}
@@ -304,7 +311,7 @@ export function FileList() {
                     setActiveMenuId(file.id);
                   }}
                   draggable={!file.inTrash}
-                  onDragStart={(e) => handleDragStart(e, file)}
+                  onDragStart={(e) => handleDragStart(e, file, false)}
                   style={{
                     borderBottom: '1px solid var(--border-subtle)',
                     cursor: 'pointer',

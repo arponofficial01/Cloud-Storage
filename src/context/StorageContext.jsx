@@ -109,6 +109,7 @@ export function StorageProvider({ children }) {
   const recentlyDeletedIdsRef = React.useRef(new Set());
   const inFlightBlobFetchesRef = React.useRef(new Map());
   const inFlightCardFetchesRef = React.useRef(new Map());
+  const dragObjectUrlCacheRef = React.useRef(new Map());
   const pendingCloudUploadsRef = React.useRef(0);
   const beforeUnloadHandlerRef = React.useRef(null);
   const bridgeProbeFailedCountRef = React.useRef(0);
@@ -2667,31 +2668,578 @@ export function StorageProvider({ children }) {
     addToast(`Permanently deleted ${selected.length} item(s)`, 'info');
   };
 
-  // ZIP Selected Files Engine (Hydrates cloud-only files from Telegram/Supabase before archiving)
-  const zipSelectedFiles = async (customZipName = null) => {
-    const selected = selectedItems.length > 0 ? selectedItems : displayedFiles.map(f => f.id);
-    const targetFiles = files.filter(f => selected.includes(f.id) && !f.inTrash);
+  // ZIP Selected Files Engine & Full Recursive Folder Transfer/Export Helpers
+  const sanitizeFsSegment = (name, fallback = 'item') => {
+    const cleaned = String(name || '')
+      .replace(/[<>:"/\\|?*]/g, '_')
+      .split('')
+      .map(ch => (ch.charCodeAt(0) < 32 ? '_' : ch))
+      .join('')
+      .replace(/[. ]+$/g, '')
+      .trim();
+    if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
+    return cleaned.slice(0, 180);
+  };
 
-    if (targetFiles.length === 0) {
-      addToast('No valid files selected to zip.', 'warning');
+  const getUniqueChildName = (usedSet, rawName, isFolder = false) => {
+    const baseSafe = sanitizeFsSegment(rawName, isFolder ? 'Folder' : 'file');
+    let candidate = baseSafe;
+    if (!usedSet.has(candidate.toLowerCase())) {
+      usedSet.add(candidate.toLowerCase());
+      return candidate;
+    }
+    const dotIdx = !isFolder ? baseSafe.lastIndexOf('.') : -1;
+    const stem = dotIdx > 0 ? baseSafe.slice(0, dotIdx) : baseSafe;
+    const ext = dotIdx > 0 ? baseSafe.slice(dotIdx) : '';
+    let counter = 2;
+    while (usedSet.has(`${stem} (${counter})${ext}`.toLowerCase())) {
+      counter++;
+    }
+    candidate = `${stem} (${counter})${ext}`;
+    usedSet.add(candidate.toLowerCase());
+    return candidate;
+  };
+
+  const collectTreeForItemIds = (itemIds, { includeTrashed = false } = {}) => {
+    const idSet = new Set((Array.isArray(itemIds) ? itemIds : []).filter(Boolean).map(String));
+    const allFolders = (foldersRef.current || []).filter(fd => fd && (includeTrashed || !fd.inTrash));
+    const allFiles = (filesRef.current || []).filter(f => f && (includeTrashed || !f.inTrash));
+
+    const matchedFolders = allFolders.filter(fd => idSet.has(String(fd.id)));
+    const selectedFolderIds = new Set(matchedFolders.map(fd => String(fd.id)));
+
+    const isDescendantOfSelected = (folderId) => {
+      let cur = folderId ? String(folderId) : null;
+      const seen = new Set();
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (selectedFolderIds.has(cur)) return true;
+        const parentFold = allFolders.find(x => String(x.id) === cur);
+        cur = parentFold?.parentId ? String(parentFold.parentId) : null;
+      }
+      return false;
+    };
+
+    const rootFolders = matchedFolders.filter(fd => !fd.parentId || !isDescendantOfSelected(fd.parentId));
+    const rootFiles = allFiles.filter(f => idSet.has(String(f.id)) && (!f.folderId || !isDescendantOfSelected(f.folderId)));
+
+    const entries = [];
+    const folderPaths = [];
+    const usedRootNames = new Set();
+    let totalBytes = 0;
+
+    const walkFolder = (folderObj, prefixParts, visited) => {
+      const fid = String(folderObj.id);
+      if (visited.has(fid)) return;
+      visited.add(fid);
+
+      const relDir = prefixParts.join('/');
+      if (relDir) folderPaths.push(relDir);
+
+      const usedChildNames = new Set();
+      const childFolders = allFolders.filter(fd => String(fd.parentId || '') === fid);
+      const childFiles = allFiles.filter(f => String(f.folderId || '') === fid);
+
+      for (const cf of childFiles) {
+        const uniqName = getUniqueChildName(usedChildNames, cf.name, false);
+        entries.push({ file: cf, relativePath: prefixParts.length > 0 ? `${prefixParts.join('/')}/${uniqName}` : uniqName });
+        totalBytes += Number(cf.size || 0);
+      }
+
+      for (const sub of childFolders) {
+        const uniqDir = getUniqueChildName(usedChildNames, sub.name, true);
+        walkFolder(sub, [...prefixParts, uniqDir], visited);
+      }
+    };
+
+    const visited = new Set();
+    for (const rf of rootFolders) {
+      const uniqRootDir = getUniqueChildName(usedRootNames, rf.name, true);
+      walkFolder(rf, [uniqRootDir], visited);
+    }
+
+    for (const fileObj of rootFiles) {
+      const uniqName = getUniqueChildName(usedRootNames, fileObj.name, false);
+      entries.push({ file: fileObj, relativePath: uniqName });
+      totalBytes += Number(fileObj.size || 0);
+    }
+
+    const rootLabel = rootFolders.length === 1 && rootFiles.length === 0
+      ? sanitizeFsSegment(rootFolders[0].name, 'Folder')
+      : rootFiles.length === 1 && rootFolders.length === 0
+        ? sanitizeFsSegment(rootFiles[0].name.replace(/\.[^.]+$/, ''), 'File')
+        : 'StorageBank_Files';
+
+    return { entries, folderPaths, rootLabel, totalBytes, rootFolders, rootFiles };
+  };
+
+  const downloadItemsAsZip = async (itemIds, customZipName = null) => {
+    const { entries, folderPaths, rootLabel, totalBytes } = collectTreeForItemIds(itemIds);
+    if (entries.length === 0 && folderPaths.length === 0) {
+      addToast('No files or folders found to download.', 'warning');
       return;
     }
 
-    addToast(`Preparing & compressing ${targetFiles.length} file(s) into ZIP archive...`, 'info');
+    const zipName = sanitizeFsSegment(customZipName || `${rootLabel}.zip`, 'StorageBank_Folder.zip');
+    addToast(`Preparing "${zipName}" (${entries.length} file${entries.length === 1 ? '' : 's'})...`, 'info');
+
+    const startedAt = Date.now();
+    let completedCount = 0;
+    let loadedBytes = 0;
+    let failedCount = 0;
+
+    setUploadProgress({
+      active: true,
+      phase: 'downloading',
+      label: `Downloading ${rootLabel}`,
+      completedLabel: `Downloaded ${zipName}`,
+      fileName: entries[0]?.file?.name || zipName,
+      chunkLabel: '',
+      fileIndex: 0,
+      completedFiles: 0,
+      failedCount: 0,
+      totalFiles: entries.length,
+      loadedBytes: 0,
+      totalBytes,
+      percentage: 4,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
+      rateLimitSeconds: 0,
+      statusNote: `Fetching ${entries.length} file(s) across ${folderPaths.length} folder(s)...`
+    });
+
     try {
       const JSZipModule = (await import('jszip')).default;
       const zip = new JSZipModule();
+      for (const relDir of folderPaths) {
+        zip.folder(relDir);
+      }
+
+      const STORE_EXT_RE = /\.(jpg|jpeg|png|webp|gif|mp4|mkv|webm|mov|avi|mp3|aac|flac|ogg|zip|rar|7z|gz|bz2|xz|pdf|apk|exe|msi|iso|docx|xlsx|pptx|vdi|vhdx)$/i;
+      let nextIdx = 0;
+      let addedCount = 0;
+      const workerCount = Math.min(4, Math.max(1, entries.length));
+
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (nextIdx < entries.length) {
+          const i = nextIdx++;
+          const { file, relativePath } = entries[i];
+          try {
+            const hydratedBlob = file.blob instanceof Blob ? file.blob : await ensureFileBlob(file);
+            if (hydratedBlob instanceof Blob) {
+              const useStore = STORE_EXT_RE.test(file.name || '');
+              zip.file(relativePath, hydratedBlob, {
+                compression: useStore ? 'STORE' : 'DEFLATE',
+                compressionOptions: useStore ? undefined : { level: 3 }
+              });
+              addedCount++;
+            } else {
+              failedCount++;
+            }
+          } catch {
+            failedCount++;
+          } finally {
+            completedCount++;
+            loadedBytes += Number(file.size || 0);
+            const elapsedSec = Math.max(0.25, (Date.now() - startedAt) / 1000);
+            const speed = Math.round(loadedBytes / elapsedSec);
+            const remBytes = Math.max(0, totalBytes - loadedBytes);
+            const etaSec = speed > 0 ? Math.ceil(remBytes / speed) : null;
+            const pct = totalBytes > 0
+              ? Math.min(92, Math.round((loadedBytes / totalBytes) * 90))
+              : Math.min(92, Math.round((completedCount / Math.max(1, entries.length)) * 90));
+            setUploadProgress(prev => ({
+              ...prev,
+              active: true,
+              phase: 'downloading',
+              fileName: file.name,
+              fileIndex: completedCount,
+              completedFiles: completedCount,
+              failedCount,
+              loadedBytes,
+              percentage: Math.max(4, pct),
+              speedBytesPerSec: speed,
+              etaSeconds: etaSec
+            }));
+          }
+        }
+      });
+
+      await Promise.all(workers);
+
+      if (addedCount === 0 && folderPaths.length === 0) {
+        setUploadProgress(prev => ({ ...prev, active: false, phase: 'done', statusNote: 'No files could be downloaded.' }));
+        addToast('Could not retrieve file contents from Cloud Vault.', 'error');
+        return;
+      }
+
+      setUploadProgress(prev => ({
+        ...prev,
+        active: true,
+        phase: 'downloading',
+        percentage: 95,
+        statusNote: 'Packaging .ZIP archive...'
+      }));
+
+      const zipBlob = await zip.generateAsync({ type: 'blob' });
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = zipName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+
+      setUploadProgress(prev => ({
+        ...prev,
+        active: false,
+        phase: 'downloading',
+        completedLabel: `Downloaded ${zipName}`,
+        percentage: 100,
+        failedCount,
+        statusNote: `${addedCount} file(s) packaged into "${zipName}".`
+      }));
+
+      addToast(`Downloaded "${zipName}" (${addedCount} file${addedCount === 1 ? '' : 's'})`, failedCount > 0 ? 'warning' : 'success');
+      logActivity('DOWNLOAD', `Downloaded folder archive "${zipName}" (${addedCount} files)`, 'success');
+    } catch (err) {
+      console.error('Folder zip download error:', err);
+      setUploadProgress(prev => ({ ...prev, active: false }));
+      addToast(`Folder download failed: ${err?.message || 'Unknown error'}`, 'error');
+    }
+  };
+
+  const downloadFolderAsZip = async (folder) => {
+    if (!folder?.id) return;
+    await downloadItemsAsZip([folder.id], `${sanitizeFsSegment(folder.name, 'Folder')}.zip`);
+  };
+
+  const exportItemsToWindowsFolder = async (itemIds, { moveAfter = false } = {}) => {
+    if (typeof window === 'undefined' || typeof window.showDirectoryPicker !== 'function') {
+      if (!moveAfter) {
+        addToast('Direct folder write requires Chrome or Edge — downloading as .ZIP instead.', 'info');
+        return await downloadItemsAsZip(itemIds);
+      }
+      addToast('Direct Move to Windows Folder requires Chrome or Edge. Use Download (.ZIP) instead.', 'warning');
+      return;
+    }
+
+    let rootDirHandle;
+    try {
+      // Must be the very first await inside click/key handler to preserve user gesture!
+      rootDirHandle = await window.showDirectoryPicker({ mode: 'readwrite', startIn: 'downloads' });
+    } catch (pickErr) {
+      if (pickErr?.name === 'AbortError' || pickErr?.name === 'NotAllowedError') return;
+      addToast(`Could not open Windows folder picker: ${pickErr?.message || pickErr}`, 'error');
+      return;
+    }
+
+    const { entries, folderPaths, rootLabel, totalBytes, rootFolders, rootFiles } = collectTreeForItemIds(itemIds);
+    if (entries.length === 0 && folderPaths.length === 0) {
+      addToast('Nothing selected to save to Windows.', 'warning');
+      return;
+    }
+
+    const dirHandleCache = new Map([['', rootDirHandle]]);
+    const ensureRelDirHandle = async (relDir) => {
+      if (!relDir) return rootDirHandle;
+      if (dirHandleCache.has(relDir)) return dirHandleCache.get(relDir);
+      const parts = relDir.split('/').filter(Boolean);
+      let curr = rootDirHandle;
+      let built = '';
+      for (const seg of parts) {
+        built = built ? `${built}/${seg}` : seg;
+        if (dirHandleCache.has(built)) {
+          curr = dirHandleCache.get(built);
+        } else {
+          curr = await curr.getDirectoryHandle(seg, { create: true });
+          dirHandleCache.set(built, curr);
+        }
+      }
+      return curr;
+    };
+
+    const startedAt = Date.now();
+    let completedCount = 0;
+    let writtenCount = 0;
+    let failedCount = 0;
+    let loadedBytes = 0;
+
+    setUploadProgress({
+      active: true,
+      phase: 'exporting',
+      label: moveAfter ? `Moving ${rootLabel} to PC` : `Saving ${rootLabel} to PC`,
+      completedLabel: moveAfter ? `Moved ${rootLabel} to Windows` : `Saved ${rootLabel} to Windows`,
+      fileName: entries[0]?.file?.name || rootLabel,
+      chunkLabel: '',
+      fileIndex: 0,
+      completedFiles: 0,
+      failedCount: 0,
+      totalFiles: entries.length,
+      loadedBytes: 0,
+      totalBytes,
+      percentage: 4,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
+      rateLimitSeconds: 0,
+      statusNote: `Writing directly to "${rootDirHandle.name}"...`
+    });
+
+    try {
+      for (const relDir of folderPaths) {
+        await ensureRelDirHandle(relDir);
+      }
+
+      let nextIdx = 0;
+      const workerCount = Math.min(4, Math.max(1, entries.length));
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (nextIdx < entries.length) {
+          const i = nextIdx++;
+          const { file, relativePath } = entries[i];
+          try {
+            const slashIdx = relativePath.lastIndexOf('/');
+            const parentRel = slashIdx > 0 ? relativePath.slice(0, slashIdx) : '';
+            const baseName = slashIdx > 0 ? relativePath.slice(slashIdx + 1) : relativePath;
+            const parentHandle = await ensureRelDirHandle(parentRel);
+
+            const hydratedBlob = file.blob instanceof Blob ? file.blob : await ensureFileBlob(file);
+            if (!(hydratedBlob instanceof Blob)) {
+              failedCount++;
+            } else {
+              const fileHandle = await parentHandle.getFileHandle(baseName, { create: true });
+              const writable = await fileHandle.createWritable();
+              if (typeof hydratedBlob.stream === 'function') {
+                await hydratedBlob.stream().pipeTo(writable);
+              } else {
+                await writable.write(hydratedBlob);
+                await writable.close();
+              }
+              writtenCount++;
+            }
+          } catch {
+            failedCount++;
+          } finally {
+            completedCount++;
+            loadedBytes += Number(file.size || 0);
+            const elapsedSec = Math.max(0.25, (Date.now() - startedAt) / 1000);
+            const speed = Math.round(loadedBytes / elapsedSec);
+            const etaSec = speed > 0 ? Math.ceil(Math.max(0, totalBytes - loadedBytes) / speed) : null;
+            const pct = totalBytes > 0
+              ? Math.min(98, Math.round((loadedBytes / totalBytes) * 98))
+              : Math.min(98, Math.round((completedCount / Math.max(1, entries.length)) * 98));
+            setUploadProgress(prev => ({
+              ...prev,
+              active: true,
+              phase: 'exporting',
+              fileName: file.name,
+              fileIndex: completedCount,
+              completedFiles: completedCount,
+              failedCount,
+              loadedBytes,
+              percentage: Math.max(4, pct),
+              speedBytesPerSec: speed,
+              etaSeconds: etaSec
+            }));
+          }
+        }
+      });
+
+      await Promise.all(workers);
+
+      if (moveAfter && failedCount === 0 && writtenCount === entries.length) {
+        const idsToTrash = [...rootFolders.map(f => f.id), ...rootFiles.map(f => f.id)];
+        if (idsToTrash.length > 0) {
+          await batchMoveToTrash(idsToTrash);
+        }
+      }
+
+      setUploadProgress(prev => ({
+        ...prev,
+        active: false,
+        phase: 'exporting',
+        completedLabel: moveAfter ? `Moved ${rootLabel} to Windows` : `Saved ${rootLabel} to Windows`,
+        percentage: 100,
+        failedCount,
+        statusNote: `${writtenCount} file(s) ${moveAfter && failedCount === 0 ? 'moved' : 'saved'} to "${rootDirHandle.name}".`
+      }));
+
+      if (failedCount > 0) {
+        addToast(`Saved ${writtenCount} file(s), ${failedCount} failed (kept originals in vault).`, 'warning');
+      } else {
+        addToast(
+          moveAfter
+            ? `Moved "${rootLabel}" (${writtenCount} file${writtenCount === 1 ? '' : 's'}) to Windows folder "${rootDirHandle.name}"!`
+            : `Saved "${rootLabel}" (${writtenCount} file${writtenCount === 1 ? '' : 's'}) to Windows folder "${rootDirHandle.name}"!`,
+          'success'
+        );
+        logActivity('DOWNLOAD', `${moveAfter ? 'Moved' : 'Saved'} "${rootLabel}" (${writtenCount} files) to Windows folder`, 'success');
+      }
+    } catch (err) {
+      console.error('Save to Windows error:', err);
+      setUploadProgress(prev => ({ ...prev, active: false }));
+      addToast(`Windows export failed: ${err?.message || 'Unknown error'}`, 'error');
+    }
+  };
+
+  const copyItemsToWindowsClipboard = async (itemIds, { cut = false } = {}) => {
+    const { entries, folderPaths, rootLabel, totalBytes } = collectTreeForItemIds(itemIds);
+    if (entries.length === 0 && folderPaths.length === 0) {
+      addToast('Select a file or folder first.', 'warning');
+      return;
+    }
+
+    const allBridgeFetchable = entries.every(({ file }) => (
+      (file.size || 0) === 0 ||
+      Boolean(file.telegramFileId) ||
+      (Array.isArray(file.parts) && file.parts.length > 0) ||
+      Boolean(file.storagePath)
+    ));
+
+    // Check synchronously before any await so fallback to showDirectoryPicker() preserves user gesture
+    if (!bridgeConnectedRef.current || !allBridgeFetchable) {
+      return await exportItemsToWindowsFolder(itemIds, { moveAfter: cut });
+    }
+
+    setUploadProgress({
+      active: true,
+      phase: 'exporting',
+      label: cut ? `Cutting ${rootLabel} to Clipboard` : `Copying ${rootLabel} to Clipboard`,
+      completedLabel: `Copied ${rootLabel} to Windows`,
+      fileName: rootLabel,
+      chunkLabel: '',
+      fileIndex: 0,
+      completedFiles: 0,
+      failedCount: 0,
+      totalFiles: entries.length,
+      loadedBytes: 0,
+      totalBytes,
+      percentage: 25,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
+      rateLimitSeconds: 0,
+      statusNote: `Staging ${entries.length} file(s) for Windows Ctrl+V...`
+    });
+
+    try {
+      const payload = {
+        cut: Boolean(cut),
+        folders: folderPaths,
+        files: entries.map(({ file, relativePath }) => ({
+          id: file.id,
+          name: file.name,
+          relativePath,
+          size: file.size || 0,
+          telegramFileId: file.telegramFileId || null,
+          parts: Array.isArray(file.parts) ? file.parts : null,
+          isChunked: Boolean(file.isChunked),
+          packOffset: Number.isFinite(file.packOffset) ? file.packOffset : null,
+          packLength: Number.isFinite(file.packLength) ? file.packLength : null,
+          storagePath: file.storagePath || null
+        }))
+      };
+
+      const res = await fetch('http://127.0.0.1:8080/api/copy-to-windows-clipboard', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || `Bridge HTTP ${res.status}`);
+      }
+
+      setUploadProgress(prev => ({
+        ...prev,
+        active: false,
+        phase: 'exporting',
+        completedLabel: 'Copied to Windows Clipboard',
+        percentage: 100,
+        statusNote: `Ready to paste in Windows Explorer (Ctrl+V).`
+      }));
+
+      addToast(`Copied "${rootLabel}" to Windows Clipboard — press Ctrl+V in any Windows folder!`, 'success');
+      logActivity('DOWNLOAD', `Copied "${rootLabel}" (${data.fileCount || entries.length} files) to Windows Clipboard`, 'success');
+    } catch (err) {
+      setUploadProgress(prev => ({ ...prev, active: false }));
+      addToast(`Clipboard copy failed (${err?.message || 'bridge error'}). Choose a Windows folder directly instead.`, 'warning');
+    }
+  };
+
+  const getFileDragDownloadInfo = useCallback((file) => {
+    if (!file || file.inTrash) return null;
+    const mime = (file.type && !file.type.includes(':') ? file.type : '') || 'application/octet-stream';
+    const safeName = sanitizeFsSegment(file.name || 'file', 'file').replace(/:/g, '_');
+
+    if (file.blob instanceof Blob) {
+      const cacheKey = `${file.id}:${file.size || file.blob.size || 0}:${safeName}`;
+      let objUrl = dragObjectUrlCacheRef.current.get(cacheKey);
+      if (!objUrl) {
+        if (dragObjectUrlCacheRef.current.size >= 40) {
+          const oldestKey = dragObjectUrlCacheRef.current.keys().next().value;
+          const oldestUrl = dragObjectUrlCacheRef.current.get(oldestKey);
+          dragObjectUrlCacheRef.current.delete(oldestKey);
+          try { if (oldestUrl) URL.revokeObjectURL(oldestUrl); } catch { }
+        }
+        objUrl = URL.createObjectURL(file.blob);
+        dragObjectUrlCacheRef.current.set(cacheKey, objUrl);
+      }
+      return { mime, name: safeName, url: objUrl };
+    }
+
+    if (bridgeConnectedRef.current) {
+      const qs = new URLSearchParams();
+      if (file.id) qs.set('id', String(file.id));
+      qs.set('name', safeName);
+      if (file.telegramFileId) qs.set('tg', String(file.telegramFileId));
+      if (Number.isFinite(file.packOffset)) qs.set('off', String(file.packOffset));
+      if (Number.isFinite(file.packLength)) qs.set('len', String(file.packLength));
+      if (file.storagePath) qs.set('sp', String(file.storagePath));
+      if (Array.isArray(file.parts) && file.parts.length > 0 && file.parts.length <= 16) {
+        qs.set('parts', JSON.stringify(file.parts.map(p => ({ partIndex: p.partIndex, fileId: p.fileId, size: p.size }))));
+      }
+      return { mime, name: safeName, url: `http://127.0.0.1:8080/api/direct-download?${qs.toString()}` };
+    }
+
+    if (file.telegramFileId && !file.isChunked && !Number.isFinite(file.packOffset) && typeof window !== 'undefined') {
+      return {
+        mime,
+        name: safeName,
+        url: `${window.location.origin}/api/telegram-file?fileId=${encodeURIComponent(file.telegramFileId)}&name=${encodeURIComponent(safeName)}&download=1`
+      };
+    }
+
+    return null;
+  }, []);
+
+  // ZIP Selected Files Engine (Hydrates full selected folders & files into a Vault .ZIP archive)
+  const zipSelectedFiles = async (customZipName = null) => {
+    const selected = selectedItems.length > 0 ? selectedItems : displayedFiles.map(f => f.id);
+    const { entries, folderPaths } = collectTreeForItemIds(selected);
+
+    if (entries.length === 0 && folderPaths.length === 0) {
+      addToast('No valid files or folders selected to zip.', 'warning');
+      return;
+    }
+
+    addToast(`Preparing & compressing ${entries.length} file(s) into ZIP archive...`, 'info');
+    try {
+      const JSZipModule = (await import('jszip')).default;
+      const zip = new JSZipModule();
+      for (const relDir of folderPaths) {
+        zip.folder(relDir);
+      }
 
       let addedCount = 0;
-      for (const f of targetFiles) {
+      for (const { file: f, relativePath } of entries) {
         const hydratedBlob = f.blob instanceof Blob ? f.blob : await ensureFileBlob(f);
         if (hydratedBlob instanceof Blob) {
-          zip.file(f.name, hydratedBlob);
+          zip.file(relativePath, hydratedBlob);
           addedCount++;
         }
       }
 
-      if (addedCount === 0) {
+      if (addedCount === 0 && folderPaths.length === 0) {
         addToast('Could not retrieve file contents from Cloud Vault for ZIP.', 'error');
         return;
       }
@@ -3236,6 +3784,11 @@ export function StorageProvider({ children }) {
       batchDeletePermanently,
       emptyTrash,
       zipSelectedFiles,
+      downloadFolderAsZip,
+      downloadItemsAsZip,
+      exportItemsToWindowsFolder,
+      copyItemsToWindowsClipboard,
+      getFileDragDownloadInfo,
       unzipFile,
       moveItemsToFolder,
       navigateToFolder,

@@ -14,7 +14,9 @@ import {
   List,
   RefreshCw,
   HardDrive,
-  RotateCcw
+  RotateCcw,
+  Download,
+  Copy
 } from 'lucide-react';
 
 export function GridContextMenu({ position, onClose }) {
@@ -28,6 +30,9 @@ export function GridContextMenu({ position, onClose }) {
     setIsDriveModalOpen,
     setMoveModalTarget,
     zipSelectedFiles,
+    downloadItemsAsZip,
+    exportItemsToWindowsFolder,
+    copyItemsToWindowsClipboard,
     batchMoveToTrash,
     batchRestoreFromTrash,
     batchDeletePermanently,
@@ -164,6 +169,30 @@ export function GridContextMenu({ position, onClose }) {
             <>
               <div className="vault-context-sep" />
               <div className="vault-context-label">{selectedItems.length} selected</div>
+              <button
+                type="button"
+                className="vault-context-item"
+                onClick={() => runAction(() => downloadItemsAsZip(selectedItems))}
+              >
+                <Download size={14} color="var(--accent-primary)" />
+                <span>Download (.ZIP)</span>
+              </button>
+              <button
+                type="button"
+                className="vault-context-item"
+                onClick={() => { onClose(); exportItemsToWindowsFolder(selectedItems, { moveAfter: false }); }}
+              >
+                <HardDrive size={14} color="var(--accent-emerald)" />
+                <span>Save to Windows Folder…</span>
+              </button>
+              <button
+                type="button"
+                className="vault-context-item"
+                onClick={() => runAction(() => copyItemsToWindowsClipboard(selectedItems))}
+              >
+                <Copy size={14} />
+                <span>Copy to Windows (Ctrl+V)</span>
+              </button>
               <button
                 type="button"
                 className="vault-context-item"

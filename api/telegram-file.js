@@ -47,7 +47,11 @@ export default async function handler(req, res) {
     return res.status(200).end();
   }
 
-  const { fileId, fileIds, filePath: directPath, start: qStart, end: qEnd, allowChunked, thumb, w } = req.query || {};
+  const { fileId, fileIds, filePath: directPath, start: qStart, end: qEnd, allowChunked, thumb, w, download: qDownload, name: qName } = req.query || {};
+  const isAttachment = qDownload === '1' || qDownload === 'true';
+  const safeDownloadName = qName
+    ? String(qName).replace(/[<>:"/\\|?*\r\n]/g, '_').replace(/[. ]+$/, '').slice(0, 180) || 'download'
+    : 'download';
   const botToken = process.env.TELEGRAM_BOT_TOKEN || process.env.VITE_TELEGRAM_BOT_TOKEN || '';
 
   if (!botToken) {
@@ -143,6 +147,10 @@ export default async function handler(req, res) {
       res.setHeader('Content-Range', `bytes ${start}-${end}/${totalLength}`);
       res.setHeader('Content-Length', slice.length);
       res.setHeader('X-Total-Length', totalLength);
+      if (isAttachment && qName) {
+        const asciiName = safeDownloadName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, "'");
+        res.setHeader('Content-Disposition', `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeDownloadName)}`);
+      }
       res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
       res.setHeader('CDN-Cache-Control', 'public, max-age=31536000, immutable');
       res.setHeader('Vercel-CDN-Cache-Control', 'public, max-age=31536000, immutable');
@@ -154,6 +162,10 @@ export default async function handler(req, res) {
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Length', totalLength);
     res.setHeader('X-Total-Length', totalLength);
+    if (isAttachment && qName) {
+      const asciiName = safeDownloadName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, "'");
+      res.setHeader('Content-Disposition', `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeDownloadName)}`);
+    }
     res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
     res.setHeader('CDN-Cache-Control', 'public, max-age=31536000, immutable');
     res.setHeader('Vercel-CDN-Cache-Control', 'public, max-age=31536000, immutable');

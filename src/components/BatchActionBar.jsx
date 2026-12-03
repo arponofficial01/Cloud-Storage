@@ -12,7 +12,9 @@ import {
   Eye,
   Folder,
   Layers,
-  Loader2
+  Loader2,
+  Copy,
+  HardDrive
 } from 'lucide-react';
 
 export function BatchActionBar() {
@@ -32,6 +34,10 @@ export function BatchActionBar() {
     setActiveShare,
     navigateToFolder,
     downloadFile,
+    downloadFolderAsZip,
+    downloadItemsAsZip,
+    exportItemsToWindowsFolder,
+    copyItemsToWindowsClipboard,
     requestConfirm,
     ensureFileBlob,
     uploadFiles,
@@ -55,8 +61,8 @@ export function BatchActionBar() {
   // Detect if every selected item is a PDF file (enables instant multi-PDF merge)
   const selectedPdfFiles = (!isTrashView && selectedItems.length >= 2)
     ? selectedItems
-        .map(id => files.find(f => f.id === id))
-        .filter(f => f && (f.type === 'application/pdf' || f.name?.toLowerCase().endsWith('.pdf')))
+      .map(id => files.find(f => f.id === id))
+      .filter(f => f && (f.type === 'application/pdf' || f.name?.toLowerCase().endsWith('.pdf')))
     : [];
   const canMergeSelectedPdfs = selectedPdfFiles.length >= 2 && selectedPdfFiles.length === selectedItems.length;
 
@@ -161,6 +167,15 @@ export function BatchActionBar() {
 
                     <button
                       className="vault-tool-btn"
+                      onClick={() => copyItemsToWindowsClipboard([singleFile.id])}
+                      title="Copy to Windows Clipboard (then Ctrl+V in Explorer)"
+                    >
+                      <Copy size={13} />
+                      <span className="desktop-only">Copy to PC</span>
+                    </button>
+
+                    <button
+                      className="vault-tool-btn"
                       onClick={() => setActiveShare(singleFile)}
                       title="Share link"
                     >
@@ -171,17 +186,46 @@ export function BatchActionBar() {
                 )}
 
                 {isSingleFolder && (
-                  <button
-                    className="vault-tool-btn"
-                    onClick={() => {
-                      navigateToFolder(singleFolder.id, singleFolder.name);
-                      clearSelection();
-                    }}
-                    title="Open folder"
-                  >
-                    <Folder size={13} />
-                    <span>Open</span>
-                  </button>
+                  <>
+                    <button
+                      className="vault-tool-btn"
+                      onClick={() => {
+                        navigateToFolder(singleFolder.id, singleFolder.name);
+                        clearSelection();
+                      }}
+                      title="Open folder"
+                    >
+                      <Folder size={13} />
+                      <span>Open</span>
+                    </button>
+
+                    <button
+                      className="vault-tool-btn"
+                      onClick={() => downloadFolderAsZip(singleFolder)}
+                      title="Download entire folder with all files as .ZIP"
+                    >
+                      <Download size={13} />
+                      <span className="desktop-only">Download (.ZIP)</span>
+                    </button>
+
+                    <button
+                      className="vault-tool-btn"
+                      onClick={() => exportItemsToWindowsFolder([singleFolder.id], { moveAfter: false })}
+                      title="Save full folder directly onto Windows"
+                    >
+                      <HardDrive size={13} />
+                      <span className="desktop-only">Save to PC</span>
+                    </button>
+
+                    <button
+                      className="vault-tool-btn"
+                      onClick={() => copyItemsToWindowsClipboard([singleFolder.id])}
+                      title="Copy full folder to Windows Clipboard (press Ctrl+V in Explorer)"
+                    >
+                      <Copy size={13} />
+                      <span className="desktop-only">Copy to PC</span>
+                    </button>
+                  </>
                 )}
 
                 <button
@@ -197,14 +241,43 @@ export function BatchActionBar() {
 
             {/* If multiple items selected */}
             {!isSingle && (
-              <button
-                className="vault-tool-btn"
-                onClick={() => zipSelectedFiles()}
-                title="Compress selected into .ZIP"
-              >
-                <Archive size={13} />
-                <span>Zip (.ZIP)</span>
-              </button>
+              <>
+                <button
+                  className="vault-tool-btn"
+                  onClick={() => downloadItemsAsZip(selectedItems)}
+                  title="Download all selected files & folders as .ZIP"
+                >
+                  <Download size={13} />
+                  <span>Download (.ZIP)</span>
+                </button>
+
+                <button
+                  className="vault-tool-btn"
+                  onClick={() => exportItemsToWindowsFolder(selectedItems, { moveAfter: false })}
+                  title="Save selected items directly to a Windows folder"
+                >
+                  <HardDrive size={13} />
+                  <span className="desktop-only">Save to PC</span>
+                </button>
+
+                <button
+                  className="vault-tool-btn"
+                  onClick={() => copyItemsToWindowsClipboard(selectedItems)}
+                  title="Copy selected items to Windows Clipboard (Ctrl+V in Explorer)"
+                >
+                  <Copy size={13} />
+                  <span className="desktop-only">Copy to PC</span>
+                </button>
+
+                <button
+                  className="vault-tool-btn"
+                  onClick={() => zipSelectedFiles()}
+                  title="Save selected items into a new .ZIP inside your Vault"
+                >
+                  <Archive size={13} />
+                  <span className="desktop-only">Zip in Vault</span>
+                </button>
+              </>
             )}
 
             {canMergeSelectedPdfs && (

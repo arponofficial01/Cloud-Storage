@@ -65,6 +65,7 @@ function AppContent() {
     clearSelection,
     batchMoveToTrash,
     batchDeletePermanently,
+    copyItemsToWindowsClipboard,
     setIsCommandPaletteOpen,
     activePreview,
     initialSyncDone,
@@ -250,7 +251,13 @@ function AppContent() {
 
       if (isEditable || activePreview) return;
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selectedItems.length > 0) {
+        const selText = typeof window !== 'undefined' && window.getSelection ? String(window.getSelection() || '') : '';
+        if (!selText.trim()) {
+          e.preventDefault();
+          copyItemsToWindowsClipboard(selectedItems);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         if (activeCategory !== 'profile' && activeCategory !== 'converter') {
           e.preventDefault();
           selectAllDisplayedItems();
@@ -276,6 +283,7 @@ function AppContent() {
     clearSelection,
     batchMoveToTrash,
     batchDeletePermanently,
+    copyItemsToWindowsClipboard,
     setIsCommandPaletteOpen
   ]);
 

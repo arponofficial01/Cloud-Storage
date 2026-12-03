@@ -48,9 +48,10 @@ export function TransferDock() {
   if (dismissed || (!isActive && !justCompleted)) return null;
 
   const phase = uploadProgress?.phase || (isActive ? 'uploading' : 'done');
+  const isLocalDownload = phase === 'downloading' || phase === 'exporting';
   const rateLimitSec = uploadProgress?.rateLimitSeconds || 0;
-  const isPacing = !justCompleted && (phase === 'pacing' || rateLimitSec > 0);
-  const isStaging = !justCompleted && phase === 'staging';
+  const isPacing = !justCompleted && !isLocalDownload && (phase === 'pacing' || rateLimitSec > 0);
+  const isStaging = !justCompleted && !isLocalDownload && phase === 'staging';
 
   const hasLivePct = Boolean(uploadProgress?.active) && typeof uploadProgress?.percentage === 'number';
   const rawPct = hasLivePct ? uploadProgress.percentage : 0;
@@ -86,15 +87,17 @@ export function TransferDock() {
 
   const headerTitle = justCompleted
     ? failedCount > 0
-      ? `Synced with ${failedCount} issue${failedCount === 1 ? '' : 's'}`
-      : 'Web Vault Synced'
-    : isStaging
-      ? 'Preparing Web Vault...'
-      : isPacing
-        ? `Cloud Queue Pacing · ${rateLimitSec}s`
-        : cloudSyncCount > 0
-          ? `Web Vault Sync (${cloudSyncCount} stream${cloudSyncCount === 1 ? '' : 's'})`
-          : 'Syncing Web Vault';
+      ? `Completed with ${failedCount} issue${failedCount === 1 ? '' : 's'}`
+      : uploadProgress?.completedLabel || (isLocalDownload ? 'Ready on Windows' : 'Web Vault Synced')
+    : isLocalDownload
+      ? uploadProgress?.label || (phase === 'downloading' ? 'Downloading Folder...' : 'Saving to Windows...')
+      : isStaging
+        ? 'Preparing Web Vault...'
+        : isPacing
+          ? `Cloud Queue Pacing · ${rateLimitSec}s`
+          : cloudSyncCount > 0
+            ? `Web Vault Sync (${cloudSyncCount} stream${cloudSyncCount === 1 ? '' : 's'})`
+            : 'Syncing Web Vault';
 
   const badgeText = isPacing
     ? `${displayPct}%`
@@ -217,10 +220,12 @@ export function TransferDock() {
               )}
               <span>
                 {failedCount > 0
-                  ? `${summary?.syncedCount ?? 0} synced · ${failedCount} stayed local only`
-                  : summary?.syncedCount
-                    ? `${summary.syncedCount} file(s) synced across web devices.`
-                    : 'All changes synced across web devices.'}
+                  ? `${summary?.syncedCount ?? uploadProgress?.completedFiles ?? 0} completed · ${failedCount} issue(s)`
+                  : uploadProgress?.statusNote
+                    ? uploadProgress.statusNote
+                    : summary?.syncedCount
+                      ? `${summary.syncedCount} file(s) synced across web devices.`
+                      : 'All changes synced across web devices.'}
               </span>
             </div>
           ) : (

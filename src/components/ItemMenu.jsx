@@ -17,7 +17,9 @@ import {
   FolderOutput,
   FileText,
   Lock,
-  Unlock
+  Unlock,
+  Copy,
+  HardDrive
 } from 'lucide-react';
 
 export function ItemMenu({
@@ -42,6 +44,9 @@ export function ItemMenu({
     requestConfirm,
     ensureFileBlob,
     replaceFile,
+    downloadFolderAsZip,
+    exportItemsToWindowsFolder,
+    copyItemsToWindowsClipboard,
     addToast
   } = useStorage();
   const { user } = useAuth();
@@ -194,7 +199,7 @@ export function ItemMenu({
               top: coords ? `${coords.top}px` : '-9999px',
               left: coords ? `${coords.left}px` : '-9999px',
               visibility: coords ? 'visible' : 'hidden',
-              width: '184px',
+              width: '214px',
               maxHeight: 'calc(100vh - 16px)',
               overflowY: 'auto',
               background: 'var(--bg-modal)',
@@ -211,206 +216,298 @@ export function ItemMenu({
             <div className="vault-item-menu-title">
               <span>{item.name}</span>
             </div>
-      {!item.inTrash ? (
-        <>
-          {isFolder && onOpenFolder && (
-            <button
-              style={{ ...btnStyle, color: 'var(--text-primary)', fontWeight: 600 }}
-              onClick={() => { onOpenFolder(); onClose(); }}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              <Folder size={13} color="var(--accent-primary)" />
-              <span>Open Folder</span>
-            </button>
-          )}
+            {!item.inTrash ? (
+              <>
+                {isFolder && onOpenFolder && (
+                  <button
+                    style={{ ...btnStyle, color: 'var(--text-primary)', fontWeight: 600 }}
+                    onClick={() => { onOpenFolder(); onClose(); }}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <Folder size={13} color="var(--accent-primary)" />
+                    <span>Open Folder</span>
+                  </button>
+                )}
 
-          {!isFolder && onPreview && (
-            <button
-              style={{ ...btnStyle, color: 'var(--text-primary)', fontWeight: 600 }}
-              onClick={() => { onPreview(); onClose(); }}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              <Eye size={13} color="var(--accent-primary)" />
-              <span>Preview &amp; Open</span>
-            </button>
-          )}
+                {isFolder && (
+                  <>
+                    <button
+                      style={btnStyle}
+                      onClick={() => { downloadFolderAsZip(item); onClose(); }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                      onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                    >
+                      <Download size={13} color="var(--accent-primary)" />
+                      <span>Download Folder (.ZIP)</span>
+                    </button>
 
-          {!isFolder && isDocOrCode && (onEditDoc || onPreview) && (
-            <button
-              style={btnStyle}
-              onClick={() => { (onEditDoc || onPreview)(); onClose(); }}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              <FileText size={13} />
-              <span>Edit Document</span>
-            </button>
-          )}
+                    <button
+                      style={btnStyle}
+                      onClick={() => { onClose(); exportItemsToWindowsFolder([item.id], { moveAfter: false }); }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                      onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                    >
+                      <HardDrive size={13} color="var(--accent-emerald)" />
+                      <span>Save Folder to PC…</span>
+                    </button>
 
-          {!isFolder && isMedia && onEditMedia && (
-            <button
-              style={btnStyle}
-              onClick={() => { onEditMedia(); onClose(); }}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              <Sliders size={13} />
-              <span>Edit Media</span>
-            </button>
-          )}
+                    <button
+                      style={btnStyle}
+                      onClick={() => { onClose(); copyItemsToWindowsClipboard([item.id]); }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                      onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                    >
+                      <Copy size={13} />
+                      <span>Copy to Windows (Ctrl+V)</span>
+                    </button>
 
-          {!isFolder && onDownload && (
-            <button
-              style={btnStyle}
-              onClick={() => { onDownload(); onClose(); }}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              <Download size={13} />
-              <span>Download</span>
-            </button>
-          )}
+                    <button
+                      style={btnStyle}
+                      onClick={() => { onClose(); exportItemsToWindowsFolder([item.id], { moveAfter: true }); }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                      onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                    >
+                      <FolderOutput size={13} />
+                      <span>Move to Windows…</span>
+                    </button>
+                  </>
+                )}
 
-          {!isFolder && onShare && (
-            <button
-              style={btnStyle}
-              onClick={() => { onShare(); onClose(); }}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              <Share2 size={13} />
-              <span>Share Link</span>
-            </button>
-          )}
+                {!isFolder && onPreview && (
+                  <button
+                    style={{ ...btnStyle, color: 'var(--text-primary)', fontWeight: 600 }}
+                    onClick={() => { onPreview(); onClose(); }}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <Eye size={13} color="var(--accent-primary)" />
+                    <span>Preview &amp; Open</span>
+                  </button>
+                )}
 
-          {isZip && (
-            <button
-              style={btnStyle}
-              onClick={() => { unzipFile(item); onClose(); }}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              <FolderOutput size={13} />
-              <span>Extract (.ZIP)</span>
-            </button>
-          )}
+                {!isFolder && isDocOrCode && (onEditDoc || onPreview) && (
+                  <button
+                    style={btnStyle}
+                    onClick={() => { (onEditDoc || onPreview)(); onClose(); }}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <FileText size={13} />
+                    <span>Edit Document</span>
+                  </button>
+                )}
 
-          <button
-            style={btnStyle}
-            onClick={() => { setMoveModalTarget([item.id]); onClose(); }}
-            onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-            onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-          >
-            <FolderInput size={13} />
-            <span>Move to...</span>
-          </button>
+                {!isFolder && isMedia && onEditMedia && (
+                  <button
+                    style={btnStyle}
+                    onClick={() => { onEditMedia(); onClose(); }}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <Sliders size={13} />
+                    <span>Edit Media</span>
+                  </button>
+                )}
 
-          <button
-            style={btnStyle}
-            onClick={() => { onRename(); onClose(); }}
-            onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-            onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-          >
-            <Edit3 size={13} />
-            <span>Rename</span>
-          </button>
+                {!isFolder && onDownload && (
+                  <button
+                    style={btnStyle}
+                    onClick={() => { onDownload(); onClose(); }}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <Download size={13} />
+                    <span>Download</span>
+                  </button>
+                )}
 
-          {!isFolder && (
-            <button
-              style={{ ...btnStyle, color: isEncryptedFile ? 'var(--accent-emerald)' : 'var(--accent-primary)' }}
-              onClick={handleToggleEncryption}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              {isEncryptedFile ? <Unlock size={13} /> : <Lock size={13} />}
-              <span>{isEncryptedFile ? 'Decrypt (AES-256)' : 'Encrypt (AES-256)'}</span>
-            </button>
-          )}
+                {!isFolder && (
+                  <>
+                    <button
+                      style={btnStyle}
+                      onClick={() => { onClose(); copyItemsToWindowsClipboard([item.id]); }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                      onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                    >
+                      <Copy size={13} />
+                      <span>Copy to Windows (Ctrl+V)</span>
+                    </button>
 
-          <div style={{ height: '1px', background: 'var(--border-subtle)', margin: '3px 0' }} />
+                    <button
+                      style={btnStyle}
+                      onClick={() => { onClose(); exportItemsToWindowsFolder([item.id], { moveAfter: true }); }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                      onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                    >
+                      <FolderOutput size={13} />
+                      <span>Save / Move to PC…</span>
+                    </button>
+                  </>
+                )}
 
-          <button
-            style={{ ...btnStyle, color: 'var(--accent-rose)' }}
-            onClick={() => { moveToTrash(item.id, isFolder); onClose(); }}
-            onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(244, 63, 94, 0.1)'}
-            onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-          >
-            <Trash2 size={13} />
-            <span>Move to Trash</span>
-          </button>
-        </>
-      ) : (
-        <>
-          {isFolder && onOpenFolder && (
-            <button
-              style={{ ...btnStyle, color: 'var(--text-primary)', fontWeight: 600 }}
-              onClick={() => { onOpenFolder(); onClose(); }}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              <Folder size={13} color="var(--accent-primary)" />
-              <span>Preview Folder</span>
-            </button>
-          )}
+                {!isFolder && onShare && (
+                  <button
+                    style={btnStyle}
+                    onClick={() => { onShare(); onClose(); }}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <Share2 size={13} />
+                    <span>Share Link</span>
+                  </button>
+                )}
 
-          {!isFolder && onPreview && (
-            <button
-              style={{ ...btnStyle, color: 'var(--text-primary)', fontWeight: 600 }}
-              onClick={() => { onPreview(); onClose(); }}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              <Eye size={13} color="var(--accent-primary)" />
-              <span>Preview File</span>
-            </button>
-          )}
+                {isZip && (
+                  <button
+                    style={btnStyle}
+                    onClick={() => { unzipFile(item); onClose(); }}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <FolderOutput size={13} />
+                    <span>Extract (.ZIP)</span>
+                  </button>
+                )}
 
-          {!isFolder && onDownload && (
-            <button
-              style={btnStyle}
-              onClick={() => { onDownload(); onClose(); }}
-              onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-              onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-            >
-              <Download size={13} />
-              <span>Download</span>
-            </button>
-          )}
+                <button
+                  style={btnStyle}
+                  onClick={() => { setMoveModalTarget([item.id]); onClose(); }}
+                  onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                  onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                >
+                  <FolderInput size={13} />
+                  <span>Move to...</span>
+                </button>
 
-          <div style={{ height: '1px', background: 'var(--border-subtle)', margin: '3px 0' }} />
+                <button
+                  style={btnStyle}
+                  onClick={() => { onRename(); onClose(); }}
+                  onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                  onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                >
+                  <Edit3 size={13} />
+                  <span>Rename</span>
+                </button>
 
-          <button
-            style={{ ...btnStyle, color: 'var(--accent-emerald)' }}
-            onClick={() => { restoreFromTrash(item.id, isFolder); onClose(); }}
-            onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
-            onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-          >
-            <RotateCcw size={13} />
-            <span>Restore</span>
-          </button>
+                {!isFolder && (
+                  <button
+                    style={{ ...btnStyle, color: isEncryptedFile ? 'var(--accent-emerald)' : 'var(--accent-primary)' }}
+                    onClick={handleToggleEncryption}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    {isEncryptedFile ? <Unlock size={13} /> : <Lock size={13} />}
+                    <span>{isEncryptedFile ? 'Decrypt (AES-256)' : 'Encrypt (AES-256)'}</span>
+                  </button>
+                )}
 
-          <button
-            style={{ ...btnStyle, color: 'var(--accent-rose)' }}
-            onClick={() => {
-              onClose();
-              requestConfirm({
-                title: 'Delete Permanently',
-                message: `Are you sure you want to permanently delete "${item.name}"? This item cannot be recovered.`,
-                confirmText: 'Delete Permanently',
-                danger: true,
-                onConfirm: () => deletePermanently(item.id, isFolder)
-              });
-            }}
-            onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(244, 63, 94, 0.1)'}
-            onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-          >
-            <Trash2 size={13} />
-            <span>Delete Permanently</span>
-          </button>
-        </>
-      )}
+                <div style={{ height: '1px', background: 'var(--border-subtle)', margin: '3px 0' }} />
+
+                <button
+                  style={{ ...btnStyle, color: 'var(--accent-rose)' }}
+                  onClick={() => { moveToTrash(item.id, isFolder); onClose(); }}
+                  onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(244, 63, 94, 0.1)'}
+                  onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                >
+                  <Trash2 size={13} />
+                  <span>Move to Trash</span>
+                </button>
+              </>
+            ) : (
+              <>
+                {isFolder && onOpenFolder && (
+                  <button
+                    style={{ ...btnStyle, color: 'var(--text-primary)', fontWeight: 600 }}
+                    onClick={() => { onOpenFolder(); onClose(); }}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <Folder size={13} color="var(--accent-primary)" />
+                    <span>Preview Folder</span>
+                  </button>
+                )}
+
+                {!isFolder && onPreview && (
+                  <button
+                    style={{ ...btnStyle, color: 'var(--text-primary)', fontWeight: 600 }}
+                    onClick={() => { onPreview(); onClose(); }}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <Eye size={13} color="var(--accent-primary)" />
+                    <span>Preview File</span>
+                  </button>
+                )}
+
+                {!isFolder && onDownload && (
+                  <button
+                    style={btnStyle}
+                    onClick={() => { onDownload(); onClose(); }}
+                    onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                    onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <Download size={13} />
+                    <span>Download</span>
+                  </button>
+                )}
+
+                {!isFolder && (
+                  <>
+                    <button
+                      style={btnStyle}
+                      onClick={() => { onClose(); copyItemsToWindowsClipboard([item.id]); }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                      onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                    >
+                      <Copy size={13} />
+                      <span>Copy to Windows (Ctrl+V)</span>
+                    </button>
+
+                    <button
+                      style={btnStyle}
+                      onClick={() => { onClose(); exportItemsToWindowsFolder([item.id], { moveAfter: true }); }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                      onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                    >
+                      <FolderOutput size={13} />
+                      <span>Save / Move to PC…</span>
+                    </button>
+                  </>
+                )}
+
+                <div style={{ height: '1px', background: 'var(--border-subtle)', margin: '3px 0' }} />
+
+                <button
+                  style={{ ...btnStyle, color: 'var(--accent-emerald)' }}
+                  onClick={() => { restoreFromTrash(item.id, isFolder); onClose(); }}
+                  onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-surface-hover)'}
+                  onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                >
+                  <RotateCcw size={13} />
+                  <span>Restore</span>
+                </button>
+
+                <button
+                  style={{ ...btnStyle, color: 'var(--accent-rose)' }}
+                  onClick={() => {
+                    onClose();
+                    requestConfirm({
+                      title: 'Delete Permanently',
+                      message: `Are you sure you want to permanently delete "${item.name}"? This item cannot be recovered.`,
+                      confirmText: 'Delete Permanently',
+                      danger: true,
+                      onConfirm: () => deletePermanently(item.id, isFolder)
+                    });
+                  }}
+                  onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(244, 63, 94, 0.1)'}
+                  onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                >
+                  <Trash2 size={13} />
+                  <span>Delete Permanently</span>
+                </button>
+              </>
+            )}
           </div>
         </>,
         document.body
