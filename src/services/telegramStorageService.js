@@ -119,9 +119,14 @@ export const setLocalBridgeUploadReady = (ready) => {
 
 // Shared Telegram Bot / Channel rate-limit coordinator & adaptive pacer (~20 msg/min ceiling)
 let tgRateLimitUntil = 0;
-let tgAdaptiveSpacingMs = 200;
+let tgAdaptiveSpacingMs = 120;
 let tgLastDispatchAt = 0;
 let tgGateChain = Promise.resolve();
+
+const isHttpsProductionOrigin = () =>
+  typeof window !== 'undefined' &&
+  /^https:/i.test(window.location.protocol) &&
+  !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
 
 function recordTelegramRateLimit(retryAfterSec) {
   const sec = Math.min(120, Math.max(2, Number(retryAfterSec) || 5));
@@ -139,7 +144,7 @@ function waitForTelegramUploadSlot(onRateLimit = null) {
     }
     if (onRateLimit) onRateLimit(0);
     if (tgLastDispatchAt > 0 && Date.now() - tgLastDispatchAt > 90000) {
-      tgAdaptiveSpacingMs = 200;
+      tgAdaptiveSpacingMs = 120;
     }
     const elapsed = Date.now() - tgLastDispatchAt;
     if (tgLastDispatchAt > 0 && elapsed < tgAdaptiveSpacingMs) {
@@ -421,10 +426,11 @@ async function runConcurrentPool(totalCount, concurrency, workerFn) {
 
 /**
  * Uploads a file (or Blob) of ANY size to Cloud Vault.
- * Route priority:
- * 1) Direct Bot API (19 MB chunks, 3 concurrent workers) if client credentials exist
- * 2) Local PC Cloud Bridge (19 MB chunks, 3 concurrent workers) when Bridge is online
- * 3) Production Vercel serverless proxy (/api/telegram-upload -> 3.5 MB chunks, 3 concurrent workers)
+ * Route priority (fastest verified throughput first):
+ * 1) Production Vercel Edge Proxy (/api/telegram-upload -> 4.2 MB chunks, 4 concurrent workers, ~3.5 MB/s via bom1)
+ * 2) Local PC Cloud Bridge (4.2 MB chunks -> forwards via Vercel edge when configured, or direct)
+ * 3) Direct Bot API (19 MB chunks, 4 concurrent workers) if client credentials exist
+ * 4) Relative /api/telegram-upload fallback (localhost Vite proxy)
  */
 export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = null) => {
   const config = getTelegramConfig();
@@ -432,7 +438,7 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
   const hasDirectCreds = Boolean(botToken && chatId);
 
   const fileSize = fileOrBlob.size || 0;
-  const PROXY_CHUNK_SIZE = 3.5 * 1024 * 1024;
+  const PROXY_CHUNK_SIZE = Math.floor(4.2 * 1024 * 1024);
   const DIRECT_CHUNK_SIZE = 19 * 1024 * 1024;
 
   const uploadViaChunkPlan = async (chunkSize, mode) => {
@@ -504,7 +510,7 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
 
     const parts = new Array(totalChunks);
     let aborted = false;
-    await runConcurrentPool(totalChunks, 3, async (i) => {
+    await runConcurrentPool(totalChunks, 4, async (i) => {
       if (aborted) return;
       const start = i * chunkSize;
       const end = Math.min(fileSize, start + chunkSize);
@@ -539,22 +545,33 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
     };
   };
 
-  if (hasDirectCreds) {
-    const directRes = await uploadViaChunkPlan(DIRECT_CHUNK_SIZE, 'direct');
-    if (directRes) return directRes;
+  const canUseVercelEdge = prodUploadEndpointAvailable && isHttpsProductionOrigin();
+
+  if (canUseVercelEdge) {
+    try {
+      const edgeRes = await uploadViaChunkPlan(PROXY_CHUNK_SIZE, 'proxy');
+      if (edgeRes) return edgeRes;
+    } catch { }
   }
 
   if (localBridgeUploadReady) {
     try {
-      const bridgeRes = await uploadViaChunkPlan(DIRECT_CHUNK_SIZE, 'bridge');
+      const bridgeRes = await uploadViaChunkPlan(PROXY_CHUNK_SIZE, 'bridge');
       if (bridgeRes) return bridgeRes;
     } catch {
       localBridgeUploadReady = false;
     }
   }
 
-  const proxyRes = await uploadViaChunkPlan(PROXY_CHUNK_SIZE, 'proxy');
-  if (proxyRes) return proxyRes;
+  if (hasDirectCreds) {
+    const directRes = await uploadViaChunkPlan(DIRECT_CHUNK_SIZE, 'direct');
+    if (directRes) return directRes;
+  }
+
+  if (!canUseVercelEdge) {
+    const proxyRes = await uploadViaChunkPlan(PROXY_CHUNK_SIZE, 'proxy');
+    if (proxyRes) return proxyRes;
+  }
   throw new Error('Cloud storage proxy unavailable.');
 };
 

@@ -1545,7 +1545,7 @@ export function StorageProvider({ children }) {
       for (const v of inFlightBytesMap.values()) inFlight += v;
       return Math.min(totalBatchBytes, syncedBytes + inFlight);
     };
-    const MAX_CONCURRENT_FILE_UPLOADS = 3;
+    const MAX_CONCURRENT_FILE_UPLOADS = 4;
     const workerCount = Math.min(MAX_CONCURRENT_FILE_UPLOADS, recordsToSync.length);
 
     // Coalesce rapid upload finishes into bulk state + IndexedDB + Supabase commits (avoids N full-tree re-renders)
