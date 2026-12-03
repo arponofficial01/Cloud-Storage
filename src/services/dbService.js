@@ -249,7 +249,7 @@ function deleteLS(key, id) {
   try {
     const items = getLS(key).filter(i => i.id !== id);
     lsCacheMap.set(key, items);
-    scheduleLSFlush(key);
+    flushLSKey(key);
   } catch {}
 }
 
@@ -259,7 +259,7 @@ function deleteLSBulk(key, ids = []) {
     const idSet = new Set(ids.map(String));
     const items = getLS(key).filter(i => !idSet.has(String(i.id)));
     lsCacheMap.set(key, items);
-    scheduleLSFlush(key);
+    flushLSKey(key);
   } catch {}
 }
 

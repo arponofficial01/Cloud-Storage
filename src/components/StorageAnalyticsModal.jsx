@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 
 export function StorageAnalyticsModal() {
-  const { isAnalyticsOpen, setIsAnalyticsOpen, storageStats, files, folders, batchDeletePermanently, addToast, requestConfirm } = useStorage();
+  const { isAnalyticsOpen, setIsAnalyticsOpen, storageStats, files, folders, batchDeletePermanently, emptyTrash, addToast, requestConfirm } = useStorage();
   const [activeTab, setActiveTab] = useState('breakdown'); // 'breakdown' | 'optimization'
 
   const categoryConfigs = useMemo(() => [
@@ -81,16 +81,16 @@ export function StorageAnalyticsModal() {
   const formatSize = formatBytes;
 
   const handleEmptyTrash = () => {
-    if (trashFilesList.length === 0) return;
+    const trashedFolderCount = (folders || []).filter(f => f.inTrash).length;
+    if (trashFilesList.length === 0 && trashedFolderCount === 0) return;
+    const totalCount = trashFilesList.length + trashedFolderCount;
     requestConfirm({
       title: 'Empty Trash Permanently',
-      message: `Permanently delete all ${trashFilesList.length} item(s) (${formatSize(trashBytes)}) from Trash? This action cannot be undone.`,
+      message: `Permanently delete all ${totalCount} item(s) (${formatSize(trashBytes)}) from Trash? This action cannot be undone.`,
       confirmText: 'Empty Trash',
       danger: true,
       onConfirm: async () => {
-        const ids = trashFilesList.map(f => f.id);
-        await batchDeletePermanently(ids);
-        addToast(`Permanently deleted ${ids.length} item(s) from Trash.`, 'success');
+        await emptyTrash();
       }
     });
   };

@@ -196,21 +196,25 @@ export async function deleteFilesBulkFromSupabase(ids = []) {
   const valid = (Array.isArray(ids) ? ids : []).filter(Boolean).map(String);
   if (valid.length === 0) return true;
   let allOk = true;
-  const BATCH = 100;
+  const BATCH = 40;
   for (let i = 0; i < valid.length; i += BATCH) {
     const batch = valid.slice(i, i + BATCH);
-    try {
-      const { error } = await withTimeout(
-        supabase.from('vault_files').delete().in('id', batch),
-        8000
-      );
-      if (error) {
+    let batchOk = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { error } = await withTimeout(
+          supabase.from('vault_files').delete().in('id', batch),
+          15000
+        );
+        if (!error) {
+          batchOk = true;
+          break;
+        }
         console.warn('[Supabase] bulkDeleteFiles error:', error.message);
-        allOk = false;
-      }
-    } catch {
-      allOk = false;
+      } catch {}
+      if (attempt === 0) await new Promise(r => setTimeout(r, 600));
     }
+    if (!batchOk) allOk = false;
   }
   return allOk;
 }
@@ -238,23 +242,59 @@ export async function deleteFoldersBulkFromSupabase(ids = []) {
   const valid = (Array.isArray(ids) ? ids : []).filter(Boolean).map(String);
   if (valid.length === 0) return true;
   let allOk = true;
-  const BATCH = 100;
+  const BATCH = 40;
   for (let i = 0; i < valid.length; i += BATCH) {
     const batch = valid.slice(i, i + BATCH);
-    try {
-      const { error } = await withTimeout(
-        supabase.from('vault_folders').delete().in('id', batch),
-        8000
-      );
-      if (error) {
+    let batchOk = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { error } = await withTimeout(
+          supabase.from('vault_folders').delete().in('id', batch),
+          15000
+        );
+        if (!error) {
+          batchOk = true;
+          break;
+        }
         console.warn('[Supabase] bulkDeleteFolders error:', error.message);
-        allOk = false;
-      }
-    } catch {
-      allOk = false;
+      } catch {}
+      if (attempt === 0) await new Promise(r => setTimeout(r, 600));
     }
+    if (!batchOk) allOk = false;
   }
   return allOk;
+}
+
+export async function emptyTrashInSupabase(userId) {
+  if (!userId) return false;
+  try {
+    const [filesRes, foldersRes] = await Promise.all([
+      withTimeout(
+        supabase
+          .from('vault_files')
+          .delete()
+          .eq('user_id', userId)
+          .eq('in_trash', true)
+          .not('id', 'like', 'pcdrv_%'),
+        15000
+      ),
+      withTimeout(
+        supabase
+          .from('vault_folders')
+          .delete()
+          .eq('user_id', userId)
+          .eq('in_trash', true)
+          .not('id', 'like', 'pcdrv_%'),
+        15000
+      )
+    ]);
+    if (filesRes.error) console.warn('[Supabase] emptyTrash files error:', filesRes.error.message);
+    if (foldersRes.error) console.warn('[Supabase] emptyTrash folders error:', foldersRes.error.message);
+    return Boolean(!filesRes.error && !foldersRes.error);
+  } catch (err) {
+    console.warn('[Supabase] emptyTrash error:', err?.message || err);
+    return false;
+  }
 }
 
 // ── O(1) Row Mappers & PC Drive Namespace Isolation ──────────────────────────

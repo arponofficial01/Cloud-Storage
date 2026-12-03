@@ -89,7 +89,7 @@ export function AiCopilotDrawer({ isOpen, onClose }) {
     folders,
     setActiveCategory,
     setIsNewFolderOpen,
-    batchDeletePermanently,
+    emptyTrash,
     setIsAnalyticsOpen,
     setIsDriveModalOpen,
     saveFile,
@@ -259,10 +259,9 @@ export function AiCopilotDrawer({ isOpen, onClose }) {
       setIsNewFolderOpen(true);
       addToast('Opened Folder & Document Creator', 'success');
     } else if (action.type === 'EMPTY_TRASH') {
-      const trashedIds = trashFiles.map(f => f.id);
-      if (trashedIds.length > 0) {
-        await batchDeletePermanently(trashedIds);
-        addToast(`Permanently deleted ${trashedIds.length} trash item(s)`, 'success');
+      const hasTrash = trashFiles.length > 0 || (folders || []).some(fd => fd.inTrash);
+      if (hasTrash) {
+        await emptyTrash();
       } else {
         addToast('Trash is already empty.', 'info');
       }

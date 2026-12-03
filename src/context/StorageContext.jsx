@@ -28,6 +28,7 @@ import {
   deleteFileFromSupabase,
   deleteFilesBulkFromSupabase,
   deleteFoldersBulkFromSupabase,
+  emptyTrashInSupabase,
   deleteActivityLogsFromSupabase,
   fetchFilesFromSupabaseWithStatus,
   fetchFoldersFromSupabaseWithStatus,
@@ -65,10 +66,12 @@ const IDB_SYNCED_BLOB_LIMIT = 256 * 1024;
 const HASH_SKIP_THRESHOLD = 64 * 1024 * 1024;
 
 function collectFolderSubtree(rootFolderIds, allFolders = [], allFiles = []) {
+  const existingFolderIdSet = new Set((allFolders || []).map(fd => String(fd.id)));
   const folderIds = new Set(
     (Array.isArray(rootFolderIds) ? rootFolderIds : [rootFolderIds])
       .filter(Boolean)
       .map(String)
+      .filter(id => existingFolderIdSet.has(id))
   );
   let changed = true;
   while (changed) {
@@ -2266,18 +2269,28 @@ export function StorageProvider({ children }) {
       filesRef.current = filesRef.current.filter(f => !fileIds.has(String(f.id)));
       setFolders(prev => prev.filter(f => !folderIds.has(String(f.id))));
       setFiles(prev => prev.filter(f => !fileIds.has(String(f.id))));
-      await Promise.all([
+      const [, , cloudFoldersOk, cloudFilesOk] = await Promise.all([
         deleteFoldersBulk(folderIdList),
         deleteFilesBulk(fileIdList),
-        deleteFoldersBulkFromSupabase(folderIdList),
-        deleteFilesBulkFromSupabase(fileIdList)
+        folderIdList.length > 0 ? deleteFoldersBulkFromSupabase(folderIdList) : Promise.resolve(true),
+        fileIdList.length > 0 ? deleteFilesBulkFromSupabase(fileIdList) : Promise.resolve(true)
       ]);
+      if (!cloudFoldersOk || !cloudFilesOk) {
+        addToast('Cloud delete failed — please retry.', 'error');
+        return;
+      }
     } else {
       recentlyDeletedIdsRef.current.add(id);
       filesRef.current = filesRef.current.filter(f => f.id !== id);
       setFiles(prev => prev.filter(f => f.id !== id));
-      await dbDeleteFile(id);
-      await deleteFileFromSupabase(id);
+      const [, cloudOk] = await Promise.all([
+        dbDeleteFile(id),
+        deleteFileFromSupabase(id)
+      ]);
+      if (!cloudOk) {
+        addToast('Cloud delete failed — please retry.', 'error');
+        return;
+      }
     }
     addToast('Item permanently deleted', 'info');
   };
@@ -2390,12 +2403,80 @@ export function StorageProvider({ children }) {
   const batchMoveToTrash = (targetIds = null) => batchSetTrashState(targetIds, true);
   const batchRestoreFromTrash = (targetIds = null) => batchSetTrashState(targetIds, false);
 
+  const emptyTrash = async () => {
+    const trashedFolders = (foldersRef.current || []).filter(f => f.inTrash);
+    const trashedFiles = (filesRef.current || []).filter(f => f.inTrash);
+    if (trashedFolders.length === 0 && trashedFiles.length === 0) return;
+
+    const { folderIds, fileIds } = collectFolderSubtree(
+      trashedFolders.map(f => f.id),
+      foldersRef.current,
+      filesRef.current
+    );
+    const allFileIds = new Set([...fileIds, ...trashedFiles.map(f => String(f.id))]);
+    const folderIdList = Array.from(folderIds);
+    const fileIdList = Array.from(allFileIds);
+
+    const nonTrashedSubFolders = (foldersRef.current || [])
+      .filter(fd => folderIds.has(String(fd.id)) && !fd.inTrash)
+      .map(fd => fd.id);
+    const nonTrashedSubFiles = (filesRef.current || [])
+      .filter(f => allFileIds.has(String(f.id)) && !f.inTrash)
+      .map(f => f.id);
+
+    folderIdList.forEach(id => recentlyDeletedIdsRef.current.add(id));
+    fileIdList.forEach(id => recentlyDeletedIdsRef.current.add(id));
+
+    foldersRef.current = foldersRef.current.filter(f => !folderIds.has(String(f.id)));
+    filesRef.current = filesRef.current.filter(f => !allFileIds.has(String(f.id)));
+    setFolders(prev => prev.filter(f => !folderIds.has(String(f.id))));
+    setFiles(prev => prev.filter(f => !allFileIds.has(String(f.id))));
+    clearSelection();
+
+    if (currentFolderId && folderIds.has(String(currentFolderId))) {
+      setCurrentFolderId(null);
+      setFolderPath([{ id: null, name: 'My Vault' }]);
+    }
+
+    const [, , cloudTrashOk, extraFoldersOk, extraFilesOk] = await Promise.all([
+      deleteFoldersBulk(folderIdList),
+      deleteFilesBulk(fileIdList),
+      user?.id ? emptyTrashInSupabase(user.id) : Promise.resolve(true),
+      nonTrashedSubFolders.length > 0 ? deleteFoldersBulkFromSupabase(nonTrashedSubFolders) : Promise.resolve(true),
+      nonTrashedSubFiles.length > 0 ? deleteFilesBulkFromSupabase(nonTrashedSubFiles) : Promise.resolve(true)
+    ]);
+
+    if (!cloudTrashOk || !extraFoldersOk || !extraFilesOk) {
+      addToast('Could not permanently empty all Trash items in cloud — please retry.', 'error');
+      reloadVault();
+      return;
+    }
+
+    addToast(`Permanently deleted ${folderIdList.length + fileIdList.length} item(s) from Trash`, 'success');
+  };
+
   const batchDeletePermanently = async (targetIds = null) => {
     const selected = Array.isArray(targetIds) && targetIds.length > 0 ? targetIds : [...selectedItems];
     if (selected.length === 0) return;
+
+    const allTrashedFolders = (foldersRef.current || []).filter(f => f.inTrash);
+    const allTrashedFiles = (filesRef.current || []).filter(f => f.inTrash);
+
     const { folderIds, fileIds } = collectFolderSubtree(selected, foldersRef.current, filesRef.current);
     const directFileIds = new Set(selected.filter(id => filesRef.current.some(f => f.id === id)).map(String));
     const allFileIds = new Set([...fileIds, ...directFileIds]);
+
+    const coversAllTrash =
+      (allTrashedFolders.length > 0 || allTrashedFiles.length > 0) &&
+      allTrashedFolders.every(f => folderIds.has(String(f.id))) &&
+      allTrashedFiles.every(f => allFileIds.has(String(f.id))) &&
+      Array.from(folderIds).every(id => foldersRef.current.find(f => String(f.id) === id)?.inTrash) &&
+      Array.from(allFileIds).every(id => filesRef.current.find(f => String(f.id) === id)?.inTrash);
+
+    if (coversAllTrash) {
+      await emptyTrash();
+      return;
+    }
 
     folderIds.forEach(id => recentlyDeletedIdsRef.current.add(id));
     allFileIds.forEach(id => recentlyDeletedIdsRef.current.add(id));
@@ -2409,12 +2490,17 @@ export function StorageProvider({ children }) {
     const folderIdList = Array.from(folderIds);
     const fileIdList = Array.from(allFileIds);
 
-    await Promise.all([
+    const [, , cloudFoldersOk, cloudFilesOk] = await Promise.all([
       deleteFoldersBulk(folderIdList),
       deleteFilesBulk(fileIdList),
-      deleteFoldersBulkFromSupabase(folderIdList),
-      deleteFilesBulkFromSupabase(fileIdList)
+      folderIdList.length > 0 ? deleteFoldersBulkFromSupabase(folderIdList) : Promise.resolve(true),
+      fileIdList.length > 0 ? deleteFilesBulkFromSupabase(fileIdList) : Promise.resolve(true)
     ]);
+
+    if (!cloudFoldersOk || !cloudFilesOk) {
+      addToast('Could not permanently delete all items in cloud — please retry.', 'error');
+      return;
+    }
 
     addToast(`Permanently deleted ${selected.length} item(s)`, 'info');
   };
@@ -2986,6 +3072,7 @@ export function StorageProvider({ children }) {
       batchMoveToTrash,
       batchRestoreFromTrash,
       batchDeletePermanently,
+      emptyTrash,
       zipSelectedFiles,
       unzipFile,
       moveItemsToFolder,

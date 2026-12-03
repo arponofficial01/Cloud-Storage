@@ -29,7 +29,9 @@ export function Breadcrumbs() {
     displayedFiles,
     selectedItems,
     selectAllDisplayedItems,
-    batchDeletePermanently,
+    emptyTrash,
+    files,
+    folders,
     setIsNewFolderOpen,
     requestConfirm,
     sortBy,
@@ -120,15 +122,17 @@ export function Breadcrumbs() {
   const isInsideSubfolder = Boolean(currentFolderId);
 
   const handleEmptyTrash = () => {
-    const allTrashIds = [...displayedFolders, ...displayedFiles].map(i => i.id);
-    if (allTrashIds.length === 0) return;
+    const trashedCount =
+      (folders || []).filter(fd => fd.inTrash).length +
+      (files || []).filter(f => f.inTrash).length;
+    if (trashedCount === 0) return;
     requestConfirm({
       title: 'Empty Trash Permanently',
-      message: `Are you sure you want to permanently delete all ${allTrashIds.length} item(s) in Trash? This action cannot be undone.`,
+      message: `Are you sure you want to permanently delete all ${trashedCount} item(s) in Trash (including nested contents)? This action cannot be undone.`,
       confirmText: 'Empty Trash',
       danger: true,
       onConfirm: async () => {
-        await batchDeletePermanently(allTrashIds);
+        await emptyTrash();
       }
     });
   };
