@@ -67,7 +67,7 @@ export function WindowsDriveModal() {
       const { data } = await supabase.auth.getSession();
       accessToken = data?.session?.access_token || null;
       refreshToken = data?.session?.refresh_token || null;
-    } catch {}
+    } catch { }
     return {
       apiOrigin: typeof window !== 'undefined' ? window.location.origin : '',
       supabaseUrl: SUPABASE_URL,
@@ -194,7 +194,7 @@ export function WindowsDriveModal() {
       await disconnectWindowsFolder();
       try {
         await fetch(`${BRIDGE_API}/api/cleanup`, { method: 'POST' });
-      } catch {}
+      } catch { }
     } finally {
       setCleaningDrives(false);
     }
@@ -313,7 +313,7 @@ export function WindowsDriveModal() {
       `        "$env:LOCALAPPDATA\\Programs\\nodejs\\node.exe"`,
       `    )`,
       `    foreach ($c in $cands) { if (Test-Path $c) { return $c } }`,
-      `    $wgPkg = Get-ChildItem "$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\Rclone.Rclone*" -Filter "rclone.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName`,
+      `    $wgPkg = Get-ChildItem "$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\OpenJS.NodeJS*" -Filter "node.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName`,
       `    if ($wgPkg -and (Test-Path $wgPkg)) { return $wgPkg }`,
       `    return $null`,
       `}`,
@@ -331,7 +331,7 @@ export function WindowsDriveModal() {
       `    }`,
       `}`,
       ``,
-      `# Install or update standalone virtual-cloud-bridge.cjs (v7.0) from StorageBank web app`,
+      `# Install or update standalone virtual-cloud-bridge.cjs (v8.1 SSD-Tier) from StorageBank web app`,
       `$installedBridge = Join-Path $appDir "virtual-cloud-bridge.cjs"`,
       `$binDir = Join-Path $env:LOCALAPPDATA "StorageBank\\bin"`,
       `if (!(Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }`,
@@ -340,10 +340,10 @@ export function WindowsDriveModal() {
       `if (Test-Path $localBridge) {`,
       `    Copy-Item -Path $localBridge -Destination $installedBridge -Force`,
       `} elseif ($AppOrigin) {`,
-      `    Write-Host "Downloading StorageBank Cloud Bridge v7.0 engine..." -ForegroundColor Cyan`,
+      `    Write-Host "Downloading StorageBank Cloud Bridge v8.1 (SSD-Tier Adaptive NTFS + Cloud Packing)..." -ForegroundColor Cyan`,
       `    try {`,
       `        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12`,
-      `        Invoke-WebRequest -Uri "$AppOrigin/storagebank-bridge.cjs" -OutFile $installedBridge -UseBasicParsing -TimeoutSec 30`,
+      `        Invoke-WebRequest -Uri "$AppOrigin/storagebank-bridge.cjs?v=8.1" -OutFile $installedBridge -UseBasicParsing -TimeoutSec 30`,
       `    } catch {`,
       `        Write-Host "Could not download bridge from $AppOrigin/storagebank-bridge.cjs : $($_.Exception.Message)" -ForegroundColor Red`,
       `    }`,
@@ -391,7 +391,7 @@ export function WindowsDriveModal() {
       `        "$env:ProgramData\\chocolatey\\bin\\rclone.exe"`,
       `    )`,
       `    foreach ($c in $cands) { if (Test-Path $c) { return $c } }`,
-      `    $wgPkg = Get-ChildItem "$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\Rclone.Rclone*" -Filter "rclone.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName`,
+      `    $wgPkg = Get-ChildItem "$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\OpenJS.NodeJS*" -Filter "node.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName`,
       `    if ($wgPkg -and (Test-Path $wgPkg)) { return $wgPkg }`,
       `    return $null`,
       `}`,
@@ -817,8 +817,8 @@ export function WindowsDriveModal() {
                   {mountingLive
                     ? `Mounting ${selectedLetter} in This PC...`
                     : isSwitchingPcLetter
-                    ? `Switch PC Drive to "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})"`
-                    : `Mount "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})" in This PC`}
+                      ? `Switch PC Drive to "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})"`
+                      : `Mount "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})" in This PC`}
                 </span>
               </button>
 
@@ -877,16 +877,28 @@ export function WindowsDriveModal() {
                     SSD-Tier Cache Acceleration (v{bridgeStatus.ssdTier.version || '8.0'})
                   </span>
                 </div>
-                <span style={{
-                  fontSize: '0.66rem',
-                  fontWeight: 600,
-                  padding: '2px 7px',
-                  borderRadius: '4px',
-                  background: 'rgba(16, 185, 129, 0.12)',
-                  color: 'var(--accent-emerald)'
-                }}>
-                  WinFsp NTFS &bull; Adaptive {bridgeStatus.ssdTier.adaptiveChunking || '256K-16M'} &bull; Cloud Packing
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  <span style={{
+                    fontSize: '0.66rem',
+                    fontWeight: 600,
+                    padding: '2px 7px',
+                    borderRadius: '4px',
+                    background: 'rgba(16, 185, 129, 0.12)',
+                    color: 'var(--accent-emerald)'
+                  }}>
+                    WinFsp NTFS &bull; Adaptive {bridgeStatus.ssdTier.adaptiveChunking || '256K-16M'} &bull; Cloud Packing
+                  </span>
+                  {bridgeStatus.ssdTier.version !== '8.1' && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={handleGenerateBat}
+                      style={{ padding: '2px 8px', fontSize: '0.66rem', borderRadius: '4px' }}
+                    >
+                      Update to v8.1 (.BAT)
+                    </button>
+                  )}
+                </div>
               </div>
 
               {bridgeStatus.syncQueue && (
@@ -992,6 +1004,65 @@ export function WindowsDriveModal() {
                   {clearingSsdCache ? 'Clearing...' : 'Clear Cache'}
                 </button>
               </div>
+            </div>
+          )}
+
+          {bridgeOnline && !bridgeStatus?.ssdTier && (
+            <div style={{
+              background: 'rgba(99, 102, 241, 0.08)',
+              border: '1px solid rgba(99, 102, 241, 0.28)',
+              borderRadius: '8px',
+              padding: '11px 12px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              flexWrap: 'wrap'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 240px' }}>
+                <HardDrive size={15} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                <div>
+                  <div style={{ fontSize: '0.76rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                    Upgrade Available: SSD-Tier Engine v8.1
+                  </div>
+                  <div style={{ fontSize: '0.69rem', color: 'var(--text-secondary)' }}>
+                    Unlocks Adaptive 256K–16M streaming, PC Cloud Packing, live Sync Queue, and configurable NVMe/SSD Cache.
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={handleGenerateBat}
+                style={{ padding: '6px 11px', fontSize: '0.72rem', borderRadius: '6px', gap: '5px', flexShrink: 0 }}
+              >
+                <Download size={13} />
+                <span>Download v8.1 Updater (.BAT)</span>
+              </button>
+            </div>
+          )}
+
+          {!bridgeOnline && (
+            <div style={{
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: '8px',
+              padding: '10px 12px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+              flexWrap: 'wrap'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                <HardDrive size={14} color="var(--accent-primary)" />
+                <span style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                  SSD-Tier Engine (v8.1) Included
+                </span>
+              </div>
+              <span style={{ fontSize: '0.68rem', color: 'var(--text-secondary)' }}>
+                WinFsp Native NTFS &bull; Adaptive 256K–16M &bull; Cloud Packing &bull; Configurable 2–50 GB SSD Cache
+              </span>
             </div>
           )}
 

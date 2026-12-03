@@ -1,9 +1,9 @@
-// StorageBank Native Windows Cloud Drive Engine (v7.5 — Isolated Per-PC NTFS Cloud Drive, 50/50 Split Quota)
+// StorageBank Native Windows Cloud Drive Engine (v8.1 — SSD-Tier Adaptive NTFS + Cloud Packing)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true kernel NTFS drive (Z:) under "This PC > Devices and drives" via WinFsp + Rclone VFS
 // - Auto-prunes removed/inactive ghost Explorer drives locally & across devices via Supabase
-// - Native kernel byte-range ReadFile/WriteFile streaming, instant VFS forget/refresh, 2 GB persistent SSD cache
-// - Multi-photo & bidirectional sync engine: deadlock-free drain guards, Priority-FIFO queue, fetch/FormData uploads & paginated reconcile
+// - Adaptive 256K-16M VFS streaming (zero CPU spin), 4 MiB aligned chunks, persistent L1 RAM + L2 SSD cache
+// - Automatic Cloud Packing for small PC Drive files (<=2.1 MB) + multi-channel round-robin sharding
 
 const http = require('http');
 const https = require('https');
@@ -45,6 +45,35 @@ const PORT = 8080;
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || process.env.VITE_TELEGRAM_BOT_TOKEN || '';
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID || process.env.VITE_TELEGRAM_CHAT_ID || '';
 
+function resolveBridgeChatPool() {
+  const rawList = [
+    process.env.TELEGRAM_CHAT_IDS || '',
+    process.env.VITE_TELEGRAM_CHAT_IDS || '',
+    process.env.TELEGRAM_CHAT_ID || '',
+    process.env.VITE_TELEGRAM_CHAT_ID || ''
+  ].join(',');
+  const seen = new Set();
+  const chats = [];
+  for (const token of rawList.split(/[\s,;]+/)) {
+    const cleaned = token.trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    chats.push(cleaned);
+  }
+  return chats;
+}
+
+function estimateBridgeMaxPerMinute(chatPool) {
+  if (!chatPool || chatPool.length === 0) return 18;
+  let total = 0;
+  for (const cid of chatPool) {
+    total += /^\d+$/.test(cid) ? 55 : 18;
+  }
+  return Math.max(18, total);
+}
+
+const BRIDGE_CHAT_POOL = resolveBridgeChatPool();
+
 const STORAGEBANK_DATA_DIR = path.join(process.env.APPDATA || os.tmpdir(), 'StorageBank');
 const VAULT_CACHE_FILE = path.join(STORAGEBANK_DATA_DIR, 'vault-cache.json');
 const BRIDGE_CONFIG_FILE = path.join(STORAGEBANK_DATA_DIR, 'bridge-config.json');
@@ -83,7 +112,9 @@ let bridgeConfig = {
   userId: null,
   userEmail: null,
   accessToken: null,
-  refreshToken: null
+  refreshToken: null,
+  ssdCacheMaxGb: 10,
+  ssdCacheDir: ''
 };
 
 function loadBridgeConfig() {
@@ -106,7 +137,7 @@ function saveBridgeConfig(patch = {}) {
   try {
     let changed = false;
     for (const [k, v] of Object.entries(patch)) {
-      if (v !== undefined && v !== null && v !== '' && bridgeConfig[k] !== v) {
+      if (v !== undefined && v !== null && (v !== '' || k === 'ssdCacheDir') && bridgeConfig[k] !== v) {
         bridgeConfig[k] = v;
         changed = true;
       }
@@ -148,10 +179,12 @@ let vaultState = {
 
 // RAM LRU cache + transient write-back spool for NVMe-speed Explorer transfers (auto-cleaned after cloud sync)
 const memoryBlobCache = new Map();
-const MAX_CACHE_BYTES = 512 * 1024 * 1024;
+const MAX_CACHE_BYTES = os.totalmem() >= 8 * 1024 * 1024 * 1024
+  ? 1024 * 1024 * 1024
+  : 512 * 1024 * 1024;
 const RAM_STAGE_LIMIT = 48 * 1024 * 1024;
-const MAX_FILE_SPOOL_BYTES = 1536 * 1024 * 1024; // 1.5 GB fast local write-back cap
-const MAX_TOTAL_SPOOL_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB total active spool cap
+const MAX_FILE_SPOOL_BYTES = 4 * 1024 * 1024 * 1024; // 4 GB fast local write-back spool cap
+const MAX_TOTAL_SPOOL_BYTES = 6 * 1024 * 1024 * 1024; // 6 GB total active spool cap
 const SPOOL_DIR = path.join(os.tmpdir(), 'StorageBank-Spool');
 const activeSpoolFiles = new Map(); // fileId -> { spoolPath, size, ready }
 let activeSpoolBytes = 0;
@@ -178,20 +211,105 @@ function releaseSpoolFile(fileId) {
   }
 }
 
-// Bounded persistent SSD read-through LRU cache (2 GB cap in %LOCALAPPDATA%\StorageBank\ReadCache)
+// Bounded persistent SSD read-through LRU cache (scales dynamically with SSD-Tier cache setting)
 const LOCAL_APPDATA_DIR = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-const READ_CACHE_DIR = path.join(LOCAL_APPDATA_DIR, 'StorageBank', 'ReadCache');
-const MAX_READ_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 const diskReadCacheMap = new Map(); // normalizedKey -> { filePath, size, atime }
 const inFlightReadCacheWrites = new Set();
 let diskReadCacheBytes = 0;
 
+function getEffectiveSsdCacheMaxGb() {
+  const num = Number(bridgeConfig.ssdCacheMaxGb);
+  if (!Number.isFinite(num) || num <= 0) return 10;
+  return Math.min(100, Math.max(2, Math.round(num)));
+}
+
+function getEffectiveCacheBaseDir() {
+  const custom = typeof bridgeConfig.ssdCacheDir === 'string' ? bridgeConfig.ssdCacheDir.trim() : '';
+  return custom || path.join(LOCAL_APPDATA_DIR, 'StorageBank');
+}
+
+function getEffectiveReadCacheDir() {
+  return path.join(getEffectiveCacheBaseDir(), 'ReadCache');
+}
+
+function getEffectiveVfsCacheDir(cleanLetter) {
+  return path.join(getEffectiveCacheBaseDir(), `VfsCache-${cleanLetter}`);
+}
+
+function getMaxReadCacheBytes() {
+  const gb = Math.min(8, Math.max(2, Math.floor(getEffectiveSsdCacheMaxGb() * 0.35)));
+  return gb * 1024 * 1024 * 1024;
+}
+
+let cachedVfsCacheBytes = 0;
+let lastVfsCacheScanAt = 0;
+let vfsCacheScanInFlight = false;
+
+async function sumDirectoryBytesBounded(rootDir, maxDepth = 5) {
+  let total = 0;
+  const walk = async (dir, depth) => {
+    if (depth > maxDepth) return;
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        await walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        try {
+          const st = await fs.promises.stat(full);
+          total += st.size || 0;
+        } catch { }
+      }
+    }
+  };
+  await walk(rootDir, 0);
+  return total;
+}
+
+function refreshVfsCacheUsedBytesAsync() {
+  const now = Date.now();
+  if (vfsCacheScanInFlight || now - lastVfsCacheScanAt < 10000) return;
+  vfsCacheScanInFlight = true;
+  lastVfsCacheScanAt = now;
+  const cleanLetter = (vaultState.driveLetter || 'Z:').replace(':', '').trim().toUpperCase() || 'Z';
+  const vfsDir = getEffectiveVfsCacheDir(cleanLetter);
+  sumDirectoryBytesBounded(vfsDir, 5)
+    .then((bytes) => { cachedVfsCacheBytes = bytes; })
+    .catch(() => { })
+    .finally(() => { vfsCacheScanInFlight = false; });
+}
+
+function buildSsdTierStatus() {
+  return {
+    version: '8.1',
+    cacheMaxGb: getEffectiveSsdCacheMaxGb(),
+    cacheDir: getEffectiveCacheBaseDir(),
+    customCacheDir: typeof bridgeConfig.ssdCacheDir === 'string' ? bridgeConfig.ssdCacheDir : '',
+    vfsCacheUsedBytes: cachedVfsCacheBytes,
+    readCacheUsedBytes: diskReadCacheBytes,
+    readCacheMaxBytes: getMaxReadCacheBytes(),
+    ramCacheUsedBytes: currentCacheBytes,
+    ramCacheMaxBytes: MAX_CACHE_BYTES,
+    chunkSizeBytes: getUploadChunkSizeBytes(),
+    readStreams: 1,
+    readAheadMb: 1,
+    adaptiveChunking: '256K-16M',
+    maxConcurrentDownloads: MAX_CONCURRENT_TG_DOWNLOADS
+  };
+}
+
 function hydratePersistentReadCache() {
   try {
-    if (!fs.existsSync(READ_CACHE_DIR)) return;
+    const readDir = getEffectiveReadCacheDir();
+    if (!fs.existsSync(readDir)) return;
     const entries = [];
-    for (const entry of fs.readdirSync(READ_CACHE_DIR)) {
-      const fullPath = path.join(READ_CACHE_DIR, entry);
+    for (const entry of fs.readdirSync(readDir)) {
+      const fullPath = path.join(readDir, entry);
       if (entry.endsWith('.tmp')) {
         try { fs.unlinkSync(fullPath); } catch { }
         continue;
@@ -211,7 +329,8 @@ function hydratePersistentReadCache() {
       diskReadCacheMap.set(item.key, { filePath: item.filePath, size: item.size, atime: item.atime });
       diskReadCacheBytes += item.size;
     }
-    while (diskReadCacheBytes > MAX_READ_CACHE_BYTES && diskReadCacheMap.size > 0) {
+    const maxBytes = getMaxReadCacheBytes();
+    while (diskReadCacheBytes > maxBytes && diskReadCacheMap.size > 0) {
       const oldestKey = diskReadCacheMap.keys().next().value;
       deleteReadCacheKey(oldestKey);
     }
@@ -223,10 +342,11 @@ function clearAllReadCache() {
   diskReadCacheMap.clear();
   diskReadCacheBytes = 0;
   try {
-    if (!fs.existsSync(READ_CACHE_DIR)) return;
-    for (const entry of fs.readdirSync(READ_CACHE_DIR)) {
+    const readDir = getEffectiveReadCacheDir();
+    if (!fs.existsSync(readDir)) return;
+    for (const entry of fs.readdirSync(readDir)) {
       if (entry.endsWith('.bin') || entry.endsWith('.tmp')) {
-        try { fs.unlinkSync(path.join(READ_CACHE_DIR, entry)); } catch { }
+        try { fs.unlinkSync(path.join(readDir, entry)); } catch { }
       }
     }
   } catch { }
@@ -253,7 +373,7 @@ function getReadCacheEntry(key) {
   let entry = mapKey ? diskReadCacheMap.get(mapKey) : null;
 
   if (!entry) {
-    const directPath = path.join(READ_CACHE_DIR, `${safeHash}.bin`);
+    const directPath = path.join(getEffectiveReadCacheDir(), `${safeHash}.bin`);
     try {
       const st = fs.statSync(directPath);
       if (st.isFile() && st.size > 0) {
@@ -288,17 +408,19 @@ async function writeReadCacheAsync(key, buf) {
   if (inFlightReadCacheWrites.has(k)) return;
   inFlightReadCacheWrites.add(k);
   try {
-    await fs.promises.mkdir(READ_CACHE_DIR, { recursive: true });
+    const readDir = getEffectiveReadCacheDir();
+    const maxBytes = getMaxReadCacheBytes();
+    await fs.promises.mkdir(readDir, { recursive: true });
     const safeName = crypto.createHash('sha1').update(k).digest('hex');
     const hashKey = `hash:${safeName}`;
     deleteReadCacheKey(k);
     deleteReadCacheKey(hashKey);
-    while (diskReadCacheBytes + buf.length > MAX_READ_CACHE_BYTES && diskReadCacheMap.size > 0) {
+    while (diskReadCacheBytes + buf.length > maxBytes && diskReadCacheMap.size > 0) {
       const oldestKey = diskReadCacheMap.keys().next().value;
       deleteReadCacheKey(oldestKey);
     }
-    const finalPath = path.join(READ_CACHE_DIR, `${safeName}.bin`);
-    const tmpPath = path.join(READ_CACHE_DIR, `${safeName}.${Date.now()}.tmp`);
+    const finalPath = path.join(readDir, `${safeName}.bin`);
+    const tmpPath = path.join(readDir, `${safeName}.${Date.now()}.tmp`);
     await fs.promises.writeFile(tmpPath, buf);
     await fs.promises.rename(tmpPath, finalPath);
     diskReadCacheMap.set(hashKey, { filePath: finalPath, size: buf.length, atime: Date.now() });
@@ -317,7 +439,11 @@ let persistStateTimer = null;
 
 function wipeAllPersistentVfsCaches() {
   try {
-    const dirs = [os.tmpdir(), path.join(LOCAL_APPDATA_DIR, 'StorageBank')];
+    const dirs = Array.from(new Set([
+      os.tmpdir(),
+      path.join(LOCAL_APPDATA_DIR, 'StorageBank'),
+      getEffectiveCacheBaseDir()
+    ]));
     for (const root of dirs) {
       if (!fs.existsSync(root)) continue;
       for (const entry of fs.readdirSync(root)) {
@@ -785,52 +911,96 @@ async function runConcurrentPool(totalCount, concurrency, workerFn) {
 }
 
 function hasDirectTelegramCreds() {
-  return Boolean(BOT_TOKEN && CHAT_ID);
+  return Boolean(BOT_TOKEN && BRIDGE_CHAT_POOL.length > 0);
 }
 
 function getUploadChunkSizeBytes() {
-  if (hasRemoteHttpsProxyOrigin()) return Math.floor(4.2 * 1024 * 1024);
-  return hasDirectTelegramCreds() ? 19 * 1024 * 1024 : Math.floor(4.2 * 1024 * 1024);
+  // Exact 4 MiB alignment with rclone --vfs-read-chunk-size 4M & safely under Vercel 4.5 MB limit
+  return 4 * 1024 * 1024;
 }
 
 function canUploadToCloud() {
   return hasDirectTelegramCreds() || Boolean(getEffectiveAppOrigin());
 }
 
+const bridgeChannelCooldownUntil = new Map();
+let bridgeShardCursor = 0;
+
 async function uploadSingleChunkToTelegramOnce(filename, buffer, caption = '') {
   const safeName = filename || 'vault_file.bin';
-  const form = new FormData();
-  form.append('chat_id', CHAT_ID);
-  form.append('caption', caption || `StorageBank Cloud Drive: ${safeName}`);
-  form.append('document', new Blob([buffer], { type: 'application/octet-stream' }), safeName);
-
-  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`, {
-    method: 'POST',
-    body: form,
-    signal: AbortSignal.timeout(60000)
-  });
-
-  const text = await res.text();
-  let json = null;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    throw new Error(`Invalid Telegram upload response HTTP ${res.status}`);
+  const pool = BRIDGE_CHAT_POOL.length > 0 ? BRIDGE_CHAT_POOL : [CHAT_ID].filter(Boolean);
+  if (!BOT_TOKEN || pool.length === 0) {
+    throw new Error('Telegram storage credentials missing');
   }
 
-  if (!json?.ok || res.status === 429) {
-    const err = new Error(json?.description || `HTTP ${res.status} Upload error`);
-    err.statusCode = res.status;
-    err.retryAfter = json?.parameters?.retry_after || 0;
+  const startIdx = bridgeShardCursor % pool.length;
+  bridgeShardCursor = (bridgeShardCursor + 1) % 1000000;
+  const now = Date.now();
+  const orderedChats = [];
+  for (let i = 0; i < pool.length; i++) {
+    orderedChats.push(pool[(startIdx + i) % pool.length]);
+  }
+  const readyChats = orderedChats.filter(cid => now >= (bridgeChannelCooldownUntil.get(cid) || 0));
+  if (readyChats.length === 0) {
+    let shortestWaitSec = 5;
+    for (const cid of orderedChats) {
+      const remSec = Math.max(1, Math.ceil(((bridgeChannelCooldownUntil.get(cid) || now) - now) / 1000));
+      if (cid === orderedChats[0] || remSec < shortestWaitSec) shortestWaitSec = remSec;
+    }
+    const err = new Error(`All ${pool.length} channel(s) cooling down; retry after ${shortestWaitSec}s`);
+    err.statusCode = 429;
+    err.retryAfter = shortestWaitSec;
     throw err;
   }
 
-  const msg = json.result;
-  const doc = msg.document || msg.video || msg.audio || (msg.photo && msg.photo[msg.photo.length - 1]);
-  return {
-    fileId: doc ? doc.file_id : null,
-    messageId: msg.message_id
-  };
+  let lastErr = null;
+  for (const chatId of readyChats) {
+    const form = new FormData();
+    form.append('chat_id', chatId);
+    form.append('caption', caption || `StorageBank Cloud Drive: ${safeName}`);
+    form.append('document', new Blob([buffer], { type: 'application/octet-stream' }), safeName);
+
+    const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(60000)
+    });
+
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      lastErr = new Error(`Invalid Telegram upload response HTTP ${res.status}`);
+      continue;
+    }
+
+    if (res.status === 429) {
+      const waitSec = Math.max(1, Number(json?.parameters?.retry_after) || 5);
+      bridgeChannelCooldownUntil.set(chatId, Date.now() + (waitSec + 1) * 1000);
+      const err = new Error(json?.description || `HTTP 429 Upload rate limit`);
+      err.statusCode = 429;
+      err.retryAfter = waitSec;
+      lastErr = err;
+      continue;
+    }
+
+    if (!json?.ok) {
+      const err = new Error(json?.description || `HTTP ${res.status} Upload error`);
+      err.statusCode = res.status;
+      lastErr = err;
+      if (pool.length > 1) continue;
+      throw err;
+    }
+
+    const msg = json.result;
+    const doc = msg.document || msg.video || msg.audio || (msg.photo && msg.photo[msg.photo.length - 1]);
+    return {
+      fileId: doc ? doc.file_id : null,
+      messageId: msg.message_id
+    };
+  }
+  throw lastErr || new Error('Upload failed across available channels');
 }
 
 async function uploadSingleChunkViaAppProxy(filename, buffer, caption = '') {
@@ -856,6 +1026,9 @@ async function uploadSingleChunkViaAppProxy(filename, buffer, caption = '') {
         signal: AbortSignal.timeout(45000)
       });
       const json = await res.json().catch(() => ({}));
+      if (Number.isFinite(json?.maxPerMinute) && json.maxPerMinute >= 18) {
+        bridgeMaxSendsPerWindow = Math.max(18, Math.round(json.maxPerMinute));
+      }
       if (res.ok && json?.ok && json?.fileId) {
         return { fileId: json.fileId, messageId: json.messageId };
       }
@@ -880,31 +1053,53 @@ async function uploadSingleChunkViaAppProxy(filename, buffer, caption = '') {
   throw new Error('Cloud proxy upload failed after retries');
 }
 
+const TG_BRIDGE_WINDOW_MS = 62000;
+const tgBridgeSendTimestamps = [];
+let bridgeMaxSendsPerWindow = estimateBridgeMaxPerMinute(BRIDGE_CHAT_POOL);
 let tgBridgeRateLimitUntil = 0;
-let tgBridgeAdaptiveSpacingMs = 200;
+let tgBridgeAdaptiveSpacingMs = 150;
 let tgBridgeLastDispatchAt = 0;
 let tgBridgeGateChain = Promise.resolve();
 
 function recordBridgeTelegramRateLimit(retryAfterSec) {
   const sec = Math.min(120, Math.max(2, Number(retryAfterSec) || 5));
   tgBridgeRateLimitUntil = Math.max(tgBridgeRateLimitUntil, Date.now() + (sec + 1) * 1000);
-  tgBridgeAdaptiveSpacingMs = Math.max(tgBridgeAdaptiveSpacingMs, 3100);
+  tgBridgeAdaptiveSpacingMs = Math.max(tgBridgeAdaptiveSpacingMs, BRIDGE_CHAT_POOL.length > 1 ? 1200 : 3100);
 }
 
 function waitForBridgeTelegramUploadSlot() {
   const run = async () => {
-    while (Date.now() < tgBridgeRateLimitUntil) {
-      const remaining = tgBridgeRateLimitUntil - Date.now();
-      await new Promise(r => setTimeout(r, Math.min(1000, Math.max(50, remaining))));
+    while (true) {
+      const now = Date.now();
+      while (tgBridgeSendTimestamps.length > 0 && now - tgBridgeSendTimestamps[0] >= TG_BRIDGE_WINDOW_MS) {
+        tgBridgeSendTimestamps.shift();
+      }
+      const windowWaitUntil =
+        tgBridgeSendTimestamps.length >= bridgeMaxSendsPerWindow
+          ? tgBridgeSendTimestamps[0] + TG_BRIDGE_WINDOW_MS
+          : 0;
+      const waitUntil = Math.max(tgBridgeRateLimitUntil, windowWaitUntil);
+      if (waitUntil > now) {
+        const remaining = waitUntil - now;
+        await new Promise(r => setTimeout(r, Math.min(1000, Math.max(60, remaining))));
+        continue;
+      }
+      break;
     }
+    const baseSpacing = bridgeMaxSendsPerWindow >= 60 ? 80 : 150;
     if (tgBridgeLastDispatchAt > 0 && Date.now() - tgBridgeLastDispatchAt > 90000) {
-      tgBridgeAdaptiveSpacingMs = 200;
+      tgBridgeAdaptiveSpacingMs = baseSpacing;
     }
     const elapsed = Date.now() - tgBridgeLastDispatchAt;
     if (tgBridgeLastDispatchAt > 0 && elapsed < tgBridgeAdaptiveSpacingMs) {
       await new Promise(r => setTimeout(r, tgBridgeAdaptiveSpacingMs - elapsed));
     }
-    tgBridgeLastDispatchAt = Date.now();
+    const dispatchedAt = Date.now();
+    while (tgBridgeSendTimestamps.length > 0 && dispatchedAt - tgBridgeSendTimestamps[0] >= TG_BRIDGE_WINDOW_MS) {
+      tgBridgeSendTimestamps.shift();
+    }
+    tgBridgeSendTimestamps.push(dispatchedAt);
+    tgBridgeLastDispatchAt = dispatchedAt;
   };
   const next = tgBridgeGateChain.then(run, run);
   tgBridgeGateChain = next.catch(() => { });
@@ -967,6 +1162,153 @@ function pumpTelegramUploadQueue() {
 function enqueueTelegramUpload(taskFn) {
   telegramUploadQueue.push(taskFn);
   pumpTelegramUploadQueue();
+}
+
+function applyUploadedCloudMetaForFile(fileId, tgInfo) {
+  if (!fileId || !tgInfo || !tgInfo.fileId) return;
+  const idx = vaultState.files.findIndex(f => f.id === fileId);
+  if (idx < 0) return;
+  const hasPackRange =
+    Number.isFinite(tgInfo.packOffset) &&
+    Number.isFinite(tgInfo.packLength) &&
+    tgInfo.packLength >= 0;
+  vaultState.files[idx] = {
+    ...vaultState.files[idx],
+    storageProvider: 'telegram',
+    telegramFileId: tgInfo.fileId,
+    telegramMessageId: tgInfo.messageId,
+    packOffset: hasPackRange ? tgInfo.packOffset : null,
+    packLength: hasPackRange ? tgInfo.packLength : null,
+    parts: tgInfo.parts || null,
+    isChunked: Boolean(tgInfo.isChunked)
+  };
+  trackExplorerMutation(fileId, 'file');
+  markVaultIndexDirty();
+  lastSyncPayloadSig = '';
+  pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...vaultState.files[idx] } });
+  mirrorFileUpsertToSupabase(vaultState.files[idx]);
+}
+
+// Debounced Cloud Packer for small PC Drive files (<=2.1 MB -> <=4 MiB packs)
+const PC_PACK_MAX_BYTES = 4 * 1024 * 1024;
+const PC_PACK_MAX_FILE_BYTES = Math.floor(2.1 * 1024 * 1024);
+let pendingSmallPackItems = [];
+let pendingSmallPackBytes = 0;
+let smallPackFlushTimer = null;
+let packedUploadsTotal = 0;
+
+function flushSmallFilePackQueue() {
+  if (smallPackFlushTimer) {
+    clearTimeout(smallPackFlushTimer);
+    smallPackFlushTimer = null;
+  }
+  if (pendingSmallPackItems.length === 0) return;
+  const batch = pendingSmallPackItems;
+  pendingSmallPackItems = [];
+  pendingSmallPackBytes = 0;
+
+  const liveItems = batch.filter(it =>
+    vaultState.files.some(f => f && f.id === it.fileId && !f.inTrash)
+  );
+  if (liveItems.length === 0) {
+    for (const it of batch) {
+      pendingBackgroundUploadIds.delete(it.fileId);
+      if (it.spilledPath) releaseSpoolFile(it.fileId);
+    }
+    return;
+  }
+
+  if (liveItems.length === 1) {
+    const single = liveItems[0];
+    enqueueTelegramUpload(async () => {
+      try {
+        const tgInfo = single.spilledPath
+          ? await uploadSpoolFileToTelegramCloud(single.fileName, single.spilledPath, single.size)
+          : await uploadBufferToTelegramCloud(single.fileName, single.buffer);
+        applyUploadedCloudMetaForFile(single.fileId, tgInfo);
+        flushPendingSupabaseMirrors();
+        schedulePersistState();
+      } catch (err) {
+        console.warn('[Cloud Drive] Single small upload warning:', err.message);
+      } finally {
+        pendingBackgroundUploadIds.delete(single.fileId);
+        markVaultIndexDirty();
+        if (single.spilledPath) releaseSpoolFile(single.fileId);
+      }
+    });
+    return;
+  }
+
+  enqueueTelegramUpload(async () => {
+    try {
+      const manifest = [];
+      const buffers = [];
+      let cursor = 0;
+      for (const item of liveItems) {
+        let itemBuf = item.buffer;
+        if (!itemBuf && item.spilledPath) {
+          itemBuf = await fs.promises.readFile(item.spilledPath);
+        }
+        if (!itemBuf || itemBuf.length === 0) continue;
+        buffers.push(itemBuf);
+        manifest.push({
+          fileId: item.fileId,
+          offset: cursor,
+          length: itemBuf.length
+        });
+        cursor += itemBuf.length;
+      }
+      if (manifest.length === 0) return;
+
+      const packBuf = Buffer.concat(buffers);
+      const packName = `vault_pack_${manifest.length}_files_${Date.now().toString(36)}.sbank`;
+      const tgRes = await uploadSingleChunkToTelegram(
+        packName,
+        packBuf,
+        `StorageBank PC Pack (${manifest.length} files)`
+      );
+      if (tgRes && tgRes.fileId) {
+        const tgKey = `tg:${String(tgRes.fileId).toLowerCase()}`;
+        cacheBufferInRam(tgKey, packBuf);
+        writeReadCacheAsync(tgKey, packBuf);
+        for (const m of manifest) {
+          applyUploadedCloudMetaForFile(m.fileId, {
+            fileId: tgRes.fileId,
+            messageId: tgRes.messageId,
+            packOffset: m.offset,
+            packLength: m.length,
+            parts: null,
+            isChunked: false
+          });
+        }
+        packedUploadsTotal += manifest.length;
+        flushPendingSupabaseMirrors();
+        schedulePersistState();
+      }
+    } catch (err) {
+      console.warn('[Cloud Drive] Cloud Pack upload warning:', err.message);
+    } finally {
+      for (const item of liveItems) {
+        pendingBackgroundUploadIds.delete(item.fileId);
+        if (item.spilledPath) releaseSpoolFile(item.fileId);
+      }
+      markVaultIndexDirty();
+    }
+  });
+}
+
+function enqueueSmallFileForCloudPack(entry) {
+  if (!entry || !entry.fileId || entry.size <= 0) return;
+  if (pendingSmallPackItems.length > 0 && pendingSmallPackBytes + entry.size > PC_PACK_MAX_BYTES) {
+    flushSmallFilePackQueue();
+  }
+  pendingSmallPackItems.push(entry);
+  pendingSmallPackBytes += entry.size;
+  if (pendingSmallPackBytes >= PC_PACK_MAX_BYTES || pendingSmallPackItems.length >= 25) {
+    flushSmallFilePackQueue();
+  } else if (!smallPackFlushTimer) {
+    smallPackFlushTimer = setTimeout(flushSmallFilePackQueue, 750);
+  }
 }
 
 async function uploadBufferToTelegramCloud(filename, buffer) {
@@ -1049,10 +1391,10 @@ async function withBridgeRetry(fn, attempts = 3) {
 const bridgeTgPathCache = new Map(); // fileId -> { filePath, expiresAt }
 const inFlightPartFetches = new Map(); // tgKey -> Promise<Buffer>
 
-// Bounded Priority-FIFO download semaphore (max 4 concurrent) — prevents head-of-line starvation & stalls
+// Bounded Priority-FIFO download semaphore (6 concurrent streams tuned for smooth streaming without queue timeouts)
 const tgDownloadQueue = [];
 let activeTgDownloads = 0;
-const MAX_CONCURRENT_TG_DOWNLOADS = 4;
+const MAX_CONCURRENT_TG_DOWNLOADS = 6;
 
 function pumpTgDownloadQueue() {
   const now = Date.now();
@@ -1064,7 +1406,7 @@ function pumpTgDownloadQueue() {
       item.reject(new Error('Request aborted'));
       continue;
     }
-    if (now - item.queuedAt > 15000) {
+    if (now - item.queuedAt > 60000) {
       const busyErr = new Error('Download queue busy — retry shortly');
       busyErr.statusCode = 503;
       item.reject(busyErr);
@@ -1141,6 +1483,17 @@ async function fetchBufferFromTelegramCloud(fileId, isAborted = null) {
   const cached = memoryBlobCache.get(tgKey);
   if (cached) return cached;
 
+  const diskEntry = getReadCacheEntry(tgKey);
+  if (diskEntry && diskEntry.filePath) {
+    try {
+      const diskBuf = await fs.promises.readFile(diskEntry.filePath);
+      if (diskBuf && diskBuf.length > 0) {
+        cacheBufferInRam(tgKey, diskBuf);
+        return diskBuf;
+      }
+    } catch { }
+  }
+
   if (inFlightPartFetches.has(tgKey)) {
     return await inFlightPartFetches.get(tgKey);
   }
@@ -1183,6 +1536,7 @@ async function fetchBufferFromTelegramCloud(fileId, isAborted = null) {
         }
         const buf = Buffer.concat(parts);
         cacheBufferInRam(tgKey, buf);
+        writeReadCacheAsync(tgKey, buf);
         return buf;
       } finally {
         if (timeoutTimer) clearTimeout(timeoutTimer);
@@ -1228,10 +1582,12 @@ async function fetchBufferFromTelegramCloud(fileId, isAborted = null) {
       });
       const full = Buffer.concat([firstBuf, ...bufs]);
       cacheBufferInRam(tgKey, full);
+      writeReadCacheAsync(tgKey, full);
       return full;
     }
 
     cacheBufferInRam(tgKey, firstBuf);
+    writeReadCacheAsync(tgKey, firstBuf);
     return firstBuf;
   }, 3), isAborted);
 
@@ -1243,14 +1599,14 @@ async function fetchBufferFromTelegramCloud(fileId, isAborted = null) {
   }
 }
 
-function prefetchAheadParts(sortedParts, startIdx, count = 3) {
+function prefetchAheadParts(sortedParts, startIdx, count = 6) {
   if (!Array.isArray(sortedParts) || startIdx >= sortedParts.length) return;
   const endIdx = Math.min(sortedParts.length, startIdx + count);
   for (let idx = startIdx; idx < endIdx; idx++) {
     const p = sortedParts[idx];
     if (!p?.fileId) continue;
     const tgKey = `tg:${String(p.fileId).toLowerCase()}`;
-    if (!memoryBlobCache.has(tgKey) && !inFlightPartFetches.has(tgKey)) {
+    if (!memoryBlobCache.has(tgKey) && !inFlightPartFetches.has(tgKey) && !getReadCacheEntry(tgKey)) {
       fetchBufferFromTelegramCloud(p.fileId).catch(() => { });
     }
   }
@@ -1373,7 +1729,12 @@ async function supabaseRestPaginated(restPathBase, pageSize = 1000, maxRows = 50
 function encodeStoragePathForSupabase(fileRecord) {
   if (!fileRecord) return null;
   if (fileRecord.telegramFileId) {
+    const hasPackMeta =
+      Number.isFinite(fileRecord.packOffset) &&
+      Number.isFinite(fileRecord.packLength) &&
+      fileRecord.packLength >= 0;
     const hasRich = Boolean(
+      hasPackMeta ||
       (fileRecord.isChunked && Array.isArray(fileRecord.parts)) ||
       fileRecord.isEncrypted ||
       fileRecord.originalName ||
@@ -1384,6 +1745,7 @@ function encodeStoragePathForSupabase(fileRecord) {
       ? JSON.stringify({
         tg: fileRecord.telegramFileId,
         msg: fileRecord.telegramMessageId || null,
+        ...(hasPackMeta ? { off: fileRecord.packOffset, len: fileRecord.packLength } : {}),
         ...(fileRecord.isChunked && Array.isArray(fileRecord.parts) ? { parts: fileRecord.parts } : {}),
         ...(fileRecord.isEncrypted ? { enc: true, origName: fileRecord.originalName || null, origMime: fileRecord.originalMime || null } : {}),
         ...(fileRecord.sha256 ? { sha256: fileRecord.sha256 } : {})
@@ -2107,6 +2469,7 @@ function stopWinFspMount(letterClean, callback, { wipeCache = false } = {}) {
   if (wipeCache) {
     fs.rm(path.join(os.tmpdir(), `StorageBank-VfsCache-${clean}`), { recursive: true, force: true }, () => { });
     fs.rm(path.join(LOCAL_APPDATA_DIR, 'StorageBank', `VfsCache-${clean}`), { recursive: true, force: true }, () => { });
+    fs.rm(getEffectiveVfsCacheDir(clean), { recursive: true, force: true }, () => { });
   }
 
   // Also terminate any orphaned rclone process holding this drive letter
@@ -2174,7 +2537,8 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
 
   if (winfspDll && rcloneExe) {
     const rcPort = getRcPortForLetter(cleanLetter);
-    const vfsCacheDir = path.join(LOCAL_APPDATA_DIR, 'StorageBank', `VfsCache-${cleanLetter}`);
+    const vfsCacheDir = getEffectiveVfsCacheDir(cleanLetter);
+    const cacheMaxGb = getEffectiveSsdCacheMaxGb();
 
     stopWinFspMount(cleanLetter, () => {
       // Clear any legacy WebDAV mapping or ghost CLSIDs so only the real WinFsp NTFS disk displays in This PC
@@ -2205,17 +2569,18 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
           '--webdav-vendor', 'other',
           '--volname', volLabel,
           '--vfs-cache-mode', 'full',
-          '--vfs-cache-max-size', '2G',
-          '--vfs-cache-max-age', '24h',
+          '--vfs-cache-max-size', `${cacheMaxGb}G`,
+          '--vfs-cache-max-age', '168h',
+          '--vfs-cache-min-free-space', '2G',
           '--cache-dir', vfsCacheDir,
-          '--vfs-read-chunk-size', '4M',
-          '--vfs-read-chunk-size-limit', '32M',
-          '--vfs-read-ahead', '128K',
+          '--vfs-read-chunk-size', '256K',
+          '--vfs-read-chunk-size-limit', '16M',
+          '--vfs-read-ahead', '1M',
           '--vfs-fast-fingerprint',
           '--buffer-size', '16M',
-          '--vfs-write-back', '500ms',
-          '--dir-cache-time', '5s',
-          '--attr-timeout', '2s',
+          '--vfs-write-back', '2s',
+          '--dir-cache-time', '60s',
+          '--attr-timeout', '10s',
           '--low-level-retries', '3',
           '--retries', '2',
           '--transfers', '4',
@@ -2235,7 +2600,7 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
         });
 
         const logPath = path.join(STORAGEBANK_DATA_DIR, `rclone-${cleanLetter}.log`);
-        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v7.5)\n`, 'utf8'); } catch { }
+        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v8.1 Adaptive ${cacheMaxGb}G)\n`, 'utf8'); } catch { }
         let errText = '';
         let logFlushPending = false;
         proc.stderr.on('data', (d) => {
@@ -2695,6 +3060,7 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
       if (method === 'GET' && cleanUrl === '/api/status') {
+        refreshVfsCacheUsedBytesAsync();
         const freeBytes = Math.max(0, vaultState.quotaBytes - vaultState.usedBytes);
         const liveSubtitle = `${formatBytesClean(freeBytes)} free of ${formatBytesClean(vaultState.quotaBytes)}`;
         const liveDrives = (vaultState.mountedDrives || []).map(d => ({
@@ -2732,6 +3098,15 @@ const server = http.createServer(async (req, res) => {
           fileCount: vaultState.files.length,
           folderCount: vaultState.folders.length,
           mountedDrives: liveDrives,
+          ssdTier: buildSsdTierStatus(),
+          syncQueue: {
+            pendingFiles: pendingBackgroundUploadIds.size,
+            queuedJobs: telegramUploadQueue.length,
+            activeUploads: activeTelegramUploads,
+            pendingPackFiles: pendingSmallPackItems.length,
+            packedUploadsTotal,
+            rateLimitWaitSec: Math.max(0, Math.ceil((tgBridgeRateLimitUntil - Date.now()) / 1000))
+          },
           explorerEvents: []
         }));
       }
@@ -2864,6 +3239,113 @@ const server = http.createServer(async (req, res) => {
         }
         res.writeHead(404);
         return res.end(JSON.stringify({ ok: false, error: 'Not cached' }));
+      }
+
+      if (method === 'POST' && cleanUrl === '/api/ssd-cache') {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
+            const activeDrive = (vaultState.mountedDrives || []).find(d => d && d.status !== 'unmounted' && d.driveLetter);
+
+            if (body.action === 'clear') {
+              memoryBlobCache.clear();
+              currentCacheBytes = 0;
+              clearAllReadCache();
+              cachedVfsCacheBytes = 0;
+              if (activeDrive) {
+                const ltrClean = String(activeDrive.driveLetter || 'Z:').replace(':', '').trim().toUpperCase();
+                stopWinFspMount(ltrClean, () => {
+                  wipeAllPersistentVfsCaches();
+                  executeWindowsMount({
+                    driveLetter: activeDrive.driveLetter,
+                    driveName: activeDrive.name || vaultState.driveName || 'StorageBank Cloud',
+                    planName: vaultState.planName,
+                    openExplorer: false
+                  }, (mountErr) => {
+                    res.writeHead(200);
+                    res.end(JSON.stringify({
+                      ok: true,
+                      cleared: true,
+                      ssdTier: buildSsdTierStatus(),
+                      warning: mountErr ? mountErr.message : null
+                    }));
+                  });
+                }, { wipeCache: true });
+                return;
+              }
+              wipeAllPersistentVfsCaches();
+              res.writeHead(200);
+              return res.end(JSON.stringify({ ok: true, cleared: true, ssdTier: buildSsdTierStatus() }));
+            }
+
+            const prevGb = getEffectiveSsdCacheMaxGb();
+            const prevDir = getEffectiveCacheBaseDir();
+            const patch = {};
+
+            if (body.cacheMaxGb !== undefined && body.cacheMaxGb !== null && body.cacheMaxGb !== '') {
+              const rawGb = Number(body.cacheMaxGb);
+              if (!Number.isFinite(rawGb) || rawGb < 2 || rawGb > 100) {
+                res.writeHead(400);
+                return res.end(JSON.stringify({ ok: false, error: 'Cache cap must be between 2 GB and 100 GB.' }));
+              }
+              patch.ssdCacheMaxGb = Math.round(rawGb);
+            }
+
+            if (body.cacheDir !== undefined) {
+              const trimmedDir = String(body.cacheDir || '').trim();
+              if (trimmedDir) {
+                try {
+                  fs.mkdirSync(trimmedDir, { recursive: true });
+                  const probe = path.join(trimmedDir, `.sb_probe_${Date.now()}`);
+                  fs.writeFileSync(probe, 'ok');
+                  fs.unlinkSync(probe);
+                } catch (dirErr) {
+                  res.writeHead(400);
+                  return res.end(JSON.stringify({ ok: false, error: `Invalid or unwritable cache path: ${dirErr.message}` }));
+                }
+              }
+              patch.ssdCacheDir = trimmedDir;
+            }
+
+            if (Object.keys(patch).length > 0) {
+              saveBridgeConfig(patch);
+            }
+
+            const changedSettings = prevGb !== getEffectiveSsdCacheMaxGb() || prevDir !== getEffectiveCacheBaseDir();
+            if (prevDir !== getEffectiveCacheBaseDir()) {
+              diskReadCacheMap.clear();
+              diskReadCacheBytes = 0;
+              hydratePersistentReadCache();
+            }
+
+            if (body.remount !== false && changedSettings && activeDrive) {
+              executeWindowsMount({
+                driveLetter: activeDrive.driveLetter,
+                driveName: activeDrive.name || vaultState.driveName || 'StorageBank Cloud',
+                planName: vaultState.planName,
+                openExplorer: false
+              }, (mountErr) => {
+                res.writeHead(200);
+                res.end(JSON.stringify({
+                  ok: true,
+                  remounted: true,
+                  ssdTier: buildSsdTierStatus(),
+                  warning: mountErr ? mountErr.message : null
+                }));
+              });
+              return;
+            }
+
+            res.writeHead(200);
+            res.end(JSON.stringify({ ok: true, remounted: false, ssdTier: buildSsdTierStatus() }));
+          } catch (e) {
+            res.writeHead(400);
+            res.end(JSON.stringify({ ok: false, error: e.message }));
+          }
+        });
+        return;
       }
 
       if (method === 'POST' && cleanUrl === '/api/mount') {
@@ -3347,6 +3829,50 @@ const server = http.createServer(async (req, res) => {
 
         const checkAborted = () => aborted;
 
+        // Fast packed byte-range extraction (reads cached/fetched 4 MiB Cloud Pack & slices exact { off, len })
+        const hasPackRange =
+          !cachedWhole &&
+          !targetFile.isChunked &&
+          Boolean(targetFile.telegramFileId) &&
+          Number.isFinite(targetFile.packOffset) &&
+          Number.isFinite(targetFile.packLength) &&
+          targetFile.packLength >= 0;
+
+        if (hasPackRange) {
+          const packBuf = targetFile.packLength > 0
+            ? await fetchBufferFromTelegramCloud(targetFile.telegramFileId, checkAborted)
+            : Buffer.alloc(0);
+          if (aborted) return;
+          const sliced = packBuf.subarray(targetFile.packOffset, targetFile.packOffset + targetFile.packLength);
+          const unpackedBuf = Buffer.from(sliced);
+          if (unpackedBuf.length > 0) {
+            cacheBufferInRam(fileCacheKey, unpackedBuf);
+          }
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Type', contentType);
+          res.setHeader('ETag', `"${targetFile.id}-${unpackedBuf.length}"`);
+          res.setHeader('Last-Modified', lastModUtc);
+          res.setHeader('Cache-Control', 'private, max-age=300');
+          if (rangeHeader && unpackedBuf.length > 0) {
+            const parsedRange = parseHttpRange(rangeHeader, unpackedBuf.length);
+            if (parsedRange.invalid) {
+              res.setHeader('Content-Range', `bytes */${unpackedBuf.length}`);
+              res.writeHead(416);
+              return res.end();
+            }
+            if (parsedRange.isRange) {
+              const slice = unpackedBuf.subarray(parsedRange.start, parsedRange.end + 1);
+              res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${unpackedBuf.length}`);
+              res.setHeader('Content-Length', slice.length);
+              res.writeHead(206);
+              return res.end(slice);
+            }
+          }
+          res.setHeader('Content-Length', unpackedBuf.length);
+          res.writeHead(200);
+          return res.end(unpackedBuf);
+        }
+
         // Zero-buffer fetch() streaming fast-path for uncached single-part Telegram files (with upstream Range passthrough)
         if (!cachedWhole && !targetFile.isChunked && targetFile.telegramFileId && BOT_TOKEN) {
           const parsedReqRange = rangeHeader ? parseHttpRange(rangeHeader, metaSize || 512 * 1024) : null;
@@ -3410,7 +3936,11 @@ const server = http.createServer(async (req, res) => {
                 return;
               }
 
-              const shouldCacheWhole = upStatus === 200 && !rangeHeader && finalTotalLen <= 48 * 1024 * 1024;
+              const shouldCacheWhole =
+                finalTotalLen > 0 &&
+                finalTotalLen <= 48 * 1024 * 1024 &&
+                ((upStatus === 200 && !rangeHeader) ||
+                  (parsedReqRange && parsedReqRange.start === 0 && parsedReqRange.end >= finalTotalLen - 1));
               const collected = shouldCacheWhole ? [] : null;
               let bytesWritten = 0;
               for await (const rawChunk of upstreamRes.body) {
@@ -3495,8 +4025,8 @@ const server = http.createServer(async (req, res) => {
               res.writeHead(200);
             }
 
-            // Sliding-window 6-concurrent fetcher + speculative lookahead for the next 3 sequential parts
-            const PREFETCH = 6;
+            // Sliding-window 8-concurrent fetcher + speculative lookahead for the next 6 sequential parts
+            const PREFETCH = 8;
             const activePromises = new Map();
             const startPartFetch = (idx) => {
               if (idx >= needed.length || activePromises.has(idx) || aborted) return;
@@ -3507,7 +4037,7 @@ const server = http.createServer(async (req, res) => {
 
             for (let w = 0; w < Math.min(PREFETCH, needed.length); w++) startPartFetch(w);
             if (needed.length > 0) {
-              prefetchAheadParts(sortedParts, needed[needed.length - 1].arrayIdx + 1, 3);
+              prefetchAheadParts(sortedParts, needed[needed.length - 1].arrayIdx + 1, 6);
             }
 
             const collectedForCache = !isRange && totalSize <= 32 * 1024 * 1024 ? [] : null;
@@ -4033,21 +4563,31 @@ const server = http.createServer(async (req, res) => {
 
         if (buffer.length > 0 && canStreamCloud) {
           const uploadSize = buffer.length;
-          const uploadBuf = spilledPath ? null : buffer;
-          enqueueTelegramUpload(async () => {
-            try {
-              const tgInfo = spilledPath
-                ? await uploadSpoolFileToTelegramCloud(baseName, spilledPath, uploadSize)
-                : await uploadBufferToTelegramCloud(baseName, uploadBuf);
-              commitUploadedCloudMeta(tgInfo);
-            } catch (err) {
-              console.warn('[Cloud Drive] Async cloud upload warning:', err.message);
-            } finally {
-              pendingBackgroundUploadIds.delete(targetFileId);
-              markVaultIndexDirty();
-              if (spilledPath) releaseSpoolFile(targetFileId);
-            }
-          });
+          if (uploadSize <= PC_PACK_MAX_FILE_BYTES) {
+            enqueueSmallFileForCloudPack({
+              fileId: targetFileId,
+              fileName: baseName,
+              size: uploadSize,
+              buffer: spilledPath ? null : buffer,
+              spilledPath
+            });
+          } else {
+            const uploadBuf = spilledPath ? null : buffer;
+            enqueueTelegramUpload(async () => {
+              try {
+                const tgInfo = spilledPath
+                  ? await uploadSpoolFileToTelegramCloud(baseName, spilledPath, uploadSize)
+                  : await uploadBufferToTelegramCloud(baseName, uploadBuf);
+                commitUploadedCloudMeta(tgInfo);
+              } catch (err) {
+                console.warn('[Cloud Drive] Async cloud upload warning:', err.message);
+              } finally {
+                pendingBackgroundUploadIds.delete(targetFileId);
+                markVaultIndexDirty();
+                if (spilledPath) releaseSpoolFile(targetFileId);
+              }
+            });
+          }
         }
       });
       return;
@@ -4449,6 +4989,8 @@ function parseSupabaseStoragePath(rawPath) {
   let telegramMessageId = null;
   let parts = null;
   let isChunked = false;
+  let packOffset = null;
+  let packLength = null;
   let storagePath = rawPath || null;
 
   if (typeof rawPath === 'string' && rawPath.startsWith('tg:')) {
@@ -4464,11 +5006,15 @@ function parseSupabaseStoragePath(rawPath) {
         telegramMessageId = parsed.msg || null;
         parts = Array.isArray(parsed.parts) ? parsed.parts : null;
         isChunked = Boolean(parts && parts.length > 0);
+        if (Number.isFinite(parsed.off) && Number.isFinite(parsed.len) && parsed.len >= 0) {
+          packOffset = parsed.off;
+          packLength = parsed.len;
+        }
         storagePath = null;
       }
     } catch { }
   }
-  return { storageProvider, telegramFileId, telegramMessageId, parts, isChunked, storagePath };
+  return { storageProvider, telegramFileId, telegramMessageId, parts, isChunked, packOffset, packLength, storagePath };
 }
 
 let lastHeadlessRemoteSig = '';
@@ -4515,6 +5061,8 @@ async function runHeadlessSupabaseReconcile() {
     const hasPending =
       pendingMirrorFiles.size > 0 ||
       pendingMirrorFolders.size > 0 ||
+      pendingSmallPackItems.length > 0 ||
+      pendingBackgroundUploadIds.size > 0 ||
       activeTelegramUploads > 0 ||
       (Date.now() - lastExplorerMutationAt < 5000);
     if (!hasPending) {
@@ -4562,6 +5110,8 @@ async function runHeadlessSupabaseReconcile() {
             telegramMessageId: sp.telegramMessageId,
             parts: sp.parts,
             isChunked: sp.isChunked,
+            packOffset: sp.packOffset,
+            packLength: sp.packLength,
             starred: Boolean(item.starred),
             inTrash: Boolean(item.in_trash),
             createdAt: item.created_at,
@@ -4624,11 +5174,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v7.5] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v7.5] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Native Virtual NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v7.5] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
-  console.log(`[StorageBank Cloud Drive v7.5] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v7.5] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v8.1] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v8.1] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Adaptive SSD-Tier NTFS + Cloud Packing' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v8.1] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
+  console.log(`[StorageBank Cloud Drive v8.1] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v8.1] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();

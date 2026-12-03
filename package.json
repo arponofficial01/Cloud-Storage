@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "prebuild": "node -e \"const fs=require('fs'); fs.copyFileSync('virtual-cloud-bridge.cjs','public/storagebank-bridge.cjs'); if(fs.existsSync('Mount-StorageBank-Drive.ps1')) fs.copyFileSync('Mount-StorageBank-Drive.ps1','public/Mount-StorageBank-Drive.ps1');\"",
     "build": "vite build",
     "lint": "oxlint",
     "preview": "vite preview"
