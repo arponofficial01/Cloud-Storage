@@ -112,6 +112,7 @@ export function StorageProvider({ children }) {
   const [cloudSyncCount, setCloudSyncCount] = useState(0);
   const [bridgeConnected, setBridgeConnected] = useState(false);
   const bridgeConnectedRef = React.useRef(false);
+  const triggerBridgeSyncRef = React.useRef(null);
   filesRef.current = files;
   foldersRef.current = folders;
   bridgeConnectedRef.current = bridgeConnected;
@@ -944,6 +945,7 @@ export function StorageProvider({ children }) {
         filesRef.current = [merged, ...filesRef.current.filter(f => f.id !== merged.id)];
         setFiles(prev => [merged, ...prev.filter(f => f.id !== merged.id)]);
         dbSaveFile(remoteChanged ? { ...merged, invalidateBlob: true } : merged);
+        triggerBridgeSyncRef.current?.();
         return;
       }
 
@@ -960,6 +962,7 @@ export function StorageProvider({ children }) {
         foldersRef.current = [merged, ...foldersRef.current.filter(f => f.id !== merged.id)];
         setFolders(prev => [merged, ...prev.filter(f => f.id !== merged.id)]);
         dbSaveFolder(merged);
+        triggerBridgeSyncRef.current?.();
         return;
       }
 
@@ -1247,10 +1250,13 @@ export function StorageProvider({ children }) {
               saveFoldersBulk(syncedFolders);
             });
           }
-          if (filesToSave.length > 0) {
-            syncFilesBulkToSupabase(filesToSave).then(ok => {
+          const syncableExplorerFiles = filesToSave.filter(
+            f => (f.size || 0) === 0 || Boolean(f.telegramFileId || f.storagePath || f.inTrash)
+          );
+          if (syncableExplorerFiles.length > 0) {
+            syncFilesBulkToSupabase(syncableExplorerFiles).then(ok => {
               if (!ok) return;
-              const syncedFiles = filesToSave.map(f => ({ ...f, syncedToCloud: true }));
+              const syncedFiles = syncableExplorerFiles.map(f => ({ ...f, syncedToCloud: true }));
               const syncedIds = new Set(syncedFiles.map(f => f.id));
               filesRef.current = filesRef.current.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f);
               setFiles(prev => prev.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f));
@@ -1381,12 +1387,14 @@ export function StorageProvider({ children }) {
         pushAndPullBridge();
       }
     };
+    triggerBridgeSyncRef.current = () => pushAndPullBridge(false);
     document.addEventListener('visibilitychange', handleBridgeWake);
     interval = setInterval(pushAndPullBridge, 1500);
     pushAndPullBridge();
     return () => {
       cancelled = true;
       stopped = true;
+      triggerBridgeSyncRef.current = null;
       document.removeEventListener('visibilitychange', handleBridgeWake);
       if (interval) clearInterval(interval);
     };
@@ -1578,6 +1586,7 @@ export function StorageProvider({ children }) {
       filesRef.current = filesRef.current.map(f => patchLookup.has(f.id) ? { ...f, ...patchLookup.get(f.id) } : f);
       await saveFilesBulk(idbRecords);
       setFiles(prev => prev.map(f => patchLookup.has(f.id) ? { ...f, ...patchLookup.get(f.id) } : f));
+      triggerBridgeSyncRef.current?.();
     };
 
     const queueFinalPatch = (r, cloudPatch) => {

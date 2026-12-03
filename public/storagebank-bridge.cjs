@@ -1,9 +1,9 @@
-// StorageBank Native Windows Cloud Drive Engine (v7.1 — Native WinFsp Virtual NTFS Engine + Rclone VFS)
+// StorageBank Native Windows Cloud Drive Engine (v7.2 — Native WinFsp Virtual NTFS Engine + Rclone VFS)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true kernel NTFS drive (Z:) under "This PC > Devices and drives" via WinFsp + Rclone VFS
 // - Auto-prunes removed/inactive ghost Explorer drives locally & across devices via Supabase
-// - Native kernel byte-range ReadFile/WriteFile streaming, instant VFS forget refresh, 1 GB rolling temp cache
-// - Multi-photo folder optimization: ghost row suppression, deterministic dedup, rolling stall timers & 4 MB VFS chunks
+// - Native kernel byte-range ReadFile/WriteFile streaming, instant VFS forget/refresh, 2 GB persistent SSD cache
+// - Multi-photo & bidirectional sync engine: deadlock-free drain guards, Priority-FIFO queue, fetch/FormData uploads & paginated reconcile
 
 const http = require('http');
 const https = require('https');
@@ -173,14 +173,50 @@ function releaseSpoolFile(fileId) {
   }
 }
 
-// Bounded transient temp read-through LRU cache (256 MB cap in %TEMP%\StorageBank-ReadCache)
-const READ_CACHE_DIR = path.join(os.tmpdir(), 'StorageBank-ReadCache');
-const MAX_READ_CACHE_BYTES = 256 * 1024 * 1024;
+// Bounded persistent SSD read-through LRU cache (2 GB cap in %LOCALAPPDATA%\StorageBank\ReadCache)
+const LOCAL_APPDATA_DIR = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+const READ_CACHE_DIR = path.join(LOCAL_APPDATA_DIR, 'StorageBank', 'ReadCache');
+const MAX_READ_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 const diskReadCacheMap = new Map(); // normalizedKey -> { filePath, size, atime }
 const inFlightReadCacheWrites = new Set();
 let diskReadCacheBytes = 0;
 
-function cleanOrphanedReadCache() {
+function hydratePersistentReadCache() {
+  try {
+    if (!fs.existsSync(READ_CACHE_DIR)) return;
+    const entries = [];
+    for (const entry of fs.readdirSync(READ_CACHE_DIR)) {
+      const fullPath = path.join(READ_CACHE_DIR, entry);
+      if (entry.endsWith('.tmp')) {
+        try { fs.unlinkSync(fullPath); } catch { }
+        continue;
+      }
+      if (!entry.endsWith('.bin')) continue;
+      try {
+        const st = fs.statSync(fullPath);
+        if (!st.isFile() || st.size <= 0) {
+          fs.unlinkSync(fullPath);
+          continue;
+        }
+        entries.push({ key: `hash:${entry.slice(0, -4)}`, filePath: fullPath, size: st.size, atime: st.mtimeMs || st.ctimeMs || Date.now() });
+      } catch { }
+    }
+    entries.sort((a, b) => a.atime - b.atime);
+    for (const item of entries) {
+      diskReadCacheMap.set(item.key, { filePath: item.filePath, size: item.size, atime: item.atime });
+      diskReadCacheBytes += item.size;
+    }
+    while (diskReadCacheBytes > MAX_READ_CACHE_BYTES && diskReadCacheMap.size > 0) {
+      const oldestKey = diskReadCacheMap.keys().next().value;
+      deleteReadCacheKey(oldestKey);
+    }
+  } catch { }
+}
+hydratePersistentReadCache();
+
+function clearAllReadCache() {
+  diskReadCacheMap.clear();
+  diskReadCacheBytes = 0;
   try {
     if (!fs.existsSync(READ_CACHE_DIR)) return;
     for (const entry of fs.readdirSync(READ_CACHE_DIR)) {
@@ -189,13 +225,6 @@ function cleanOrphanedReadCache() {
       }
     }
   } catch { }
-}
-cleanOrphanedReadCache();
-
-function clearAllReadCache() {
-  diskReadCacheMap.clear();
-  diskReadCacheBytes = 0;
-  cleanOrphanedReadCache();
 }
 
 function deleteReadCacheKey(key) {
@@ -213,17 +242,35 @@ function deleteReadCacheKey(key) {
 function getReadCacheEntry(key) {
   if (!key) return null;
   const k = String(key).toLowerCase();
-  const entry = diskReadCacheMap.get(k);
+  const safeHash = crypto.createHash('sha1').update(k).digest('hex');
+  const hashKey = `hash:${safeHash}`;
+  let mapKey = diskReadCacheMap.has(k) ? k : (diskReadCacheMap.has(hashKey) ? hashKey : null);
+  let entry = mapKey ? diskReadCacheMap.get(mapKey) : null;
+
+  if (!entry) {
+    const directPath = path.join(READ_CACHE_DIR, `${safeHash}.bin`);
+    try {
+      const st = fs.statSync(directPath);
+      if (st.isFile() && st.size > 0) {
+        entry = { filePath: directPath, size: st.size, atime: Date.now() };
+        mapKey = hashKey;
+        diskReadCacheMap.set(mapKey, entry);
+        diskReadCacheBytes += st.size;
+      }
+    } catch { }
+  }
   if (!entry || !entry.filePath) return null;
   try {
     if (!fs.existsSync(entry.filePath)) {
-      diskReadCacheMap.delete(k);
+      if (mapKey) diskReadCacheMap.delete(mapKey);
       diskReadCacheBytes = Math.max(0, diskReadCacheBytes - (entry.size || 0));
       return null;
     }
-    diskReadCacheMap.delete(k);
-    entry.atime = Date.now();
-    diskReadCacheMap.set(k, entry);
+    if (mapKey) {
+      diskReadCacheMap.delete(mapKey);
+      entry.atime = Date.now();
+      diskReadCacheMap.set(mapKey, entry);
+    }
     return entry;
   } catch {
     return null;
@@ -237,17 +284,19 @@ async function writeReadCacheAsync(key, buf) {
   inFlightReadCacheWrites.add(k);
   try {
     await fs.promises.mkdir(READ_CACHE_DIR, { recursive: true });
+    const safeName = crypto.createHash('sha1').update(k).digest('hex');
+    const hashKey = `hash:${safeName}`;
     deleteReadCacheKey(k);
+    deleteReadCacheKey(hashKey);
     while (diskReadCacheBytes + buf.length > MAX_READ_CACHE_BYTES && diskReadCacheMap.size > 0) {
       const oldestKey = diskReadCacheMap.keys().next().value;
       deleteReadCacheKey(oldestKey);
     }
-    const safeName = crypto.createHash('sha1').update(k).digest('hex');
     const finalPath = path.join(READ_CACHE_DIR, `${safeName}.bin`);
     const tmpPath = path.join(READ_CACHE_DIR, `${safeName}.${Date.now()}.tmp`);
     await fs.promises.writeFile(tmpPath, buf);
     await fs.promises.rename(tmpPath, finalPath);
-    diskReadCacheMap.set(k, { filePath: finalPath, size: buf.length, atime: Date.now() });
+    diskReadCacheMap.set(hashKey, { filePath: finalPath, size: buf.length, atime: Date.now() });
     diskReadCacheBytes += buf.length;
   } catch {
   } finally {
@@ -261,12 +310,27 @@ let lastExplorerMutationAt = 0;
 let lastBrowserSyncAt = 0;
 let persistStateTimer = null;
 
+function wipeAllPersistentVfsCaches() {
+  try {
+    const dirs = [os.tmpdir(), path.join(LOCAL_APPDATA_DIR, 'StorageBank')];
+    for (const root of dirs) {
+      if (!fs.existsSync(root)) continue;
+      for (const entry of fs.readdirSync(root)) {
+        if (/^(?:StorageBank-)?VfsCache-/i.test(entry)) {
+          fs.rm(path.join(root, entry), { recursive: true, force: true }, () => { });
+        }
+      }
+    }
+  } catch { }
+}
+
 function switchUserVaultIfNeeded(incomingUserId) {
   if (!incomingUserId || incomingUserId === 'local') return;
   if (vaultState.userId && vaultState.userId !== incomingUserId) {
     memoryBlobCache.clear();
     currentCacheBytes = 0;
     clearAllReadCache();
+    wipeAllPersistentVfsCaches();
     vaultState.files = [];
     vaultState.folders = [];
     vaultState.usedBytes = 0;
@@ -716,66 +780,40 @@ function canUploadToCloud() {
   return hasDirectTelegramCreds() || Boolean(getEffectiveAppOrigin());
 }
 
-function uploadSingleChunkToTelegramOnce(filename, buffer, caption = '') {
-  return new Promise((resolve, reject) => {
-    const boundary = '----StorageBankCloud' + Date.now().toString(16) + Math.random().toString(16).slice(2, 6);
-    const safeName = filename || 'vault_file.bin';
+async function uploadSingleChunkToTelegramOnce(filename, buffer, caption = '') {
+  const safeName = filename || 'vault_file.bin';
+  const form = new FormData();
+  form.append('chat_id', CHAT_ID);
+  form.append('caption', caption || `StorageBank Cloud Drive: ${safeName}`);
+  form.append('document', new Blob([buffer], { type: 'application/octet-stream' }), safeName);
 
-    const header = Buffer.from(
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="chat_id"\r\n\r\n` +
-      `${CHAT_ID}\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="caption"\r\n\r\n` +
-      `${caption || `StorageBank Cloud Drive: ${safeName}`}\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="document"; filename="${safeName}"\r\n` +
-      `Content-Type: application/octet-stream\r\n\r\n`,
-      'utf-8'
-    );
-    const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf-8');
-    const body = Buffer.concat([header, buffer, footer]);
-
-    const req = https.request(
-      {
-        hostname: 'api.telegram.org',
-        path: `/bot${BOT_TOKEN}/sendDocument`,
-        method: 'POST',
-        agent: KEEP_ALIVE_HTTPS_AGENT,
-        timeout: 60000,
-        headers: {
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-          'Content-Length': body.length
-        }
-      },
-      (res) => {
-        const chunks = [];
-        res.on('data', d => chunks.push(d));
-        res.on('end', () => {
-          try {
-            const json = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
-            if (!json.ok || res.statusCode === 429) {
-              const err = new Error(json.description || `HTTP ${res.statusCode} Upload error`);
-              err.statusCode = res.statusCode;
-              err.retryAfter = json.parameters?.retry_after || 0;
-              return reject(err);
-            }
-            const msg = json.result;
-            const doc = msg.document || msg.video || msg.audio || (msg.photo && msg.photo[msg.photo.length - 1]);
-            resolve({
-              fileId: doc ? doc.file_id : null,
-              messageId: msg.message_id
-            });
-          } catch (e) {
-            reject(e);
-          }
-        });
-      }
-    );
-    req.on('error', reject);
-    req.write(body);
-    req.end();
+  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(60000)
   });
+
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error(`Invalid Telegram upload response HTTP ${res.status}`);
+  }
+
+  if (!json?.ok || res.status === 429) {
+    const err = new Error(json?.description || `HTTP ${res.status} Upload error`);
+    err.statusCode = res.status;
+    err.retryAfter = json?.parameters?.retry_after || 0;
+    throw err;
+  }
+
+  const msg = json.result;
+  const doc = msg.document || msg.video || msg.audio || (msg.photo && msg.photo[msg.photo.length - 1]);
+  return {
+    fileId: doc ? doc.file_id : null,
+    messageId: msg.message_id
+  };
 }
 
 async function uploadSingleChunkViaAppProxy(filename, buffer, caption = '') {
@@ -831,8 +869,8 @@ async function uploadSingleChunkToTelegram(filename, buffer, caption = '') {
         await new Promise(r => setTimeout(r, waitSec * 1000));
         continue;
       }
-      if (attempt < maxRetries && /ECONNRESET|ETIMEDOUT|socket/i.test(err?.message || '')) {
-        await new Promise(r => setTimeout(r, (attempt + 1) * 1500));
+      if (attempt < maxRetries && /EPROTO|ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR|fetch failed|socket|timeout|abort/i.test(`${err?.message || ''} ${err?.cause?.code || ''} ${err?.code || ''}`)) {
+        await new Promise(r => setTimeout(r, (attempt + 1) * 1200 + Math.random() * 400));
         continue;
       }
       throw err;
@@ -945,16 +983,25 @@ async function withBridgeRetry(fn, attempts = 3) {
 const bridgeTgPathCache = new Map(); // fileId -> { filePath, expiresAt }
 const inFlightPartFetches = new Map(); // tgKey -> Promise<Buffer>
 
-// Bounded LIFO download semaphore (max 3 concurrent) — prevents Telegram CDN starvation & handles large photo folders
+// Bounded Priority-FIFO download semaphore (max 4 concurrent) — prevents head-of-line starvation & stalls
 const tgDownloadQueue = [];
 let activeTgDownloads = 0;
-const MAX_CONCURRENT_TG_DOWNLOADS = 3;
+const MAX_CONCURRENT_TG_DOWNLOADS = 4;
 
 function pumpTgDownloadQueue() {
+  const now = Date.now();
   while (activeTgDownloads < MAX_CONCURRENT_TG_DOWNLOADS && tgDownloadQueue.length > 0) {
-    const item = tgDownloadQueue.pop();
+    let pickIdx = tgDownloadQueue.findIndex(it => it.priority === 'fast');
+    if (pickIdx < 0) pickIdx = 0;
+    const [item] = tgDownloadQueue.splice(pickIdx, 1);
     if (item.isAborted && item.isAborted()) {
       item.reject(new Error('Request aborted'));
+      continue;
+    }
+    if (now - item.queuedAt > 15000) {
+      const busyErr = new Error('Download queue busy — retry shortly');
+      busyErr.statusCode = 503;
+      item.reject(busyErr);
       continue;
     }
     activeTgDownloads++;
@@ -968,11 +1015,35 @@ function pumpTgDownloadQueue() {
   }
 }
 
-function enqueueTelegramDownload(taskFn, isAborted = null) {
+function enqueueTelegramDownload(taskFn, isAborted = null, priority = 'normal') {
   if (isAborted && isAborted()) return Promise.reject(new Error('Request aborted'));
   return new Promise((resolve, reject) => {
-    tgDownloadQueue.push({ taskFn, isAborted, resolve, reject });
+    tgDownloadQueue.push({ taskFn, isAborted, priority, queuedAt: Date.now(), resolve, reject });
     pumpTgDownloadQueue();
+  });
+}
+
+function waitForDrainOrAbort(res, isAborted) {
+  if (res.destroyed || res.writableEnded || (isAborted && isAborted())) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      res.removeListener('drain', onDrain);
+      res.removeListener('close', onAbort);
+      res.removeListener('error', onAbort);
+      res.removeListener('finish', onAbort);
+      resolve(ok);
+    };
+    const onDrain = () => finish(!(isAborted && isAborted()));
+    const onAbort = () => finish(false);
+    res.once('drain', onDrain);
+    res.once('close', onAbort);
+    res.once('error', onAbort);
+    res.once('finish', onAbort);
   });
 }
 
@@ -1215,6 +1286,24 @@ async function supabaseRest(method, restPath, bodyObj = null, extraHeaders = {})
   return { ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, data };
 }
 
+async function supabaseRestPaginated(restPathBase, pageSize = 1000, maxRows = 50000) {
+  if (!bridgeConfig.supabaseUrl || !bridgeConfig.accessToken || !bridgeConfig.userId) {
+    return { ok: false, data: [] };
+  }
+  const all = [];
+  for (let offset = 0; offset < maxRows; offset += pageSize) {
+    const res = await supabaseRest('GET', restPathBase, null, {
+      Range: `${offset}-${offset + pageSize - 1}`
+    });
+    if (!res.ok || !Array.isArray(res.data)) {
+      return { ok: false, data: [] };
+    }
+    all.push(...res.data);
+    if (res.data.length < pageSize) break;
+  }
+  return { ok: true, data: all };
+}
+
 function encodeStoragePathForSupabase(fileRecord) {
   if (!fileRecord) return null;
   if (fileRecord.telegramFileId) {
@@ -1327,6 +1416,24 @@ const pendingMirrorFiles = new Map();
 const pendingMirrorFolders = new Map();
 let mirrorFlushTimer = null;
 
+async function supabaseRestBatchWithRetry(restPath, batch) {
+  let lastErrMsg = '';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await supabaseRest('POST', restPath, batch, {
+        Prefer: 'resolution=merge-duplicates,return=minimal'
+      });
+      if (res.ok) return true;
+      lastErrMsg = `HTTP ${res.status}`;
+    } catch (e) {
+      lastErrMsg = e?.message || 'network error';
+    }
+    if (attempt < 2) await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
+  }
+  console.warn(`[Cloud Drive] Supabase mirror batch failed (${restPath}): ${lastErrMsg}`);
+  return false;
+}
+
 function flushPendingSupabaseMirrors() {
   if (mirrorFlushTimer) {
     clearTimeout(mirrorFlushTimer);
@@ -1335,26 +1442,24 @@ function flushPendingSupabaseMirrors() {
   if (!bridgeConfig.userId || !bridgeConfig.accessToken) {
     pendingMirrorFiles.clear();
     pendingMirrorFolders.clear();
-    return;
+    return Promise.resolve();
   }
+  const promises = [];
   if (pendingMirrorFolders.size > 0) {
     const folderRows = Array.from(pendingMirrorFolders.values());
     pendingMirrorFolders.clear();
     for (let i = 0; i < folderRows.length; i += 80) {
-      supabaseRest('POST', 'vault_folders?on_conflict=id', folderRows.slice(i, i + 80), {
-        Prefer: 'resolution=merge-duplicates,return=minimal'
-      }).catch(() => { });
+      promises.push(supabaseRestBatchWithRetry('vault_folders?on_conflict=id', folderRows.slice(i, i + 80)));
     }
   }
   if (pendingMirrorFiles.size > 0) {
     const fileRows = Array.from(pendingMirrorFiles.values());
     pendingMirrorFiles.clear();
     for (let i = 0; i < fileRows.length; i += 80) {
-      supabaseRest('POST', 'vault_files?on_conflict=id', fileRows.slice(i, i + 80), {
-        Prefer: 'resolution=merge-duplicates,return=minimal'
-      }).catch(() => { });
+      promises.push(supabaseRestBatchWithRetry('vault_files?on_conflict=id', fileRows.slice(i, i + 80)));
     }
   }
+  return Promise.all(promises);
 }
 
 function scheduleMirrorFlush() {
@@ -1901,25 +2006,26 @@ function notifyWinFspVfsForget(folderIdOrIds = []) {
       if (rel) dirs.add(rel);
     }
   }
-  const bodyObj = {};
-  let idx = 1;
-  for (const d of dirs) {
-    bodyObj[`dir${idx === 1 ? '' : idx}`] = d;
-    idx++;
-    if (idx > 8) break;
-  }
-  const payload = JSON.stringify(bodyObj);
+  const refreshTargets = Array.from(dirs).slice(0, 4);
   for (const m of activeWinFspMounts.values()) {
     fetch(`http://127.0.0.1:${m.rcPort}/vfs/forget`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: payload,
+      body: '{}',
       signal: AbortSignal.timeout(2000)
     }).catch(() => { });
+    for (const d of refreshTargets) {
+      fetch(`http://127.0.0.1:${m.rcPort}/vfs/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dir: d, _async: true }),
+        signal: AbortSignal.timeout(2000)
+      }).catch(() => { });
+    }
   }
 }
 
-function stopWinFspMount(letterClean, callback) {
+function stopWinFspMount(letterClean, callback, { wipeCache = false } = {}) {
   const clean = String(letterClean || 'Z').replace(':', '').trim().toUpperCase();
   const fullLetter = `${clean}:`;
   const existing = activeWinFspMounts.get(clean);
@@ -1928,16 +2034,18 @@ function stopWinFspMount(letterClean, callback) {
     if (existing.proc && !existing.proc.killed) {
       try { existing.proc.kill('SIGTERM'); } catch { }
     }
-    if (existing.vfsCacheDir) {
+    if (wipeCache && existing.vfsCacheDir) {
       fs.rm(existing.vfsCacheDir, { recursive: true, force: true }, () => { });
     }
   }
-  const vfsDir = path.join(os.tmpdir(), `StorageBank-VfsCache-${clean}`);
-  fs.rm(vfsDir, { recursive: true, force: true }, () => { });
+  if (wipeCache) {
+    fs.rm(path.join(os.tmpdir(), `StorageBank-VfsCache-${clean}`), { recursive: true, force: true }, () => { });
+    fs.rm(path.join(LOCAL_APPDATA_DIR, 'StorageBank', `VfsCache-${clean}`), { recursive: true, force: true }, () => { });
+  }
 
   // Also terminate any orphaned rclone process holding this drive letter
   exec(
-    `powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='rclone.exe'\\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*mount :webdav: ${fullLetter}*' -or $_.CommandLine -like '*${fullLetter}*' -and $_.CommandLine -like '*StorageBank-VfsCache-${clean}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"`,
+    `powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='rclone.exe'\\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*mount :webdav: ${fullLetter}*' -or ($_.CommandLine -like '*${fullLetter}*' -and ($_.CommandLine -like '*VfsCache-${clean}*' -or $_.CommandLine -like '*StorageBank-VfsCache-${clean}*')) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"`,
     () => { if (callback) callback(); }
   );
 }
@@ -1969,7 +2077,7 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
 
   if (winfspDll && rcloneExe) {
     const rcPort = getRcPortForLetter(cleanLetter);
-    const vfsCacheDir = path.join(os.tmpdir(), `StorageBank-VfsCache-${cleanLetter}`);
+    const vfsCacheDir = path.join(LOCAL_APPDATA_DIR, 'StorageBank', `VfsCache-${cleanLetter}`);
     const allowedLetters = Array.from(new Set([
       cleanLetter,
       ...vaultState.mountedDrives.map(d => (d.driveLetter || '').replace(':', '').trim().toUpperCase()).filter(Boolean)
@@ -2004,21 +2112,23 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
           '--webdav-vendor', 'other',
           '--volname', volLabel,
           '--vfs-cache-mode', 'full',
-          '--vfs-cache-max-size', '1G',
-          '--vfs-cache-max-age', '30m',
+          '--vfs-cache-max-size', '2G',
+          '--vfs-cache-max-age', '24h',
           '--cache-dir', vfsCacheDir,
           '--vfs-read-chunk-size', '4M',
           '--vfs-read-chunk-size-limit', '32M',
           '--vfs-read-ahead', '128K',
           '--vfs-fast-fingerprint',
           '--buffer-size', '16M',
-          '--vfs-write-back', '1s',
-          '--dir-cache-time', '30s',
-          '--attr-timeout', '5s',
+          '--vfs-write-back', '500ms',
+          '--dir-cache-time', '5s',
+          '--attr-timeout', '2s',
           '--low-level-retries', '3',
           '--retries', '2',
-          '--transfers', '3',
-          '--checkers', '6',
+          '--transfers', '4',
+          '--checkers', '8',
+          '--contimeout', '15s',
+          '--timeout', '45s',
           '--no-modtime',
           '--rc',
           '--rc-addr', `127.0.0.1:${rcPort}`,
@@ -2032,7 +2142,7 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
         });
 
         const logPath = path.join(STORAGEBANK_DATA_DIR, `rclone-${cleanLetter}.log`);
-        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v7.1)\n`, 'utf8'); } catch { }
+        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v7.2)\n`, 'utf8'); } catch { }
         let errText = '';
         let logFlushPending = false;
         proc.stderr.on('data', (d) => {
@@ -2327,8 +2437,9 @@ function executeWindowsUnmount(driveLetter, callback) {
     unmountedList.forEach(d => publishDriveStateToSupabase({ ...d, status: 'unmounted', bridgeOnline: false, updatedAt: new Date().toISOString() }));
     const stopAll = async () => {
       for (const ltr of lettersToStop) {
-        await new Promise(resolve => stopWinFspMount(ltr, resolve));
+        await new Promise(resolve => stopWinFspMount(ltr, resolve, { wipeCache: true }));
       }
+      wipeAllPersistentVfsCaches();
       pruneStaleExplorerDrives([], () => {
         if (callback) callback();
       });
@@ -2371,7 +2482,7 @@ function executeWindowsUnmount(driveLetter, callback) {
     runBridgePsScript(psScript, () => {
       if (callback) callback();
     });
-  });
+  }, { wipeCache: true });
 }
 
 function publishDriveStateToSupabase(driveRecord) {
@@ -2472,7 +2583,7 @@ const server = http.createServer(async (req, res) => {
     cleanUrl = rawUrl.split('?')[0];
   }
 
-  res.setHeader('Server', 'StorageBank-CloudDrive/7.1');
+  res.setHeader('Server', 'StorageBank-CloudDrive/7.2');
   try {
     res.setHeader('DAV', '1, 2');
     res.setHeader('MS-Author-Via', 'DAV');
@@ -3162,15 +3273,22 @@ const server = http.createServer(async (req, res) => {
 
         // Zero-buffer fetch() streaming fast-path for uncached single-part Telegram files (with upstream Range passthrough)
         if (!cachedWhole && !targetFile.isChunked && targetFile.telegramFileId && BOT_TOKEN) {
+          const parsedReqRange = rangeHeader ? parseHttpRange(rangeHeader, metaSize || 512 * 1024) : null;
+          const isFastRange = Boolean(
+            parsedReqRange &&
+            parsedReqRange.isRange &&
+            !parsedReqRange.invalid &&
+            (parsedReqRange.end - parsedReqRange.start + 1) <= 512 * 1024
+          );
           await enqueueTelegramDownload(async () => {
             if (aborted) return;
             const ac = new AbortController();
             let timeoutTimer = null;
-            const resetStallTimer = (ms = 45000) => {
+            const resetStallTimer = (ms = 30000) => {
               if (timeoutTimer) clearTimeout(timeoutTimer);
               timeoutTimer = setTimeout(() => ac.abort(), ms);
             };
-            resetStallTimer(45000);
+            resetStallTimer(15000);
             const abortStream = () => {
               if (!res.writableEnded) {
                 aborted = true;
@@ -3189,6 +3307,7 @@ const server = http.createServer(async (req, res) => {
                 throw err;
               }
               if (aborted) return;
+              resetStallTimer(30000);
 
               const upStatus = upstreamRes.status === 206 ? 206 : 200;
               const upLen = parseInt(upstreamRes.headers.get('content-length') || '0', 10);
@@ -3219,7 +3338,7 @@ const server = http.createServer(async (req, res) => {
               const collected = shouldCacheWhole ? [] : null;
               let bytesWritten = 0;
               for await (const rawChunk of upstreamRes.body) {
-                resetStallTimer(45000);
+                resetStallTimer(30000);
                 if (aborted) {
                   try { ac.abort(); } catch { }
                   break;
@@ -3228,7 +3347,11 @@ const server = http.createServer(async (req, res) => {
                 bytesWritten += chunkBuf.length;
                 if (collected) collected.push(chunkBuf);
                 if (!res.write(chunkBuf)) {
-                  await new Promise(resolve => res.once('drain', resolve));
+                  const ok = await waitForDrainOrAbort(res, checkAborted);
+                  if (!ok) {
+                    try { ac.abort(); } catch { }
+                    break;
+                  }
                 }
               }
 
@@ -3250,7 +3373,7 @@ const server = http.createServer(async (req, res) => {
               if (timeoutTimer) clearTimeout(timeoutTimer);
               res.removeListener('close', abortStream);
             }
-          }, checkAborted);
+          }, checkAborted, isFastRange ? 'fast' : 'normal');
           return;
         }
 
@@ -3328,7 +3451,8 @@ const server = http.createServer(async (req, res) => {
 
               if (collectedForCache) collectedForCache.push(outSlice);
               if (!res.write(outSlice)) {
-                await new Promise(resolve => res.once('drain', resolve));
+                const ok = await waitForDrainOrAbort(res, checkAborted);
+                if (!ok) break;
               }
             }
             if (!aborted && collectedForCache && collectedForCache.length > 0) {
@@ -3397,6 +3521,11 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         if (aborted) return;
         if (!res.headersSent) {
+          if (err?.statusCode === 503) {
+            res.setHeader('Retry-After', '1');
+            res.writeHead(503);
+            return res.end(err.message);
+          }
           res.writeHead(500);
           return res.end(err.message);
         }
@@ -3531,6 +3660,7 @@ const server = http.createServer(async (req, res) => {
         lastSyncPayloadSig = '';
         pendingExplorerEvents.push({ type: 'UPSERT_FILE', file: { ...vaultState.files[idx] } });
         mirrorFileUpsertToSupabase(vaultState.files[idx]);
+        flushPendingSupabaseMirrors();
         schedulePersistState();
       };
 
@@ -3817,6 +3947,9 @@ const server = http.createServer(async (req, res) => {
           }
         }
         commitPutResponseAndState(fileRecord, skipPlaceholderRefresh);
+        if (!spilledPath && buffer.length > 0) {
+          writeReadCacheAsync(targetFileId.toLowerCase(), buffer);
+        }
         if (buffer.length > 0 && canStreamCloud && targetFileId !== fileId) {
           pendingBackgroundUploadIds.delete(fileId);
           pendingBackgroundUploadIds.add(targetFileId);
@@ -4302,13 +4435,13 @@ async function runHeadlessSupabaseReconcile() {
       }
     }
 
-    // 2. If browser tab is closed/inactive (> 5s since last /api/sync), keep vault & cloud quota live straight from Supabase!
+    // 2. Keep local vault & cloud quota live straight from Supabase regardless of browser poll state
     const hasPending = pendingExplorerEvents.length > 0 || (Date.now() - lastExplorerMutationAt < 5000);
-    if (!hasPending && Date.now() - lastBrowserSyncAt > 5000) {
+    if (!hasPending) {
       const [profRes, filesRes, foldersRes] = await Promise.all([
         supabaseRest('GET', `profiles?id=eq.${encodeURIComponent(bridgeConfig.userId)}&select=plan&limit=1`),
-        supabaseRest('GET', `vault_files?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&select=*&order=id.asc&limit=2000`),
-        supabaseRest('GET', `vault_folders?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&select=*&order=id.asc&limit=2000`)
+        supabaseRestPaginated(`vault_files?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&select=*&order=id.asc`),
+        supabaseRestPaginated(`vault_folders?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&select=*&order=id.asc`)
       ]);
 
       if (profRes.ok && Array.isArray(profRes.data) && profRes.data[0]?.plan) {
@@ -4319,7 +4452,7 @@ async function runHeadlessSupabaseReconcile() {
         let remoteSig = `${vaultState.planName}:${filesRes.data.length}:${foldersRes.data.length}`;
         for (let i = 0; i < filesRes.data.length; i++) {
           const rf = filesRes.data[i];
-          remoteSig += `|f:${rf.id}:${rf.updated_at || ''}:${rf.size || 0}`;
+          remoteSig += `|f:${rf.id}:${rf.updated_at || ''}:${rf.size || 0}:${rf.storage_path ? 1 : 0}`;
         }
         for (let i = 0; i < foldersRes.data.length; i++) {
           const rd = foldersRes.data[i];
@@ -4408,11 +4541,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v7.0] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v7.0] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Native Virtual NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v7.0] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
-  console.log(`[StorageBank Cloud Drive v7.0] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v7.0] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v7.2] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v7.2] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Native Virtual NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v7.2] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
+  console.log(`[StorageBank Cloud Drive v7.2] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v7.2] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();
@@ -4433,14 +4566,13 @@ server.listen(PORT, '127.0.0.1', () => {
     pruneStaleExplorerDrives([], () => { });
   }
 
-  setInterval(runHeadlessSupabaseReconcile, 3500);
+  setInterval(runHeadlessSupabaseReconcile, 2500);
   setTimeout(runHeadlessSupabaseReconcile, 1200);
 });
 
 function shutdownWinFspMountsSync() {
   for (const [ltr, m] of activeWinFspMounts.entries()) {
     try { if (m.proc && !m.proc.killed) m.proc.kill('SIGTERM'); } catch { }
-    try { if (m.vfsCacheDir) fs.rmSync(m.vfsCacheDir, { recursive: true, force: true }); } catch { }
     activeWinFspMounts.delete(ltr);
   }
 }
@@ -4449,13 +4581,11 @@ process.on('SIGINT', () => {
   shutdownWinFspMountsSync();
   flushPendingSupabaseMirrors();
   writePersistedStateSync();
-  clearAllReadCache();
   process.exit(0);
 });
 process.on('SIGTERM', () => {
   shutdownWinFspMountsSync();
   flushPendingSupabaseMirrors();
   writePersistedStateSync();
-  clearAllReadCache();
   process.exit(0);
 });
