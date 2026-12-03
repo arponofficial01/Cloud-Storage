@@ -144,16 +144,17 @@ try { Start-Service -Name "WinFsp.Launcher" -ErrorAction SilentlyContinue } catc
 
 # 2. Ensure Rclone VFS binary is available
 function Find-RcloneExe {
-    $cands = @(
-        "$env:LOCALAPPDATA\StorageBank\bin\rclone.exe",
-        (Get-Command rclone -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-        "$env:LOCALAPPDATA\Microsoft\WinGet\Links\rclone.exe",
-        "$env:ProgramFiles\rclone\rclone.exe",
-        "$env:ProgramData\chocolatey\bin\rclone.exe"
-    )
-    foreach ($c in $cands) { if ($c -and (Test-Path $c)) { return $c } }
+    $localRc = "$env:LOCALAPPDATA\StorageBank\bin\rclone.exe"
+    if (Test-Path $localRc) { return $localRc }
     $wgPkg = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Rclone.Rclone*" -Filter "rclone.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
     if ($wgPkg -and (Test-Path $wgPkg)) { return $wgPkg }
+    $cands = @(
+        "$env:LOCALAPPDATA\Microsoft\WinGet\Links\rclone.exe",
+        "$env:ProgramFiles\rclone\rclone.exe",
+        "$env:ProgramData\chocolatey\bin\rclone.exe",
+        (Get-Command rclone -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+    )
+    foreach ($c in $cands) { if ($c -and (Test-Path $c)) { return $c } }
     return $null
 }
 

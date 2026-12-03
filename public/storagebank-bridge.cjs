@@ -1,4 +1,4 @@
-// StorageBank Native Windows Cloud Drive Engine (v7.7 — Zero-Glitch Native WinFsp NTFS)
+// StorageBank Native Windows Cloud Drive Engine (v7.8 — Zero-Glitch Native WinFsp NTFS)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true kernel NTFS drive (Z:) under "This PC > Devices and drives" via WinFsp + Rclone VFS
 // - Auto-purges ALL legacy/ghost 512 GB Explorer shortcuts & binds minimal <=512 MB rolling local cache
@@ -7,10 +7,19 @@
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
-const { exec, execFile, spawn } = require('child_process');
+const { exec, execFile, execSync, spawn } = require('child_process');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+
+const IS_BRIDGE_ELEVATED = (() => {
+  try {
+    execSync('net session', { stdio: 'ignore', windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 const KEEP_ALIVE_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 48, keepAliveMsecs: 15000 });
 const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 48, keepAliveMsecs: 15000 });
@@ -2043,17 +2052,10 @@ function findWinFspDll() {
 
 function findRcloneExe() {
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  const candidates = [
-    path.join(localAppData, 'StorageBank', 'bin', 'rclone.exe'),
-    path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'rclone.exe'),
-    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'rclone', 'rclone.exe'),
-    path.join(process.env.ProgramData || 'C:\\ProgramData', 'chocolatey', 'bin', 'rclone.exe')
-  ];
-  for (const p of candidates) {
-    try {
-      if (p && fs.existsSync(p)) return p;
-    } catch { }
-  }
+  const portableBin = path.join(localAppData, 'StorageBank', 'bin', 'rclone.exe');
+  try {
+    if (portableBin && fs.existsSync(portableBin)) return portableBin;
+  } catch { }
   try {
     const wgPkgDir = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
     if (fs.existsSync(wgPkgDir)) {
@@ -2069,6 +2071,16 @@ function findRcloneExe() {
       }
     }
   } catch { }
+  const candidates = [
+    path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'rclone.exe'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'rclone', 'rclone.exe'),
+    path.join(process.env.ProgramData || 'C:\\ProgramData', 'chocolatey', 'bin', 'rclone.exe')
+  ];
+  for (const p of candidates) {
+    try {
+      if (p && fs.existsSync(p)) return p;
+    } catch { }
+  }
   const pathEnv = String(process.env.PATH || '').split(path.delimiter);
   for (const dir of pathEnv) {
     if (!dir) continue;
@@ -2153,7 +2165,28 @@ function stopWinFspMount(letterClean, callback, { wipeCache = false } = {}) {
   );
 }
 
-function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = true, config = null }, callback) {
+let startupMountTimer = null;
+let mountOpChain = Promise.resolve();
+
+function executeWindowsMount(options, callback) {
+  if (startupMountTimer) {
+    clearTimeout(startupMountTimer);
+    startupMountTimer = null;
+  }
+  mountOpChain = mountOpChain
+    .then(() => new Promise((resolve) => {
+      executeWindowsMountImpl(options, (err, rec) => {
+        try {
+          if (callback) callback(err, rec);
+        } finally {
+          resolve();
+        }
+      });
+    }))
+    .catch(() => { });
+}
+
+function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplorer = true, config = null }, callback) {
   if (config && typeof config === 'object') {
     saveBridgeConfig(config);
     if (config.userId) switchUserVaultIfNeeded(config.userId);
@@ -2274,25 +2307,27 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
         });
 
         const logPath = path.join(STORAGEBANK_DATA_DIR, `rclone-${cleanLetter}.log`);
-        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v7.7 Zero-Glitch)\n`, 'utf8'); } catch { }
+        const logHeader = `[${new Date().toISOString()}] pid=${proc.pid || 0} elevated=${IS_BRIDGE_ELEVATED} rclone=${rcloneExe}\n`;
+        try { fs.writeFileSync(logPath, `${logHeader}rclone vfs mount starting on ${fullLetter} (v7.8)\n`, 'utf8'); } catch { }
         let errText = '';
-        let logFlushPending = false;
+        let logFlushTimer = null;
         proc.stderr.on('data', (d) => {
           errText = (errText + d.toString('utf8')).slice(-8192);
-          if (!logFlushPending) {
-            logFlushPending = true;
-            setTimeout(() => {
-              logFlushPending = false;
-              try { fs.writeFileSync(logPath, errText, 'utf8'); } catch { }
+          if (!logFlushTimer) {
+            logFlushTimer = setTimeout(() => {
+              logFlushTimer = null;
+              try { fs.writeFileSync(logPath, logHeader + errText, 'utf8'); } catch { }
             }, 600);
           }
         });
         proc.on('exit', (code) => {
+          if (logFlushTimer) {
+            clearTimeout(logFlushTimer);
+            logFlushTimer = null;
+          }
           const cur = activeWinFspMounts.get(cleanLetter);
           if (cur && cur.proc === proc) activeWinFspMounts.delete(cleanLetter);
-          if (errText) {
-            try { fs.writeFileSync(logPath, `[exit=${code}] ${errText}`, 'utf8'); } catch { }
-          }
+          try { fs.writeFileSync(logPath, `${logHeader}[exit=${code}]\n${errText}`, 'utf8'); } catch { }
         });
 
         activeWinFspMounts.set(cleanLetter, {
@@ -2303,12 +2338,13 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
           allowedLetters: [cleanLetter]
         });
 
-        // Wait up to 6s for native WinFsp NTFS volume to register with Windows kernel
+        // Wait up to 10s for native WinFsp NTFS volume to register with Windows kernel
         let polls = 0;
         const waitMountReady = () => {
           let mountedOk = false;
           try { mountedOk = fs.existsSync(`${fullLetter}\\`); } catch { }
-          if (mountedOk || polls >= 24) {
+          const exitedEarly = proc.exitCode !== null;
+          if (mountedOk || exitedEarly || polls >= 40) {
             const driveId = bridgeConfig.userId
               ? `pc_drive_${bridgeConfig.userId}_${DEVICE_ID}_${cleanLetter}`
               : `drive-${DEVICE_ID}-${cleanLetter}`;
@@ -2343,7 +2379,10 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
               exec(`explorer.exe "${fullLetter}\\"`, () => { });
             }
             if (callback) {
-              callback(mountedOk ? null : new Error('WinFsp volume did not respond within 6s; check rclone log'), driveRecord);
+              const failErr = mountedOk
+                ? null
+                : new Error(exitedEarly ? `rclone exited with code ${proc.exitCode}` : 'WinFsp volume did not respond within 10s; check rclone log');
+              callback(failErr, driveRecord);
             }
             return;
           }
@@ -2752,9 +2791,17 @@ const server = http.createServer(async (req, res) => {
         }));
         const hasWinFsp = Boolean(findWinFspDll());
         const hasRclone = Boolean(findRcloneExe());
+        const mountedLetters = [];
+        for (const ltr of activeWinFspMounts.keys()) {
+          try { if (fs.existsSync(`${ltr}:\\`)) mountedLetters.push(ltr); } catch { }
+        }
         res.writeHead(200);
         return res.end(JSON.stringify({
           online: true,
+          bridgeVersion: '7.8',
+          isElevated: IS_BRIDGE_ELEVATED,
+          mountedReady: mountedLetters.length > 0,
+          mountedLetters,
           port: PORT,
           endpoint: `http://127.0.0.1:${PORT}/vault`,
           deviceId: DEVICE_ID,
@@ -2927,6 +2974,10 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (method === 'POST' && cleanUrl === '/api/unmount') {
+        if (startupMountTimer) {
+          clearTimeout(startupMountTimer);
+          startupMountTimer = null;
+        }
         const chunks = [];
         req.on('data', c => chunks.push(c));
         req.on('end', () => {
@@ -2941,6 +2992,23 @@ const server = http.createServer(async (req, res) => {
             res.end(JSON.stringify({ ok: false, error: e.message }));
           }
         });
+        return;
+      }
+
+      if (method === 'POST' && cleanUrl === '/api/shutdown') {
+        req.resume();
+        if (startupMountTimer) {
+          clearTimeout(startupMountTimer);
+          startupMountTimer = null;
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true, shuttingDown: true, isElevated: IS_BRIDGE_ELEVATED }));
+        setTimeout(() => {
+          shutdownWinFspMountsSync();
+          flushPendingSupabaseMirrors();
+          writePersistedStateSync();
+          process.exit(0);
+        }, 120);
         return;
       }
 
@@ -4727,23 +4795,26 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v7.7] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v7.7] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Zero-Glitch Native NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v7.7] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
-  console.log(`[StorageBank Cloud Drive v7.7] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v7.7] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v7.8] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v7.8] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Zero-Glitch Native NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v7.8] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED}`);
+  console.log(`[StorageBank Cloud Drive v7.8] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v7.8] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();
   const activeDrives = (vaultState.mountedDrives || []).filter(d => d && d.status !== 'unmounted' && d.driveLetter).slice(0, 1);
   if (activeDrives.length > 0) {
     const d = activeDrives[0];
-    executeWindowsMount({
-      driveLetter: d.driveLetter,
-      driveName: d.name || vaultState.driveName || 'StorageBank Cloud',
-      planName: vaultState.planName,
-      openExplorer: false
-    });
+    startupMountTimer = setTimeout(() => {
+      startupMountTimer = null;
+      executeWindowsMount({
+        driveLetter: d.driveLetter,
+        driveName: d.name || vaultState.driveName || 'StorageBank Cloud',
+        planName: vaultState.planName,
+        openExplorer: false
+      });
+    }, 1500);
   } else {
     // Clean any leftover/inactive ghost CLSIDs in Explorer while respecting empty unmounted state
     pruneStaleExplorerDrives([], () => { });
