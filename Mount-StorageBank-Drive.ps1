@@ -20,15 +20,35 @@ Write-Host ""
 $binDir = Join-Path $env:LOCALAPPDATA "StorageBank\bin"
 if (!(Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
 
-# Clean up any legacy WebDAV mapping or ghost StorageBank CLSIDs
+# Clean up any legacy WebDAV mapping or ghost StorageBank CLSIDs (including legacy 512 GB shortcuts)
 cmd /c "net use $Letter /delete /y >nul 2>&1"
 cmd /c "subst $Letter /d >nul 2>&1"
-Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\MyComputer\NameSpace" -ErrorAction SilentlyContinue | ForEach-Object {
-    if ($_.PSChildName -match '^\{B9E83A14-46C1-4D56-8A33-87E7BC8528[0-9A-Fa-f]{2}\}$') {
-        Remove-Item $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item "HKCU:\Software\Classes\CLSID\$($_.PSChildName)" -Recurse -Force -ErrorAction SilentlyContinue
+foreach ($nuLine in (cmd /c "net use" 2>$null)) {
+    if ($nuLine -match '([A-Z]):\s+.*(127\.0\.0\.1@8080|DavWWWRoot)') {
+        cmd /c "net use $($Matches[1]): /delete /y >nul 2>&1"
     }
 }
+foreach ($nsRoot in @("HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\MyComputer\NameSpace", "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace")) {
+    Get-ChildItem $nsRoot -ErrorAction SilentlyContinue | ForEach-Object {
+        $cid = $_.PSChildName
+        $cp = "HKCU:\Software\Classes\CLSID\$cid"
+        $p = Get-ItemProperty -Path $cp -ErrorAction SilentlyContinue
+        $tip = "$($p.'(default)') $($p.LocalizedString) $($p.InfoTip) $($_.GetValue(''))"
+        $tgt = "$((Get-ItemProperty -Path "$cp\Instance\InitPropertyBag" -ErrorAction SilentlyContinue).TargetFolderPath)"
+        if ($cid -match '^\{B9E83A14-46C1-4D56-8A33-87E7BC8528[0-9A-Fa-f]{2}\}$' -or $tip -match 'StorageBank' -or $tgt -match '127\.0\.0\.1@8080|DavWWWRoot\\vault') {
+            Remove-Item $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item $cp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+for ($code = 65; $code -le 90; $code++) {
+    $hexL = $code.ToString('X2')
+    Remove-Item "HKCU:\Software\Classes\CLSID\{B9E83A14-46C1-4D56-8A33-87E7BC8528$hexL}" -Recurse -Force -ErrorAction SilentlyContinue
+}
+try {
+    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class SbShNotifyMount { [DllImport("shell32.dll")] public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2); }' -ErrorAction SilentlyContinue
+    [SbShNotifyMount]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+} catch {}
 
 # 1. Ensure WinFsp signed kernel driver is installed (1-time setup per PC)
 function Find-WinFspDll {

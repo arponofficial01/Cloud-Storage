@@ -1,9 +1,8 @@
-// StorageBank Native Windows Cloud Drive Engine (v7.5 — Isolated Per-PC NTFS Cloud Drive, 50/50 Split Quota)
+// StorageBank Native Windows Cloud Drive Engine (v7.7 — Zero-Glitch Native WinFsp NTFS)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true kernel NTFS drive (Z:) under "This PC > Devices and drives" via WinFsp + Rclone VFS
-// - Auto-prunes removed/inactive ghost Explorer drives locally & across devices via Supabase
-// - Native kernel byte-range ReadFile/WriteFile streaming, instant VFS forget/refresh, 2 GB persistent SSD cache
-// - Multi-photo & bidirectional sync engine: deadlock-free drain guards, Priority-FIFO queue, fetch/FormData uploads & paginated reconcile
+// - Auto-purges ALL legacy/ghost 512 GB Explorer shortcuts & binds minimal <=512 MB rolling local cache
+// - Smooth 128K-8M adaptive VFS streaming, 0777 execute permissions, zero background polling/F5 storms
 
 const http = require('http');
 const https = require('https');
@@ -342,6 +341,7 @@ function switchUserVaultIfNeeded(incomingUserId) {
     vaultState.mountedDrives = [];
     pendingExplorerEvents.length = 0;
     lastSyncPayloadSig = '';
+    initialCloudHydrateDone = false;
     vaultIndexDirty = true;
   }
   vaultState.userId = incomingUserId;
@@ -367,7 +367,14 @@ function loadPersistedState() {
         vaultState.folders = s.folders.filter(fd => fd && isThisPcDriveId(fd.id));
       }
       if (Array.isArray(s.files)) {
-        vaultState.files = s.files.filter(f => f && isThisPcDriveId(f.id));
+        vaultState.files = s.files.filter(f =>
+          f &&
+          isThisPcDriveId(f.id) &&
+          (Number(f.size || 0) === 0 ||
+            Boolean(f.telegramFileId) ||
+            (Array.isArray(f.parts) && f.parts.length > 0) ||
+            Boolean(f.storagePath))
+        );
       }
       vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
       if (Array.isArray(s.mountedDrives)) {
@@ -435,7 +442,7 @@ function schedulePersistState() {
   persistStateTimer = setTimeout(() => {
     persistStateTimer = null;
     writePersistedStateAsync();
-  }, 1500);
+  }, 6000);
 }
 
 loadPersistedState();
@@ -1049,10 +1056,10 @@ async function withBridgeRetry(fn, attempts = 3) {
 const bridgeTgPathCache = new Map(); // fileId -> { filePath, expiresAt }
 const inFlightPartFetches = new Map(); // tgKey -> Promise<Buffer>
 
-// Bounded Priority-FIFO download semaphore (max 4 concurrent) — prevents head-of-line starvation & stalls
+// Bounded Priority-FIFO download semaphore (6 concurrent streams, 60s wait window)
 const tgDownloadQueue = [];
 let activeTgDownloads = 0;
-const MAX_CONCURRENT_TG_DOWNLOADS = 4;
+const MAX_CONCURRENT_TG_DOWNLOADS = 6;
 
 function pumpTgDownloadQueue() {
   const now = Date.now();
@@ -1064,7 +1071,7 @@ function pumpTgDownloadQueue() {
       item.reject(new Error('Request aborted'));
       continue;
     }
-    if (now - item.queuedAt > 15000) {
+    if (now - item.queuedAt > 60000) {
       const busyErr = new Error('Download queue busy — retry shortly');
       busyErr.statusCode = 503;
       item.reject(busyErr);
@@ -1373,7 +1380,12 @@ async function supabaseRestPaginated(restPathBase, pageSize = 1000, maxRows = 50
 function encodeStoragePathForSupabase(fileRecord) {
   if (!fileRecord) return null;
   if (fileRecord.telegramFileId) {
+    const hasPackMeta =
+      Number.isFinite(fileRecord.packOffset) &&
+      Number.isFinite(fileRecord.packLength) &&
+      fileRecord.packLength >= 0;
     const hasRich = Boolean(
+      hasPackMeta ||
       (fileRecord.isChunked && Array.isArray(fileRecord.parts)) ||
       fileRecord.isEncrypted ||
       fileRecord.originalName ||
@@ -1384,6 +1396,7 @@ function encodeStoragePathForSupabase(fileRecord) {
       ? JSON.stringify({
         tg: fileRecord.telegramFileId,
         msg: fileRecord.telegramMessageId || null,
+        ...(hasPackMeta ? { off: fileRecord.packOffset, len: fileRecord.packLength } : {}),
         ...(fileRecord.isChunked && Array.isArray(fileRecord.parts) ? { parts: fileRecord.parts } : {}),
         ...(fileRecord.isEncrypted ? { enc: true, origName: fileRecord.originalName || null, origMime: fileRecord.originalMime || null } : {}),
         ...(fileRecord.sha256 ? { sha256: fileRecord.sha256 } : {})
@@ -1634,7 +1647,7 @@ function writeExplorerHelperScripts() {
     const startBridgeVbs = path.join(STORAGEBANK_DATA_DIR, 'Start-StorageBank-Bridge.vbs');
     const vbsBridgeContent = [
       'Set objShell = CreateObject("WScript.Shell")',
-      `strCmd = """${nodeExe}"" ""${bridgeScriptPath}"""`,
+      `strCmd = Chr(34) & "${nodeExe}" & Chr(34) & " " & Chr(34) & "${bridgeScriptPath}" & Chr(34)`,
       'objShell.Run strCmd, 0, False'
     ].join('\r\n');
     fs.writeFileSync(startBridgeVbs, vbsBridgeContent, 'ascii');
@@ -1925,6 +1938,8 @@ function flushExplorerDirRefresh() {
 }
 
 function scheduleExplorerDirRefresh(folderIdOrIds) {
+  // Native WinFsp NTFS notifies Windows Explorer at kernel level; skip COM F5 spam to prevent flicker/freezes
+  if (activeWinFspMounts.size > 0) return;
   ensureShellNotifyHelper();
   const list = Array.isArray(folderIdOrIds) ? folderIdOrIds : [folderIdOrIds];
   for (const fid of list) {
@@ -1945,25 +1960,47 @@ function buildPruneGhostCmds(allowedLetters = []) {
   const allowedList = allowedLetters.map(l => `'${String(l).replace(':', '').trim().toUpperCase()}'`).join(',');
   return [
     `$allowed = @(${allowedList})`,
-    `Get-ChildItem "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace" -ErrorAction SilentlyContinue | ForEach-Object {`,
-    `  if ($_.PSChildName -match '^\\{B9E83A14-46C1-4D56-8A33-87E7BC8528([0-9A-Fa-f]{2})\\}$') {`,
-    `    $ch = [char][Convert]::ToInt32($Matches[1], 16)`,
-    `    $chrStr = ([string]$ch).ToUpper()`,
-    `    if ($allowed -notcontains $chrStr) {`,
-    `      Remove-Item $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue`,
-    `      Remove-Item "HKCU:\\Software\\Classes\\CLSID\\$($_.PSChildName)" -Recurse -Force -ErrorAction SilentlyContinue`,
-    `      Remove-Item "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons\\$chrStr" -Recurse -Force -ErrorAction SilentlyContinue`,
-    `      cmd /c "net use $($chrStr): /delete /y >nul 2>&1"`,
+    `function Test-SbClsidMatch($clsidName) {`,
+    `  $cp = "HKCU:\\Software\\Classes\\CLSID\\$clsidName"`,
+    `  if (!(Test-Path $cp)) { return $false }`,
+    `  $p = Get-ItemProperty -Path $cp -ErrorAction SilentlyContinue`,
+    `  $tip = "$($p.'(default)') $($p.LocalizedString) $($p.InfoTip)"`,
+    `  $ip = Get-ItemProperty -Path "$cp\\Instance\\InitPropertyBag" -ErrorAction SilentlyContinue`,
+    `  $tgt = "$($ip.TargetFolderPath)"`,
+    `  return ($tip -match 'StorageBank' -or $tgt -match '127\\.0\\.0\\.1@8080|DavWWWRoot\\\\vault')`,
+    `}`,
+    `foreach ($nsRoot in @("HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace", "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace")) {`,
+    `  Get-ChildItem $nsRoot -ErrorAction SilentlyContinue | ForEach-Object {`,
+    `    $cid = $_.PSChildName`,
+    `    if ($cid -match '^\\{B9E83A14-46C1-4D56-8A33-87E7BC8528([0-9A-Fa-f]{2})\\}$') {`,
+    `      $chrStr = ([string][char][Convert]::ToInt32($Matches[1], 16)).ToUpper()`,
+    `      if ($allowed -notcontains $chrStr) {`,
+    `        Remove-Item $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue`,
+    `        Remove-Item "HKCU:\\Software\\Classes\\CLSID\\$cid" -Recurse -Force -ErrorAction SilentlyContinue`,
+    `        Remove-Item "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons\\$chrStr" -Recurse -Force -ErrorAction SilentlyContinue`,
+    `        cmd /c "net use $($chrStr): /delete /y >nul 2>&1"`,
+    `      }`,
+    `    } elseif ((Test-SbClsidMatch $cid) -or ("$($_.GetValue(''))" -match 'StorageBank')) {`,
+    `      $defStr = "$((Get-ItemProperty "HKCU:\\Software\\Classes\\CLSID\\$cid" -ErrorAction SilentlyContinue).'(default)') $($_.GetValue(''))"`,
+    `      $ltrMatch = if ($defStr -match '\\(([A-Za-z]):\\)') { $Matches[1].ToUpper() } else { '' }`,
+    `      if (-not $ltrMatch -or $allowed -notcontains $ltrMatch) {`,
+    `        Remove-Item $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue`,
+    `        Remove-Item "HKCU:\\Software\\Classes\\CLSID\\$cid" -Recurse -Force -ErrorAction SilentlyContinue`,
+    `      }`,
     `    }`,
     `  }`,
     `}`,
-    `Get-ChildItem "HKCU:\\Software\\Classes\\CLSID" -ErrorAction SilentlyContinue | ForEach-Object {`,
-    `  if ($_.PSChildName -match '^\\{B9E83A14-46C1-4D56-8A33-87E7BC8528([0-9A-Fa-f]{2})\\}$') {`,
-    `    $ch = [char][Convert]::ToInt32($Matches[1], 16)`,
-    `    $chrStr = ([string]$ch).ToUpper()`,
-    `    if ($allowed -notcontains $chrStr) {`,
-    `      Remove-Item $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue`,
-    `    }`,
+    `for ($code = 65; $code -le 90; $code++) {`,
+    `  $chrStr = [string][char]$code`,
+    `  if ($allowed -notcontains $chrStr) {`,
+    `    $hexL = $code.ToString('X2')`,
+    `    Remove-Item "HKCU:\\Software\\Classes\\CLSID\\{B9E83A14-46C1-4D56-8A33-87E7BC8528$hexL}" -Recurse -Force -ErrorAction SilentlyContinue`,
+    `  }`,
+    `}`,
+    `foreach ($nuLine in (cmd /c "net use" 2>$null)) {`,
+    `  if ($nuLine -match '([A-Z]):\\s+.*(127\\.0\\.0\\.1@8080|DavWWWRoot)') {`,
+    `    $nuLtr = $Matches[1].ToUpper()`,
+    `    if ($allowed -notcontains $nuLtr) { cmd /c "net use $($nuLtr): /delete /y >nul 2>&1" }`,
     `  }`,
     `}`
   ].join('\r\n');
@@ -2210,14 +2247,14 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
           '--vfs-cache-max-size', '512M',
           '--vfs-cache-max-age', '1h',
           '--cache-dir', vfsCacheDir,
-          '--vfs-read-chunk-size', '4M',
-          '--vfs-read-chunk-size-limit', '32M',
-          '--vfs-read-ahead', '128K',
+          '--vfs-read-chunk-size', '128K',
+          '--vfs-read-chunk-size-limit', '8M',
+          '--vfs-read-ahead', '256K',
           '--vfs-fast-fingerprint',
           '--buffer-size', '16M',
-          '--vfs-write-back', '500ms',
-          '--dir-cache-time', '5s',
-          '--attr-timeout', '2s',
+          '--vfs-write-back', '1s',
+          '--dir-cache-time', '5m',
+          '--attr-timeout', '30s',
           '--low-level-retries', '3',
           '--retries', '2',
           '--transfers', '4',
@@ -2237,7 +2274,7 @@ function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = 
         });
 
         const logPath = path.join(STORAGEBANK_DATA_DIR, `rclone-${cleanLetter}.log`);
-        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v7.5)\n`, 'utf8'); } catch { }
+        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v7.7 Zero-Glitch)\n`, 'utf8'); } catch { }
         let errText = '';
         let logFlushPending = false;
         proc.stderr.on('data', (d) => {
@@ -2489,6 +2526,9 @@ function updateMountedDrivesStorageSubtitle() {
   if (sig === lastSyncedQuotaSig) return;
   lastSyncedQuotaSig = sig;
   schedulePersistState();
+
+  // WinFsp native kernel NTFS drives display live free/total space natively; avoid spawning powershell.exe
+  if (activeWinFspMounts.size > 0) return;
 
   if (subtitleUpdateTimer) clearTimeout(subtitleUpdateTimer);
   subtitleUpdateTimer = setTimeout(() => {
@@ -3291,7 +3331,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         const fileCacheKey = targetFile.id.toLowerCase();
-        const tgCacheKey = (!targetFile.isChunked && targetFile.telegramFileId)
+        const tgCacheKey = (!targetFile.isChunked && !Number.isFinite(targetFile.packOffset) && targetFile.telegramFileId)
           ? `tg:${targetFile.telegramFileId.toLowerCase()}`
           : null;
         let cachedWhole =
@@ -3350,6 +3390,50 @@ const server = http.createServer(async (req, res) => {
         }
 
         const checkAborted = () => aborted;
+
+        // Cloud Pack byte-range extraction ({ off, len } inside shared <=4.2 MB Cloud Pack)
+        const hasPackRange =
+          !cachedWhole &&
+          !targetFile.isChunked &&
+          Boolean(targetFile.telegramFileId) &&
+          Number.isFinite(targetFile.packOffset) &&
+          Number.isFinite(targetFile.packLength) &&
+          targetFile.packLength >= 0;
+
+        if (hasPackRange) {
+          const packBuf = targetFile.packLength > 0
+            ? await fetchBufferFromTelegramCloud(targetFile.telegramFileId, checkAborted)
+            : Buffer.alloc(0);
+          if (aborted) return;
+          const sliced = packBuf.subarray(targetFile.packOffset, targetFile.packOffset + targetFile.packLength);
+          const unpackedBuf = Buffer.from(sliced);
+          if (unpackedBuf.length > 0) {
+            cacheBufferInRam(fileCacheKey, unpackedBuf);
+          }
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Type', contentType);
+          res.setHeader('ETag', `"${targetFile.id}-${unpackedBuf.length}"`);
+          res.setHeader('Last-Modified', lastModUtc);
+          res.setHeader('Cache-Control', 'private, max-age=300');
+          if (rangeHeader && unpackedBuf.length > 0) {
+            const parsedRange = parseHttpRange(rangeHeader, unpackedBuf.length);
+            if (parsedRange.invalid) {
+              res.setHeader('Content-Range', `bytes */${unpackedBuf.length}`);
+              res.writeHead(416);
+              return res.end();
+            }
+            if (parsedRange.isRange) {
+              const slice = unpackedBuf.subarray(parsedRange.start, parsedRange.end + 1);
+              res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${unpackedBuf.length}`);
+              res.setHeader('Content-Length', slice.length);
+              res.writeHead(206);
+              return res.end(slice);
+            }
+          }
+          res.setHeader('Content-Length', unpackedBuf.length);
+          res.writeHead(200);
+          return res.end(unpackedBuf);
+        }
 
         // Zero-buffer fetch() streaming fast-path for uncached single-part Telegram files (with upstream Range passthrough)
         if (!cachedWhole && !targetFile.isChunked && targetFile.telegramFileId && BOT_TOKEN) {
@@ -4453,6 +4537,8 @@ function parseSupabaseStoragePath(rawPath) {
   let telegramMessageId = null;
   let parts = null;
   let isChunked = false;
+  let packOffset = null;
+  let packLength = null;
   let storagePath = rawPath || null;
 
   if (typeof rawPath === 'string' && rawPath.startsWith('tg:')) {
@@ -4468,25 +4554,40 @@ function parseSupabaseStoragePath(rawPath) {
         telegramMessageId = parsed.msg || null;
         parts = Array.isArray(parsed.parts) ? parsed.parts : null;
         isChunked = Boolean(parts && parts.length > 0);
+        if (Number.isFinite(parsed.off) && Number.isFinite(parsed.len) && parsed.len >= 0) {
+          packOffset = parsed.off;
+          packLength = parsed.len;
+        }
         storagePath = null;
       }
     } catch { }
   }
-  return { storageProvider, telegramFileId, telegramMessageId, parts, isChunked, storagePath };
+  return { storageProvider, telegramFileId, telegramMessageId, parts, isChunked, packOffset, packLength, storagePath };
 }
 
 let lastHeadlessRemoteSig = '';
+let initialCloudHydrateDone = false;
 let headlessReconcileRunning = false;
 async function runHeadlessSupabaseReconcile() {
   if (headlessReconcileRunning) return;
   if (!bridgeConfig.userId || !bridgeConfig.accessToken) return;
   headlessReconcileRunning = true;
   try {
-    // 1. Check remote PC_DRIVE_STATE for remote unmounts triggered from Phone / Web
-    const driveRes = await supabaseRest(
-      'GET',
-      `activity_logs?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&action=eq.PC_DRIVE_STATE&select=id,details,status,timestamp&limit=50`
-    );
+    // 1. Check remote PC_DRIVE_STATE & profile plan quota (lightweight 20s heartbeat)
+    const [driveRes, profRes] = await Promise.all([
+      supabaseRest(
+        'GET',
+        `activity_logs?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&action=eq.PC_DRIVE_STATE&select=id,details,status,timestamp&limit=50`
+      ),
+      supabaseRest(
+        'GET',
+        `profiles?id=eq.${encodeURIComponent(bridgeConfig.userId)}&select=plan&limit=1`
+      )
+    ]);
+    if (profRes.ok && Array.isArray(profRes.data) && profRes.data[0]?.plan) {
+      vaultState.planName = normalizeBridgePlanName(profRes.data[0].plan);
+      vaultState.quotaBytes = getPlanQuotaBytes(vaultState.planName);
+    }
     if (driveRes.ok && Array.isArray(driveRes.data)) {
       const remoteById = new Map();
       for (const row of driveRes.data) {
@@ -4515,25 +4616,21 @@ async function runHeadlessSupabaseReconcile() {
       }
     }
 
-    // 2. Keep THIS PC's isolated cloud drive state live straight from Supabase (strictly pcdrv_<deviceId>_* rows)
+    // 2. Hydrate THIS PC's isolated cloud drive state from Supabase once per boot (prevents periodic lag/vfs-forget storms)
     const hasPending =
       pendingMirrorFiles.size > 0 ||
       pendingMirrorFolders.size > 0 ||
       activeTelegramUploads > 0 ||
       (Date.now() - lastExplorerMutationAt < 5000);
-    if (!hasPending) {
+    if (!initialCloudHydrateDone && !hasPending) {
       const pcIdFilter = encodeURIComponent(`${PC_DRIVE_ID_PREFIX}*`);
-      const [profRes, filesRes, foldersRes] = await Promise.all([
-        supabaseRest('GET', `profiles?id=eq.${encodeURIComponent(bridgeConfig.userId)}&select=plan&limit=1`),
+      const [filesRes, foldersRes] = await Promise.all([
         supabaseRestPaginated(`vault_files?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&id=like.${pcIdFilter}&select=*&order=id.asc`),
         supabaseRestPaginated(`vault_folders?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&id=like.${pcIdFilter}&select=*&order=id.asc`)
       ]);
 
-      if (profRes.ok && Array.isArray(profRes.data) && profRes.data[0]?.plan) {
-        vaultState.planName = normalizeBridgePlanName(profRes.data[0].plan);
-        vaultState.quotaBytes = getPlanQuotaBytes(vaultState.planName);
-      }
       if (filesRes.ok && Array.isArray(filesRes.data) && foldersRes.ok && Array.isArray(foldersRes.data)) {
+        initialCloudHydrateDone = true;
         const pcFilesOnly = filesRes.data.filter(item => item && isThisPcDriveId(item.id));
         const pcFoldersOnly = foldersRes.data.filter(item => item && isThisPcDriveId(item.id));
         let remoteSig = `${vaultState.planName}:${pcFilesOnly.length}:${pcFoldersOnly.length}`;
@@ -4566,6 +4663,8 @@ async function runHeadlessSupabaseReconcile() {
             telegramMessageId: sp.telegramMessageId,
             parts: sp.parts,
             isChunked: sp.isChunked,
+            packOffset: sp.packOffset,
+            packLength: sp.packLength,
             starred: Boolean(item.starred),
             inTrash: Boolean(item.in_trash),
             createdAt: item.created_at,
@@ -4628,11 +4727,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v7.5] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v7.5] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Native Virtual NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v7.5] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
-  console.log(`[StorageBank Cloud Drive v7.5] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v7.5] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v7.7] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v7.7] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Zero-Glitch Native NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v7.7] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
+  console.log(`[StorageBank Cloud Drive v7.7] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v7.7] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();
@@ -4650,7 +4749,7 @@ server.listen(PORT, '127.0.0.1', () => {
     pruneStaleExplorerDrives([], () => { });
   }
 
-  setInterval(runHeadlessSupabaseReconcile, 2500);
+  setInterval(runHeadlessSupabaseReconcile, 20000);
   setTimeout(runHeadlessSupabaseReconcile, 1200);
 });
 
