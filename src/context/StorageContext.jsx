@@ -1463,6 +1463,7 @@ export function StorageProvider({ children }) {
                       liveLoadedBytes: getLiveLoadedBytes(),
                       totalBatchBytes,
                       completedFiles,
+                      failedCount,
                       totalFiles: recordsToSync.length,
                       rateLimitSeconds: activeRateLimitSec
                     });
@@ -1536,12 +1537,20 @@ export function StorageProvider({ children }) {
 
     setUploadProgress({
       active: true,
+      phase: 'staging',
       fileName: newFiles[0]?.name || 'Preparing upload...',
+      chunkLabel: '',
       fileIndex: 1,
+      completedFiles: 0,
+      failedCount: 0,
       totalFiles,
       loadedBytes: 0,
       totalBytes,
-      percentage: 0
+      percentage: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
+      rateLimitSeconds: 0,
+      statusNote: ''
     });
 
     const BATCH_SIZE = 25; // Process in non-blocking batches of 25 for fast bulk streaming
@@ -1637,12 +1646,20 @@ export function StorageProvider({ children }) {
       const percentage = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 100;
       const progObj = {
         active: true,
+        phase: 'staging',
         fileName: currentFileName,
+        chunkLabel: '',
         fileIndex: Math.min(i + BATCH_SIZE, totalFiles),
+        completedFiles: 0,
+        failedCount: 0,
         totalFiles,
         loadedBytes,
         totalBytes,
-        percentage
+        percentage,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        rateLimitSeconds: 0,
+        statusNote: ''
       };
       setUploadProgress(progObj);
       if (onProgress) onProgress(progObj);
@@ -1651,18 +1668,52 @@ export function StorageProvider({ children }) {
       await new Promise(r => setTimeout(r, 0));
     }
 
-    // Background cloud sync: 3-concurrent file pool streaming cleanly with batch-wide progress & pacing
+    // Background cloud sync: 4-concurrent Web Vault workers with EWMA speed & ETA telemetry
     let lastProgUiAt = 0;
     const syncStartedAt = Date.now();
+    let lastSpeedSampleAt = syncStartedAt;
+    let lastSpeedSampleBytes = 0;
+    let smoothedSpeedBps = 0;
+
+    const computeTelemetry = (nowMs, batchLoaded, batchTotal, completed, rlSec) => {
+      if (rlSec > 0) {
+        lastSpeedSampleAt = nowMs;
+        lastSpeedSampleBytes = batchLoaded;
+        const remainingFiles = Math.max(0, totalFiles - completed);
+        const estEta = remainingFiles > 18
+          ? Math.ceil((remainingFiles / 18) * 60)
+          : rlSec + Math.ceil(Math.max(0, batchTotal - batchLoaded) / Math.max(250000, smoothedSpeedBps || 1500000));
+        return { speedBytesPerSec: smoothedSpeedBps, etaSeconds: estEta };
+      }
+      if (nowMs - lastSpeedSampleAt >= 800 && batchLoaded > lastSpeedSampleBytes) {
+        const instBps = ((batchLoaded - lastSpeedSampleBytes) * 1000) / (nowMs - lastSpeedSampleAt);
+        smoothedSpeedBps = smoothedSpeedBps > 0
+          ? Math.round(smoothedSpeedBps * 0.6 + instBps * 0.4)
+          : Math.round(instBps);
+        lastSpeedSampleAt = nowMs;
+        lastSpeedSampleBytes = batchLoaded;
+      }
+      const etaSeconds = smoothedSpeedBps > 0 && batchTotal > batchLoaded
+        ? Math.max(1, Math.ceil((batchTotal - batchLoaded) / smoothedSpeedBps))
+        : null;
+      return { speedBytesPerSec: smoothedSpeedBps, etaSeconds };
+    };
+
     const initCloudProg = {
       active: true,
-      fileName: addedRecords[0]?.name || 'Syncing to Cloud Vault...',
-      fileIndex: 0,
+      phase: 'uploading',
+      fileName: addedRecords[0]?.name || 'Syncing to Web Vault...',
+      chunkLabel: '',
+      fileIndex: 1,
+      completedFiles: 0,
+      failedCount: 0,
       totalFiles,
       loadedBytes: 0,
       totalBytes,
       percentage: 0,
       speedBytesPerSec: 0,
+      etaSeconds: null,
+      rateLimitSeconds: 0,
       statusNote: ''
     };
     setUploadProgress(initCloudProg);
@@ -1673,30 +1724,33 @@ export function StorageProvider({ children }) {
       (r, rIdx, prog) => {
         if (!prog) return;
         const nowMs = Date.now();
-        const isCooldown = (prog.rateLimitSeconds || 0) > 0;
+        const rlSec = prog.rateLimitSeconds || 0;
+        const isCooldown = rlSec > 0;
         if (!isCooldown && prog.percentage < 100 && nowMs - lastProgUiAt < 150) return;
         lastProgUiAt = nowMs;
         const batchLoaded = typeof prog.liveLoadedBytes === 'number' ? prog.liveLoadedBytes : loadedBytes;
         const batchTotal = typeof prog.totalBatchBytes === 'number' ? prog.totalBatchBytes : totalBytes;
-        const elapsedMs = nowMs - syncStartedAt;
-        const speedBytesPerSec = elapsedMs >= 1000 && batchLoaded > 0
-          ? Math.round((batchLoaded * 1000) / elapsedMs)
-          : 0;
+        const completed = prog.completedFiles || 0;
+        const { speedBytesPerSec, etaSeconds } = computeTelemetry(nowMs, batchLoaded, batchTotal, completed, rlSec);
         const pct = batchTotal > 0
           ? Math.min(99, Math.round((batchLoaded / batchTotal) * 100))
-          : Math.min(99, Math.round(((prog.completedFiles || 0) / Math.max(1, totalFiles)) * 100));
-        const activeCountLabel = `${Math.min(totalFiles, (prog.completedFiles || 0) + 1)}/${totalFiles}`;
-        const chunkSuffix = prog.totalChunks > 1 ? ` · part ${prog.chunk}/${prog.totalChunks}` : '';
+          : Math.min(99, Math.round((completed / Math.max(1, totalFiles)) * 100));
         const cloudProg = {
           active: true,
-          fileName: `${r.name} (${activeCountLabel}${chunkSuffix})`,
-          fileIndex: Math.min(totalFiles, (prog.completedFiles || 0) + 1),
+          phase: isCooldown ? 'pacing' : 'uploading',
+          fileName: r.name,
+          chunkLabel: prog.totalChunks > 1 ? `Part ${prog.chunk}/${prog.totalChunks}` : '',
+          fileIndex: Math.min(totalFiles, completed + 1),
+          completedFiles: completed,
+          failedCount: prog.failedCount || 0,
           totalFiles,
           loadedBytes: batchLoaded,
           totalBytes: batchTotal,
           percentage: pct,
           speedBytesPerSec,
-          statusNote: isCooldown ? `Cloud sync pacing (${prog.rateLimitSeconds}s)...` : ''
+          etaSeconds,
+          rateLimitSeconds: rlSec,
+          statusNote: isCooldown ? `Next cloud batch in ${rlSec}s (18/min limit)` : ''
         };
         setUploadProgress(cloudProg);
         if (onProgress) onProgress(cloudProg);
@@ -1706,23 +1760,34 @@ export function StorageProvider({ children }) {
         if (settled.completedFiles < settled.totalFiles && nowMs - lastProgUiAt < 150) return;
         lastProgUiAt = nowMs;
         const batchLoaded = typeof settled.liveLoadedBytes === 'number' ? settled.liveLoadedBytes : settled.syncedBytes;
-        const elapsedMs = nowMs - syncStartedAt;
-        const speedBytesPerSec = elapsedMs >= 1000 && batchLoaded > 0
-          ? Math.round((batchLoaded * 1000) / elapsedMs)
-          : 0;
+        const rlSec = settled.rateLimitSeconds || 0;
+        const isCooldown = rlSec > 0;
+        const { speedBytesPerSec, etaSeconds } = computeTelemetry(
+          nowMs,
+          batchLoaded,
+          settled.totalBatchBytes,
+          settled.completedFiles,
+          rlSec
+        );
         const pct = settled.totalBatchBytes > 0
           ? Math.min(99, Math.round((batchLoaded / settled.totalBatchBytes) * 100))
           : Math.min(99, Math.round((settled.completedFiles / Math.max(1, settled.totalFiles)) * 100));
         const cloudProg = {
           active: true,
-          fileName: `${settled.fileName} (${settled.completedFiles}/${settled.totalFiles})`,
+          phase: isCooldown ? 'pacing' : 'uploading',
+          fileName: settled.fileName,
+          chunkLabel: '',
           fileIndex: settled.completedFiles,
+          completedFiles: settled.completedFiles,
+          failedCount: settled.failedCount || 0,
           totalFiles: settled.totalFiles,
           loadedBytes: batchLoaded,
           totalBytes: settled.totalBatchBytes,
           percentage: pct,
           speedBytesPerSec,
-          statusNote: (settled.rateLimitSeconds || 0) > 0 ? `Cloud sync pacing (${settled.rateLimitSeconds}s)...` : ''
+          etaSeconds,
+          rateLimitSeconds: rlSec,
+          statusNote: isCooldown ? `Next cloud batch in ${rlSec}s (18/min limit)` : ''
         };
         setUploadProgress(cloudProg);
         if (onProgress) onProgress(cloudProg);
@@ -1733,10 +1798,21 @@ export function StorageProvider({ children }) {
     logActivity('UPLOAD', `Uploaded ${addedRecords.length} file(s)`, 'success');
 
     Promise.allSettled(cloudSyncPromises).then((settledResults) => {
-      setUploadProgress(prev => ({ ...prev, active: false, percentage: 100 }));
       const summary = settledResults[settledResults.length - 1]?.value || {};
       const failedCount = summary.failedCount || 0;
       const syncedCount = summary.syncedCount ?? addedRecords.length;
+      setUploadProgress(prev => ({
+        ...prev,
+        active: false,
+        phase: 'done',
+        percentage: 100,
+        completedFiles: syncedCount,
+        failedCount,
+        rateLimitSeconds: 0,
+        statusNote: '',
+        etaSeconds: 0,
+        summary: { syncedCount, failedCount, totalFiles: addedRecords.length }
+      }));
       if (failedCount > 0) {
         addToast(
           `Synced ${syncedCount} file(s); ${failedCount} file(s) stayed local only (cloud upload failed or timed out).`,
