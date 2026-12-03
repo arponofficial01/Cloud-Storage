@@ -1,7 +1,8 @@
-﻿# StorageBank - Native Windows WinFsp Virtual NTFS Cloud Drive Mounter (v7.0)
+# StorageBank - Native Windows WinFsp Virtual NTFS Cloud Drive Mounter (v7.0)
 # Mounts directly under "This PC > Devices and drives" as a real kernel NTFS disk (Z:)
 
 $ErrorActionPreference = "SilentlyContinue"
+$ProgressPreference = "SilentlyContinue"
 $Letter = "Z:"
 $LetterClean = "Z"
 $DriveName = "StorageBank Cloud ($Letter)"
@@ -52,6 +53,55 @@ try {
 catch {}
 
 # 1. Ensure WinFsp signed kernel driver is installed (1-time setup per PC)
+function Download-FastFile {
+    param([string]$Url, [string]$OutFile, [int]$TimeoutSec = 300)
+    try {
+        $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+        if ($curlCmd) {
+            & $curlCmd -fSL --connect-timeout 20 --max-time $TimeoutSec -A "StorageBank-Installer/1.0" -o $OutFile $Url
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $OutFile) -and ((Get-Item $OutFile).Length -gt 1024)) { return $true }
+        }
+    } catch {}
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $Url -Headers @{ "User-Agent" = "StorageBank-Installer/1.0" } -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec
+        if ((Test-Path $OutFile) -and ((Get-Item $OutFile).Length -gt 1024)) { return $true }
+    } catch {}
+    return $false
+}
+
+function Extract-SingleExeFromZip {
+    param([string]$ZipPath, [string]$ExeName, [string]$DestPath)
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+        try {
+            foreach ($entry in $zip.Entries) {
+                if ($entry.Name -ieq $ExeName) {
+                    $inStream = $entry.Open()
+                    $outStream = [System.IO.File]::Create($DestPath)
+                    try { $inStream.CopyTo($outStream) } finally {
+                        $outStream.Dispose()
+                        $inStream.Dispose()
+                    }
+                    if ((Test-Path $DestPath) -and ((Get-Item $DestPath).Length -gt 102400)) { return $true }
+                }
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    } catch {}
+    try {
+        $tmpExt = Join-Path $env:TEMP ("sb-ext-" + [System.IO.Path]::GetRandomFileName())
+        Expand-Archive -Path $ZipPath -DestinationPath $tmpExt -Force
+        $found = Get-ChildItem -Path $tmpExt -Filter $ExeName -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found) { Copy-Item $found.FullName -Destination $DestPath -Force }
+        Remove-Item $tmpExt -Recurse -Force -ErrorAction SilentlyContinue
+        if ((Test-Path $DestPath) -and ((Get-Item $DestPath).Length -gt 102400)) { return $true }
+    } catch {}
+    return $false
+}
+
 function Find-WinFspDll {
     $cands = @(
         "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll",
@@ -72,10 +122,15 @@ if (-not (Find-WinFspDll)) {
         if ($msi -and $msi.browser_download_url) { $msiUrl = $msi.browser_download_url }
     } catch {}
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $msiPath = Join-Path $env:TEMP "winfsp-installer.msi"
-        Invoke-WebRequest -Uri $msiUrl -Headers @{ "User-Agent" = "StorageBank-Installer" } -OutFile $msiPath -UseBasicParsing -TimeoutSec 60
-        Start-Process msiexec.exe -ArgumentList "/i", "`"$msiPath`"", "/passive", "REBOOT=ReallySuppress" -Verb RunAs -Wait
+        if (Download-FastFile -Url $msiUrl -OutFile $msiPath -TimeoutSec 180) {
+            $isAdminNow = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            if ($isAdminNow) {
+                Start-Process msiexec.exe -ArgumentList "/i", "`"$msiPath`"", "/passive", "REBOOT=ReallySuppress" -Wait
+            } else {
+                Start-Process msiexec.exe -ArgumentList "/i", "`"$msiPath`"", "/passive", "REBOOT=ReallySuppress" -Verb RunAs -Wait
+            }
+        }
         Remove-Item $msiPath -Force -ErrorAction SilentlyContinue
     } catch {}
     if (-not (Find-WinFspDll)) {
@@ -105,16 +160,12 @@ function Find-RcloneExe {
 if (-not (Find-RcloneExe)) {
     Write-Host "Downloading portable Rclone native VFS engine..." -ForegroundColor Cyan
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $zipPath = Join-Path $env:TEMP "rclone-win.zip"
-        $extDir = Join-Path $env:TEMP "rclone-extract"
-        Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $zipPath -UseBasicParsing -TimeoutSec 90
-        if (Test-Path $extDir) { Remove-Item $extDir -Recurse -Force -ErrorAction SilentlyContinue }
-        Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
-        $rcBin = Get-ChildItem -Path $extDir -Filter "rclone.exe" -Recurse | Select-Object -First 1
-        if ($rcBin) { Copy-Item $rcBin.FullName -Destination (Join-Path $binDir "rclone.exe") -Force }
+        $rcDest = Join-Path $binDir "rclone.exe"
+        if (Download-FastFile -Url "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $zipPath -TimeoutSec 300) {
+            Extract-SingleExeFromZip -ZipPath $zipPath -ExeName "rclone.exe" -DestPath $rcDest | Out-Null
+        }
         Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-        Remove-Item $extDir -Recurse -Force -ErrorAction SilentlyContinue
     } catch {}
     if (-not (Find-RcloneExe)) {
         $winget = Get-Command winget -ErrorAction SilentlyContinue
