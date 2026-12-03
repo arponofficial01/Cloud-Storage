@@ -52,10 +52,17 @@ export default async function handler(req, res) {
       });
       const json = await upstream.json().catch(() => ({}));
 
-      if (upstream.status === 429 && attempt < maxRetries) {
+      if (upstream.status === 429) {
         const waitSec = json?.parameters?.retry_after || (attempt + 1) * 2;
-        await new Promise(r => setTimeout(r, waitSec * 1000));
-        continue;
+        if (waitSec <= 2 && attempt < 1) {
+          await new Promise(r => setTimeout(r, waitSec * 1000));
+          continue;
+        }
+        return res.status(429).json({
+          ok: false,
+          retryAfter: waitSec,
+          error: json?.description || `Telegram rate limit; retry after ${waitSec}s`
+        });
       }
 
       if (!upstream.ok || !json.ok) {

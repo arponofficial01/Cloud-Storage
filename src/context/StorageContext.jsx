@@ -43,7 +43,8 @@ import { supabase, SUPABASE_URL, SUPABASE_ANON_KEY } from '../lib/supabaseClient
 import {
   isTelegramCloudEnabled,
   uploadFileToTelegram,
-  downloadTelegramFileBlob
+  downloadTelegramFileBlob,
+  setLocalBridgeUploadReady
 } from '../services/telegramStorageService';
 import {
   hasZipMagicBytes,
@@ -167,7 +168,7 @@ export function StorageProvider({ children }) {
     try {
       const uid = targetUserId || user?.id;
       if (uid) localStorage.setItem(`storagebank_mounted_drives_${uid}`, JSON.stringify(list));
-    } catch {}
+    } catch { }
   }, [user?.id]);
   const persistLocalDrivesCacheRef = React.useRef(persistLocalDrivesCache);
   persistLocalDrivesCacheRef.current = persistLocalDrivesCache;
@@ -178,7 +179,7 @@ export function StorageProvider({ children }) {
       const uid = user?.id;
       const scoped = uid ? localStorage.getItem(`storagebank_mounted_drives_${uid}`) : null;
       if (scoped) return JSON.parse(scoped);
-    } catch {}
+    } catch { }
     return [];
   });
   const mountedDrivesRef = React.useRef(mountedDrives);
@@ -417,7 +418,7 @@ export function StorageProvider({ children }) {
         if (res.ok) {
           pendingRemoteUnmountLettersRef.current.delete(target.driveLetter);
         }
-      } catch {}
+      } catch { }
     }
 
     addToast(
@@ -438,7 +439,7 @@ export function StorageProvider({ children }) {
     try {
       localStorage.removeItem('storagebank_mounted_drives');
       localStorage.removeItem('storagebank_windowsDrive');
-    } catch {}
+    } catch { }
 
     if (user?.id) {
       for (const drv of previousDrives) {
@@ -461,7 +462,7 @@ export function StorageProvider({ children }) {
         body: JSON.stringify({ driveLetter: 'ALL' })
       });
       if (res.ok) pendingRemoteUnmountLettersRef.current.clear();
-    } catch {}
+    } catch { }
 
     addToast('Unmounted all Cloud Drives across devices & File Explorer.', 'info');
   };
@@ -635,7 +636,7 @@ export function StorageProvider({ children }) {
               body: JSON.stringify({ driveLetter: ltr })
             })
               .then(r => { if (r.ok) pendingRemoteUnmountLettersRef.current.delete(ltr); })
-              .catch(() => {});
+              .catch(() => { });
           }
         }
       }
@@ -667,12 +668,12 @@ export function StorageProvider({ children }) {
         const existing = fileMap.get(rf.id);
         const remoteChanged = Boolean(
           existing &&
-            ((rf.telegramFileId && existing.telegramFileId && rf.telegramFileId !== existing.telegramFileId) ||
-              (rf.storagePath && existing.storagePath && rf.storagePath !== existing.storagePath) ||
-              (rf.size !== undefined && existing.size !== undefined && rf.size !== existing.size) ||
-              (rf.updatedAt &&
-                existing.updatedAt &&
-                new Date(rf.updatedAt).getTime() - new Date(existing.updatedAt).getTime() > 1500))
+          ((rf.telegramFileId && existing.telegramFileId && rf.telegramFileId !== existing.telegramFileId) ||
+            (rf.storagePath && existing.storagePath && rf.storagePath !== existing.storagePath) ||
+            (rf.size !== undefined && existing.size !== undefined && rf.size !== existing.size) ||
+            (rf.updatedAt &&
+              existing.updatedAt &&
+              new Date(rf.updatedAt).getTime() - new Date(existing.updatedAt).getTime() > 1500))
         );
 
         const merged = {
@@ -805,7 +806,7 @@ export function StorageProvider({ children }) {
                     };
                     healedUpdates.set(updated.id, updated);
                   }
-                } catch {}
+                } catch { }
               }
             })
           ).then(async () => {
@@ -832,7 +833,7 @@ export function StorageProvider({ children }) {
   useEffect(() => {
     try {
       sessionStorage.removeItem('storagebank_admin_session_unlocked');
-    } catch {}
+    } catch { }
     setActiveCategory('all');
     setCurrentFolderId(null);
     setFolderPath([{ id: null, name: 'My Vault' }]);
@@ -911,23 +912,23 @@ export function StorageProvider({ children }) {
         const localIsNewer = Boolean(existing && existingTime > rfTime + 500);
         const remoteChanged = Boolean(
           existing &&
-            !localIsNewer &&
-            ((rf.telegramFileId && existing.telegramFileId && rf.telegramFileId !== existing.telegramFileId) ||
-              (rf.storagePath && existing.storagePath && rf.storagePath !== existing.storagePath) ||
-              (rf.size !== undefined && existing.size !== undefined && rf.size !== existing.size) ||
-              (rfTime - existingTime > 1500))
+          !localIsNewer &&
+          ((rf.telegramFileId && existing.telegramFileId && rf.telegramFileId !== existing.telegramFileId) ||
+            (rf.storagePath && existing.storagePath && rf.storagePath !== existing.storagePath) ||
+            (rf.size !== undefined && existing.size !== undefined && rf.size !== existing.size) ||
+            (rfTime - existingTime > 1500))
         );
         const merged = {
           ...existing,
           ...rf,
           ...(localIsNewer
             ? {
-                name: existing.name,
-                folderId: existing.folderId,
-                inTrash: existing.inTrash,
-                starred: existing.starred,
-                updatedAt: existing.updatedAt
-              }
+              name: existing.name,
+              folderId: existing.folderId,
+              inTrash: existing.inTrash,
+              starred: existing.starred,
+              updatedAt: existing.updatedAt
+            }
             : {}),
           telegramFileId: rf.telegramFileId || existing?.telegramFileId || null,
           telegramMessageId: rf.telegramMessageId || existing?.telegramMessageId || null,
@@ -993,7 +994,7 @@ export function StorageProvider({ children }) {
                   body: JSON.stringify({ driveLetter: driveRec.driveLetter })
                 })
                   .then(r => { if (r.ok) pendingRemoteUnmountLettersRef.current.delete(driveRec.driveLetter); })
-                  .catch(() => {});
+                  .catch(() => { });
               }
             } else {
               setMountedDrives(prev => {
@@ -1003,7 +1004,7 @@ export function StorageProvider({ children }) {
                 return next;
               });
             }
-          } catch {}
+          } catch { }
           return;
         }
         if (payload.eventType === 'INSERT') {
@@ -1055,6 +1056,7 @@ export function StorageProvider({ children }) {
       bridgeProbeFailedCountRef.current += 1;
       bridgeConnectedRef.current = false;
       setBridgeConnected(false);
+      setLocalBridgeUploadReady(false);
       if (bridgeProbeFailedCountRef.current >= 2 && !stopped) {
         stopped = true;
         if (interval) {
@@ -1079,6 +1081,7 @@ export function StorageProvider({ children }) {
         bridgeConnectedRef.current = true;
         setBridgeConnected(true);
         const statusData = await statusRes.json();
+        setLocalBridgeUploadReady(Boolean(statusData.directTelegramUpload));
 
         // Sync real Windows hostname & persistent deviceId from local bridge
         if (statusData.deviceId && (
@@ -1094,7 +1097,7 @@ export function StorageProvider({ children }) {
           try {
             localStorage.setItem('storagebank_device_id', updatedDev.deviceId);
             localStorage.setItem('storagebank_device_name', updatedDev.deviceName);
-          } catch {}
+          } catch { }
         }
 
         // Adopt active drives discovered directly on this PC bridge (when not marked unmounted)
@@ -1326,7 +1329,7 @@ export function StorageProvider({ children }) {
               refreshToken: sessData.session.refresh_token || null
             };
           }
-        } catch {}
+        } catch { }
 
         const syncRes = await fetch('http://127.0.0.1:8080/api/sync', {
           method: 'POST',
@@ -1522,36 +1525,27 @@ export function StorageProvider({ children }) {
       .map(r => (r.size || 0) > IDB_BLOB_LIMIT ? { ...r, blob: null } : r);
     const bulkSyncPromise = initialSyncBatch.length > 0
       ? syncFilesBulkToSupabase(initialSyncBatch).then(ok => {
-          if (!ok) return;
-          const syncedIds = new Set(initialSyncBatch.map(r => r.id));
-          filesRef.current = filesRef.current.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f);
-          setFiles(prev => prev.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f));
-        })
+        if (!ok) return;
+        const syncedIds = new Set(initialSyncBatch.map(r => r.id));
+        filesRef.current = filesRef.current.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f);
+        setFiles(prev => prev.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f));
+      })
       : Promise.resolve();
-
-    if (bridgeConnectedRef.current) {
-      for (const r of recordsToSync) {
-        if (r.blob && (r.size || 0) > 0 && (r.size || 0) <= 32 * 1024 * 1024) {
-          fetch('http://127.0.0.1:8080/api/cache-file', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'X-File-Id': encodeURIComponent(r.id),
-              'X-File-Name': encodeURIComponent(r.name)
-            },
-            body: r.blob
-          }).catch(() => {});
-        }
-      }
-    }
 
     let nextUploadIdx = 0;
     let completedFiles = 0;
     let syncedCount = 0;
     let failedCount = 0;
     let syncedBytes = 0;
+    let activeRateLimitSec = 0;
+    const inFlightBytesMap = new Map();
     const totalBatchBytes = recordsToSync.reduce((acc, r) => acc + (r.size || 0), 0);
-    const MAX_CONCURRENT_FILE_UPLOADS = 4;
+    const getLiveLoadedBytes = () => {
+      let inFlight = 0;
+      for (const v of inFlightBytesMap.values()) inFlight += v;
+      return Math.min(totalBatchBytes, syncedBytes + inFlight);
+    };
+    const MAX_CONCURRENT_FILE_UPLOADS = 3;
     const workerCount = Math.min(MAX_CONCURRENT_FILE_UPLOADS, recordsToSync.length);
 
     // Coalesce rapid upload finishes into bulk state + IndexedDB + Supabase commits (avoids N full-tree re-renders)
@@ -1627,7 +1621,18 @@ export function StorageProvider({ children }) {
               await bulkSyncPromise;
               if (r.blob && isTelegramCloudEnabled()) {
                 const tgResult = await uploadFileToTelegram(r.name, r.blob, (prog) => {
-                  if (onChunkProgress) onChunkProgress(r, rIdx, prog);
+                  inFlightBytesMap.set(r.id, Math.min(r.size || 0, prog?.loadedBytes || 0));
+                  activeRateLimitSec = prog?.rateLimitSeconds || 0;
+                  if (onChunkProgress) {
+                    onChunkProgress(r, rIdx, {
+                      ...prog,
+                      liveLoadedBytes: getLiveLoadedBytes(),
+                      totalBatchBytes,
+                      completedFiles,
+                      totalFiles: recordsToSync.length,
+                      rateLimitSeconds: activeRateLimitSec
+                    });
+                  }
                 });
                 if (tgResult && tgResult.fileId) {
                   uploadedOk = true;
@@ -1638,6 +1643,17 @@ export function StorageProvider({ children }) {
                     parts: tgResult.parts || null,
                     isChunked: tgResult.isChunked || false
                   });
+                  if (bridgeConnectedRef.current && r.blob && (r.size || 0) > 0 && (r.size || 0) <= 16 * 1024 * 1024) {
+                    fetch('http://127.0.0.1:8080/api/cache-file', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/octet-stream',
+                        'X-File-Id': encodeURIComponent(r.id),
+                        'X-File-Name': encodeURIComponent(r.name)
+                      },
+                      body: r.blob
+                    }).catch(() => { });
+                  }
                 }
               } else if (r.blob) {
                 const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
@@ -1647,6 +1663,7 @@ export function StorageProvider({ children }) {
                 }
               }
             } finally {
+              inFlightBytesMap.delete(r.id);
               if (uploadedOk) syncedCount += 1;
               else failedCount += 1;
               completedFiles += 1;
@@ -1658,8 +1675,10 @@ export function StorageProvider({ children }) {
                   syncedCount,
                   failedCount,
                   syncedBytes,
+                  liveLoadedBytes: getLiveLoadedBytes(),
                   totalBatchBytes,
-                  fileName: r.name
+                  fileName: r.name,
+                  rateLimitSeconds: activeRateLimitSec
                 });
               }
             }
@@ -1786,7 +1805,7 @@ export function StorageProvider({ children }) {
       // Fire-and-forget persistent thumbnail warming for newly uploaded images
       for (const rec of batchRecords) {
         if (rec.category === 'image' && rec.blob instanceof Blob) {
-          generateAndCacheThumb(rec, rec.blob).catch(() => {});
+          generateAndCacheThumb(rec, rec.blob).catch(() => { });
         }
       }
 
@@ -1809,8 +1828,9 @@ export function StorageProvider({ children }) {
       await new Promise(r => setTimeout(r, 0));
     }
 
-    // Background cloud sync: 4-concurrent file pool streaming chunks cleanly to Telegram Cloud + Supabase
+    // Background cloud sync: 3-concurrent file pool streaming cleanly with batch-wide progress & pacing
     let lastProgUiAt = 0;
+    const syncStartedAt = Date.now();
     const initCloudProg = {
       active: true,
       fileName: addedRecords[0]?.name || 'Syncing to Cloud Vault...',
@@ -1818,7 +1838,9 @@ export function StorageProvider({ children }) {
       totalFiles,
       loadedBytes: 0,
       totalBytes,
-      percentage: 0
+      percentage: 0,
+      speedBytesPerSec: 0,
+      statusNote: ''
     };
     setUploadProgress(initCloudProg);
     if (onProgress) onProgress(initCloudProg);
@@ -1828,35 +1850,56 @@ export function StorageProvider({ children }) {
       (r, rIdx, prog) => {
         if (!prog) return;
         const nowMs = Date.now();
-        if (prog.percentage < 100 && nowMs - lastProgUiAt < 200) return;
+        const isCooldown = (prog.rateLimitSeconds || 0) > 0;
+        if (!isCooldown && prog.percentage < 100 && nowMs - lastProgUiAt < 150) return;
         lastProgUiAt = nowMs;
+        const batchLoaded = typeof prog.liveLoadedBytes === 'number' ? prog.liveLoadedBytes : loadedBytes;
+        const batchTotal = typeof prog.totalBatchBytes === 'number' ? prog.totalBatchBytes : totalBytes;
+        const elapsedMs = nowMs - syncStartedAt;
+        const speedBytesPerSec = elapsedMs >= 1000 && batchLoaded > 0
+          ? Math.round((batchLoaded * 1000) / elapsedMs)
+          : 0;
+        const pct = batchTotal > 0
+          ? Math.min(99, Math.round((batchLoaded / batchTotal) * 100))
+          : Math.min(99, Math.round(((prog.completedFiles || 0) / Math.max(1, totalFiles)) * 100));
+        const activeCountLabel = `${Math.min(totalFiles, (prog.completedFiles || 0) + 1)}/${totalFiles}`;
+        const chunkSuffix = prog.totalChunks > 1 ? ` · part ${prog.chunk}/${prog.totalChunks}` : '';
         const cloudProg = {
           active: true,
-          fileName: `${r.name} (Chunk ${prog.chunk}/${prog.totalChunks})`,
-          fileIndex: rIdx + 1,
+          fileName: `${r.name} (${activeCountLabel}${chunkSuffix})`,
+          fileIndex: Math.min(totalFiles, (prog.completedFiles || 0) + 1),
           totalFiles,
-          loadedBytes: Math.round((prog.percentage / 100) * (r.size || 0)),
-          totalBytes: r.size || 0,
-          percentage: Math.min(99, prog.percentage || 0)
+          loadedBytes: batchLoaded,
+          totalBytes: batchTotal,
+          percentage: pct,
+          speedBytesPerSec,
+          statusNote: isCooldown ? `Telegram cooldown (${prog.rateLimitSeconds}s)...` : ''
         };
         setUploadProgress(cloudProg);
         if (onProgress) onProgress(cloudProg);
       },
       (settled) => {
         const nowMs = Date.now();
-        if (settled.completedFiles < settled.totalFiles && nowMs - lastProgUiAt < 180) return;
+        if (settled.completedFiles < settled.totalFiles && nowMs - lastProgUiAt < 150) return;
         lastProgUiAt = nowMs;
+        const batchLoaded = typeof settled.liveLoadedBytes === 'number' ? settled.liveLoadedBytes : settled.syncedBytes;
+        const elapsedMs = nowMs - syncStartedAt;
+        const speedBytesPerSec = elapsedMs >= 1000 && batchLoaded > 0
+          ? Math.round((batchLoaded * 1000) / elapsedMs)
+          : 0;
         const pct = settled.totalBatchBytes > 0
-          ? Math.min(99, Math.round((settled.syncedBytes / settled.totalBatchBytes) * 100))
+          ? Math.min(99, Math.round((batchLoaded / settled.totalBatchBytes) * 100))
           : Math.min(99, Math.round((settled.completedFiles / Math.max(1, settled.totalFiles)) * 100));
         const cloudProg = {
           active: true,
           fileName: `${settled.fileName} (${settled.completedFiles}/${settled.totalFiles})`,
           fileIndex: settled.completedFiles,
           totalFiles: settled.totalFiles,
-          loadedBytes: settled.syncedBytes,
+          loadedBytes: batchLoaded,
           totalBytes: settled.totalBatchBytes,
-          percentage: pct
+          percentage: pct,
+          speedBytesPerSec,
+          statusNote: (settled.rateLimitSeconds || 0) > 0 ? `Telegram cooldown (${settled.rateLimitSeconds}s)...` : ''
         };
         setUploadProgress(cloudProg);
         if (onProgress) onProgress(cloudProg);
@@ -1931,7 +1974,7 @@ export function StorageProvider({ children }) {
             const arrBuf = await cacheRes.arrayBuffer();
             if (arrBuf.byteLength > 0) return await commitHydratedBlob(arrBuf);
           }
-        } catch {}
+        } catch { }
       }
 
       if (file.storageProvider === 'telegram' || file.telegramFileId || file.parts) {
@@ -1990,20 +2033,20 @@ export function StorageProvider({ children }) {
             const arrBuf = await cacheRes.arrayBuffer();
             if (arrBuf.byteLength > 0) return new Blob([arrBuf], { type: correctMime });
           }
-        } catch {}
+        } catch { }
       }
 
       if (file.storageProvider === 'telegram' || file.telegramFileId || file.parts) {
         try {
           const tgBlob = await downloadTelegramFileBlob(file);
           if (tgBlob) return new Blob([tgBlob], { type: correctMime });
-        } catch {}
+        } catch { }
       }
       if (file.storagePath) {
         try {
           const downloadedBlob = await downloadFileBlobFromSupabase(file.storagePath);
           if (downloadedBlob) return new Blob([downloadedBlob], { type: correctMime });
-        } catch {}
+        } catch { }
       }
       return null;
     })();
@@ -2183,7 +2226,7 @@ export function StorageProvider({ children }) {
     if (!existing) return undefined;
 
     const now = new Date().toISOString();
-    clearThumbCacheForFile(existing).catch(() => {});
+    clearThumbCacheForFile(existing).catch(() => { });
     const updated = { ...existing, ...extraMeta, blob: newBlob, size: newBlob?.size ?? existing.size, updatedAt: now };
     filesRef.current = filesRef.current.map(f => f.id === originalId ? updated : f);
     setFiles(prev => prev.map(f => f.id === originalId ? updated : f));

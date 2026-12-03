@@ -109,8 +109,104 @@ const fetchWithRetry = async (url, options = {}, retries = 3) => {
 
 let prodUploadEndpointAvailable = true;
 let prodFileEndpointAvailable = true;
+let localBridgeUploadReady = false;
 const tgFilePathCache = new Map(); // fileId -> { filePath, expiresAt }
 const TG_PATH_TTL_MS = 30 * 60 * 1000;
+
+export const setLocalBridgeUploadReady = (ready) => {
+  localBridgeUploadReady = Boolean(ready);
+};
+
+// Shared Telegram Bot / Channel rate-limit coordinator & adaptive pacer (~20 msg/min ceiling)
+let tgRateLimitUntil = 0;
+let tgAdaptiveSpacingMs = 200;
+let tgLastDispatchAt = 0;
+let tgGateChain = Promise.resolve();
+
+function recordTelegramRateLimit(retryAfterSec) {
+  const sec = Math.min(120, Math.max(2, Number(retryAfterSec) || 5));
+  tgRateLimitUntil = Math.max(tgRateLimitUntil, Date.now() + (sec + 1) * 1000);
+  tgAdaptiveSpacingMs = Math.max(tgAdaptiveSpacingMs, 3100);
+}
+
+function waitForTelegramUploadSlot(onRateLimit = null) {
+  const run = async () => {
+    while (Date.now() < tgRateLimitUntil) {
+      const remainingMs = tgRateLimitUntil - Date.now();
+      const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000));
+      if (onRateLimit) onRateLimit(remainingSec);
+      await new Promise(r => setTimeout(r, Math.min(1000, Math.max(80, remainingMs))));
+    }
+    if (onRateLimit) onRateLimit(0);
+    if (tgLastDispatchAt > 0 && Date.now() - tgLastDispatchAt > 90000) {
+      tgAdaptiveSpacingMs = 200;
+    }
+    const elapsed = Date.now() - tgLastDispatchAt;
+    if (tgLastDispatchAt > 0 && elapsed < tgAdaptiveSpacingMs) {
+      await new Promise(r => setTimeout(r, tgAdaptiveSpacingMs - elapsed));
+    }
+    tgLastDispatchAt = Date.now();
+  };
+  const next = tgGateChain.then(run, run);
+  tgGateChain = next.catch(() => {});
+  return next;
+}
+
+function xhrUpload(url, { headers = {}, body, timeoutMs = 90000, onUploadProgress = null } = {}) {
+  if (typeof XMLHttpRequest === 'undefined') {
+    return fetch(url, {
+      method: 'POST',
+      headers,
+      body,
+      signal: AbortSignal.timeout(timeoutMs)
+    }).then(async (res) => {
+      const text = await res.text().catch(() => '');
+      return {
+        ok: res.ok,
+        status: res.status,
+        contentType: res.headers.get('content-type') || '',
+        text,
+        json: () => {
+          try { return JSON.parse(text); } catch { return null; }
+        }
+      };
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.timeout = timeoutMs;
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (v !== undefined && v !== null) {
+        xhr.setRequestHeader(k, String(v));
+      }
+    }
+    if (xhr.upload && typeof onUploadProgress === 'function') {
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+          onUploadProgress(e.loaded, e.total);
+        }
+      };
+    }
+    xhr.onload = () => {
+      const text = typeof xhr.responseText === 'string' ? xhr.responseText : '';
+      resolve({
+        ok: xhr.status >= 200 && xhr.status < 300,
+        status: xhr.status,
+        contentType: xhr.getResponseHeader('content-type') || '',
+        text,
+        json: () => {
+          try { return JSON.parse(text); } catch { return null; }
+        }
+      });
+    };
+    xhr.onerror = () => reject(new Error('Network error during upload'));
+    xhr.ontimeout = () => reject(new Error('Upload timed out'));
+    xhr.onabort = () => reject(new Error('Upload aborted'));
+    xhr.send(body);
+  });
+}
 
 async function resolveTelegramFilePath(botToken, fileId) {
   if (!botToken || !fileId) return null;
@@ -132,67 +228,182 @@ async function resolveTelegramFilePath(botToken, fileId) {
   return filePath;
 }
 
-async function uploadSliceViaProxy(sliceBlob, sliceName, caption, maxRetries = 3) {
+async function uploadSliceViaProxy(sliceBlob, sliceName, caption, options = {}) {
+  const {
+    maxRetries = 3,
+    maxRateLimitRetries = 10,
+    preferBridge = false,
+    onUploadProgress = null,
+    onRateLimit = null
+  } = options;
   const headers = {
     'Content-Type': 'application/octet-stream',
     'X-File-Name': encodeURIComponent(sliceName),
     'X-Caption': encodeURIComponent(caption || '')
   };
 
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    let waitMs = (attempt + 1) * 1500;
+  let netAttempt = 0;
+  let rlAttempt = 0;
 
-    // 1. Production Vercel serverless proxy (skipped on retries once proven unavailable on host)
-    if (prodUploadEndpointAvailable) {
+  while (netAttempt < maxRetries && rlAttempt <= maxRateLimitRetries) {
+    await waitForTelegramUploadSlot(onRateLimit);
+
+    if (preferBridge) {
       try {
-        const res = await fetch('/api/telegram-upload', {
-          method: 'POST',
+        const res = await xhrUpload('http://127.0.0.1:8080/api/telegram-upload?fastRateLimit=1', {
           headers,
           body: sliceBlob,
-          signal: AbortSignal.timeout(60000)
+          timeoutMs: 90000,
+          onUploadProgress
         });
         if (res.ok) {
-          const ct = res.headers.get('content-type') || '';
-          if (ct.includes('application/json')) {
-            const data = await res.json();
-            if (data?.ok && data?.fileId) return data;
-          } else {
-            prodUploadEndpointAvailable = false;
-          }
-        } else if (res.status === 429) {
-          const errJson = await res.json().catch(() => ({}));
-          waitMs = (errJson.retryAfter || (attempt + 1) * 3) * 1000;
-        } else if (res.status === 404 || res.status === 405) {
-          prodUploadEndpointAvailable = false;
+          const data = res.json();
+          if (data?.ok && data?.fileId) return data;
         }
+        if (res.status === 429) {
+          const errJson = res.json() || {};
+          recordTelegramRateLimit(errJson.retryAfter || 5);
+          rlAttempt++;
+          continue;
+        }
+        if (res.status === 503 || res.status === 404 || res.status === 405) {
+          localBridgeUploadReady = false;
+          return null;
+        }
+        netAttempt++;
+        if (netAttempt < maxRetries) {
+          await new Promise(r => setTimeout(r, netAttempt * 1200));
+        }
+        continue;
       } catch {
-        // Transient network/timeout errors should not permanently disable prod proxy
+        localBridgeUploadReady = false;
+        return null;
       }
     }
 
-    // 2. Local Cloud Drive Bridge upload proxy fallback
-    try {
-      const res = await fetch('http://127.0.0.1:8080/api/telegram-upload', {
-        method: 'POST',
-        headers,
-        body: sliceBlob,
-        signal: AbortSignal.timeout(60000)
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.ok && data?.fileId) return data;
-      } else if (res.status === 429) {
-        const errJson = await res.json().catch(() => ({}));
-        waitMs = (errJson.retryAfter || (attempt + 1) * 3) * 1000;
+    // 1. Production Vercel serverless proxy (skipped once proven unavailable on host)
+    let tryBridgeFallback = !prodUploadEndpointAvailable;
+    if (prodUploadEndpointAvailable) {
+      try {
+        const res = await xhrUpload('/api/telegram-upload', {
+          headers,
+          body: sliceBlob,
+          timeoutMs: 60000,
+          onUploadProgress
+        });
+        if (res.ok) {
+          if (res.contentType.includes('application/json')) {
+            const data = res.json();
+            if (data?.ok && data?.fileId) return data;
+          } else {
+            prodUploadEndpointAvailable = false;
+            tryBridgeFallback = true;
+          }
+        } else if (res.status === 429) {
+          const errJson = res.json() || {};
+          recordTelegramRateLimit(errJson.retryAfter || 5);
+          rlAttempt++;
+          continue;
+        } else if (res.status === 404 || res.status === 405) {
+          prodUploadEndpointAvailable = false;
+          tryBridgeFallback = true;
+        } else {
+          netAttempt++;
+          if (netAttempt < maxRetries) {
+            await new Promise(r => setTimeout(r, netAttempt * 1200));
+          }
+          continue;
+        }
+      } catch {
+        tryBridgeFallback = localBridgeUploadReady;
+        if (!tryBridgeFallback) {
+          netAttempt++;
+          if (netAttempt < maxRetries) {
+            await new Promise(r => setTimeout(r, netAttempt * 1200));
+          }
+          continue;
+        }
       }
-    } catch {}
+    }
 
-    if (attempt < maxRetries - 1) {
-      await new Promise(r => setTimeout(r, waitMs));
+    // 2. Local Cloud Drive Bridge upload proxy fallback (only when Vercel endpoint isn't available)
+    if (tryBridgeFallback) {
+      try {
+        const res = await xhrUpload('http://127.0.0.1:8080/api/telegram-upload?fastRateLimit=1', {
+          headers,
+          body: sliceBlob,
+          timeoutMs: 90000,
+          onUploadProgress
+        });
+        if (res.ok) {
+          const data = res.json();
+          if (data?.ok && data?.fileId) return data;
+        } else if (res.status === 429) {
+          const errJson = res.json() || {};
+          recordTelegramRateLimit(errJson.retryAfter || 5);
+          rlAttempt++;
+          continue;
+        }
+      } catch { }
+    }
+
+    netAttempt++;
+    if (netAttempt < maxRetries) {
+      await new Promise(r => setTimeout(r, netAttempt * 1200));
     }
   }
 
   return null;
+}
+
+async function uploadSingleDirectToTelegram(botToken, chatId, blob, fileName, caption, { onUploadProgress = null, onRateLimit = null } = {}) {
+  const maxRetries = 3;
+  const maxRateLimitRetries = 10;
+  let netAttempt = 0;
+  let rlAttempt = 0;
+
+  while (netAttempt < maxRetries && rlAttempt <= maxRateLimitRetries) {
+    await waitForTelegramUploadSlot(onRateLimit);
+    const formData = new FormData();
+    formData.append('chat_id', chatId);
+    formData.append('document', blob, fileName);
+    formData.append('caption', caption);
+
+    try {
+      const res = await xhrUpload(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+        body: formData,
+        timeoutMs: 90000,
+        onUploadProgress
+      });
+      const data = res.json() || {};
+      if (res.status === 429) {
+        recordTelegramRateLimit(data?.parameters?.retry_after || 5);
+        rlAttempt++;
+        continue;
+      }
+      if (!res.ok || !data.ok) {
+        if (res.status >= 500 && netAttempt + 1 < maxRetries) {
+          netAttempt++;
+          await new Promise(r => setTimeout(r, netAttempt * 1200));
+          continue;
+        }
+        throw new Error(data.description || `Failed to upload to Cloud Vault (HTTP ${res.status})`);
+      }
+      const doc = data.result.document || data.result.video || data.result.audio || data.result;
+      return {
+        fileId: doc.file_id,
+        fileUniqueId: doc.file_unique_id || null,
+        messageId: data.result.message_id,
+        storageProvider: 'telegram'
+      };
+    } catch (err) {
+      netAttempt++;
+      if (netAttempt >= maxRetries) throw err;
+      await new Promise(r => setTimeout(r, netAttempt * 1200));
+    }
+  }
+
+  throw new Error('Failed to upload to Cloud Vault after retries');
 }
 
 async function runConcurrentPool(totalCount, concurrency, workerFn) {
@@ -210,142 +421,115 @@ async function runConcurrentPool(totalCount, concurrency, workerFn) {
 
 /**
  * Uploads a file (or Blob) of ANY size to Cloud Vault.
- * - Uses secure server-side proxy (/api/telegram-upload -> 3.5 MB chunks, 4 concurrent workers) when no client token is needed.
- * - Uses direct Bot API upload (19 MB chunks, 4 concurrent workers) when credentials are available.
+ * Route priority:
+ * 1) Direct Bot API (19 MB chunks, 3 concurrent workers) if client credentials exist
+ * 2) Local PC Cloud Bridge (19 MB chunks, 3 concurrent workers) when Bridge is online
+ * 3) Production Vercel serverless proxy (/api/telegram-upload -> 3.5 MB chunks, 3 concurrent workers)
  */
 export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = null) => {
   const config = getTelegramConfig();
   const { botToken, chatId } = config;
   const hasDirectCreds = Boolean(botToken && chatId);
 
-  const fileSize = fileOrBlob.size;
+  const fileSize = fileOrBlob.size || 0;
   const PROXY_CHUNK_SIZE = 3.5 * 1024 * 1024;
   const DIRECT_CHUNK_SIZE = 19 * 1024 * 1024;
 
-  // Prefer proxy whenever file <= 3.5 MB OR no client botToken is exposed
-  if (fileSize <= PROXY_CHUNK_SIZE || !hasDirectCreds) {
-    const totalChunks = Math.max(1, Math.ceil(fileSize / PROXY_CHUNK_SIZE));
-    if (totalChunks === 1) {
-      const caption = `StorageBank Cloud Vault\nFile: ${fileName}\nSize: ${(fileSize / (1024 * 1024)).toFixed(2)} MB`;
-      const proxied = await uploadSliceViaProxy(fileOrBlob, fileName, caption);
-      if (proxied?.fileId) {
-        return {
-          fileId: proxied.fileId,
-          fileUniqueId: proxied.fileUniqueId || null,
-          messageId: proxied.messageId,
-          storageProvider: 'telegram',
-          size: fileSize,
-          isChunked: false
-        };
-      }
-      if (!hasDirectCreds) {
-        throw new Error('Cloud storage proxy unavailable.');
-      }
-    } else if (!hasDirectCreds) {
-      const parts = new Array(totalChunks);
-      let completedCount = 0;
-      await runConcurrentPool(totalChunks, 6, async (i) => {
-        const start = i * PROXY_CHUNK_SIZE;
-        const end = Math.min(fileSize, start + PROXY_CHUNK_SIZE);
-        const chunkBlob = fileOrBlob.slice(start, end);
-        const partName = `${fileName}.part_${String(i + 1).padStart(3, '0')}_of_${String(totalChunks).padStart(3, '0')}`;
-        const caption = `StorageBank Multi-Part (${i + 1}/${totalChunks}): ${fileName}`;
-        const proxied = await uploadSliceViaProxy(chunkBlob, partName, caption);
-        if (!proxied?.fileId) {
-          throw new Error(`Failed to upload chunk ${i + 1} of ${totalChunks} via cloud proxy.`);
-        }
-        parts[i] = {
-          partIndex: i,
-          fileId: proxied.fileId,
-          messageId: proxied.messageId,
-          size: end - start
-        };
-        completedCount++;
-        if (onProgress) {
-          onProgress({ percentage: Math.round((completedCount / totalChunks) * 100), chunk: completedCount, totalChunks });
-        }
-      });
-      return {
-        fileId: parts[0].fileId,
-        parts,
-        storageProvider: 'telegram',
-        size: fileSize,
-        isChunked: true
-      };
-    }
-  }
-
-  // Direct Bot API fallback (when local/user credentials are configured and file exceeds 3.5 MB)
-  if (fileSize <= DIRECT_CHUNK_SIZE) {
-    const formData = new FormData();
-    formData.append('chat_id', chatId);
-    formData.append('document', fileOrBlob, fileName);
-    formData.append('caption', `📦 StorageBank Cloud Vault\n📄 File: ${fileName}\n⚖️ Size: ${(fileSize / (1024 * 1024)).toFixed(2)} MB\n⏰ ${new Date().toLocaleString()}`);
-
-    const res = await fetchWithRetry(`https://api.telegram.org/bot${botToken}/sendDocument`, {
-      method: 'POST',
-      body: formData
-    });
-
-    const data = await res.json();
-    if (!data.ok) {
-      throw new Error(data.description || 'Failed to upload to Cloud Vault');
-    }
-
-    const doc = data.result.document || data.result.video || data.result.audio || data.result;
-    return {
-      fileId: doc.file_id,
-      fileUniqueId: doc.file_unique_id,
-      messageId: data.result.message_id,
-      storageProvider: 'telegram',
-      size: fileSize,
-      isChunked: false
-    };
-  } else {
-    // Parallel Multi-Part Slicing Engine (4 concurrent 19 MB chunk uploads)
-    const totalChunks = Math.ceil(fileSize / DIRECT_CHUNK_SIZE);
-    const parts = new Array(totalChunks);
+  const uploadViaChunkPlan = async (chunkSize, mode) => {
+    const totalChunks = Math.max(1, Math.ceil(fileSize / chunkSize));
+    const chunkLoadedBytes = new Array(totalChunks).fill(0);
     let completedCount = 0;
+    let activeCooldownSec = 0;
 
-    await runConcurrentPool(totalChunks, 6, async (i) => {
-      const start = i * DIRECT_CHUNK_SIZE;
-      const end = Math.min(fileSize, start + DIRECT_CHUNK_SIZE);
-      const chunkBlob = fileOrBlob.slice(start, end);
-      const partName = `${fileName}.part_${String(i + 1).padStart(3, '0')}_of_${String(totalChunks).padStart(3, '0')}`;
-
-      const formData = new FormData();
-      formData.append('chat_id', chatId);
-      formData.append('document', chunkBlob, partName);
-      formData.append('caption', `📦 StorageBank Multi-Part (${i + 1}/${totalChunks})\n📄 Original: ${fileName}\n🧩 Slice: ${(chunkBlob.size / (1024 * 1024)).toFixed(2)} MB`);
-
-      const res = await fetchWithRetry(`https://api.telegram.org/bot${botToken}/sendDocument`, {
-        method: 'POST',
-        body: formData
+    const emitProgress = (loadedOverride = null) => {
+      if (!onProgress) return;
+      const sumLoaded = loadedOverride !== null
+        ? Math.min(fileSize, loadedOverride)
+        : Math.min(fileSize, chunkLoadedBytes.reduce((a, b) => a + b, 0));
+      const pct = fileSize > 0 ? Math.min(100, Math.round((sumLoaded / fileSize) * 100)) : 100;
+      onProgress({
+        loadedBytes: sumLoaded,
+        totalBytes: fileSize,
+        percentage: pct,
+        chunk: Math.max(1, completedCount),
+        totalChunks,
+        rateLimitSeconds: activeCooldownSec
       });
+    };
 
-      const data = await res.json();
-      if (!data.ok) {
-        throw new Error(`Failed to upload chunk ${i + 1} of ${totalChunks}: ${data.description}`);
-      }
+    const handleRateLimit = (sec) => {
+      activeCooldownSec = sec;
+      emitProgress();
+    };
 
-      const doc = data.result.document || data.result;
-      parts[i] = {
-        partIndex: i,
-        fileId: doc.file_id,
-        messageId: data.result.message_id,
-        size: end - start
+    const sendOneSlice = async (sliceBlob, sliceName, caption, chunkIdx, expectedBytes) => {
+      const onSliceProgress = (loaded, total) => {
+        if (total > 0) {
+          const scaled = Math.min(expectedBytes, Math.round((loaded / total) * expectedBytes));
+          chunkLoadedBytes[chunkIdx] = scaled;
+          emitProgress();
+        }
       };
-      completedCount++;
 
-      if (onProgress) {
-        onProgress({
-          percentage: Math.round((completedCount / totalChunks) * 100),
-          chunk: completedCount,
-          totalChunks
+      if (mode === 'direct') {
+        return await uploadSingleDirectToTelegram(botToken, chatId, sliceBlob, sliceName, caption, {
+          onUploadProgress: onSliceProgress,
+          onRateLimit: handleRateLimit
         });
       }
+      return await uploadSliceViaProxy(sliceBlob, sliceName, caption, {
+        preferBridge: mode === 'bridge',
+        onUploadProgress: onSliceProgress,
+        onRateLimit: handleRateLimit
+      });
+    };
+
+    if (totalChunks === 1) {
+      const caption = `StorageBank Cloud Vault\nFile: ${fileName}\nSize: ${(fileSize / (1024 * 1024)).toFixed(2)} MB`;
+      const res = await sendOneSlice(fileOrBlob, fileName, caption, 0, fileSize);
+      if (!res?.fileId) return null;
+      chunkLoadedBytes[0] = fileSize;
+      completedCount = 1;
+      activeCooldownSec = 0;
+      emitProgress(fileSize);
+      return {
+        fileId: res.fileId,
+        fileUniqueId: res.fileUniqueId || null,
+        messageId: res.messageId,
+        storageProvider: 'telegram',
+        size: fileSize,
+        isChunked: false
+      };
+    }
+
+    const parts = new Array(totalChunks);
+    let aborted = false;
+    await runConcurrentPool(totalChunks, 3, async (i) => {
+      if (aborted) return;
+      const start = i * chunkSize;
+      const end = Math.min(fileSize, start + chunkSize);
+      const sliceLen = end - start;
+      const chunkBlob = fileOrBlob.slice(start, end);
+      const partName = `${fileName}.part_${String(i + 1).padStart(3, '0')}_of_${String(totalChunks).padStart(3, '0')}`;
+      const caption = `StorageBank Multi-Part (${i + 1}/${totalChunks}): ${fileName}`;
+      const res = await sendOneSlice(chunkBlob, partName, caption, i, sliceLen);
+      if (!res?.fileId) {
+        aborted = true;
+        throw new Error(`Failed to upload chunk ${i + 1} of ${totalChunks}.`);
+      }
+      parts[i] = {
+        partIndex: i,
+        fileId: res.fileId,
+        messageId: res.messageId,
+        size: sliceLen
+      };
+      chunkLoadedBytes[i] = sliceLen;
+      completedCount++;
+      emitProgress();
     });
 
+    activeCooldownSec = 0;
+    emitProgress(fileSize);
     return {
       fileId: parts[0].fileId,
       parts,
@@ -353,7 +537,25 @@ export const uploadFileToTelegram = async (fileName, fileOrBlob, onProgress = nu
       size: fileSize,
       isChunked: true
     };
+  };
+
+  if (hasDirectCreds) {
+    const directRes = await uploadViaChunkPlan(DIRECT_CHUNK_SIZE, 'direct');
+    if (directRes) return directRes;
   }
+
+  if (localBridgeUploadReady) {
+    try {
+      const bridgeRes = await uploadViaChunkPlan(DIRECT_CHUNK_SIZE, 'bridge');
+      if (bridgeRes) return bridgeRes;
+    } catch {
+      localBridgeUploadReady = false;
+    }
+  }
+
+  const proxyRes = await uploadViaChunkPlan(PROXY_CHUNK_SIZE, 'proxy');
+  if (proxyRes) return proxyRes;
+  throw new Error('Cloud storage proxy unavailable.');
 };
 
 import { inferMimeType } from './dbService';

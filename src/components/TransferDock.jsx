@@ -141,9 +141,17 @@ export function TransferDock() {
                 {uploadProgress?.active && uploadProgress.totalBytes > 0 && (
                   <span style={{ color: 'var(--text-muted)', fontSize: '0.69rem', flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
                     {formatBytes(uploadProgress.loadedBytes)} / {formatBytes(uploadProgress.totalBytes)}
+                    {uploadProgress?.speedBytesPerSec > 0 && !uploadProgress?.statusNote
+                      ? ` · ${formatBytes(uploadProgress.speedBytesPerSec)}/s`
+                      : ''}
                   </span>
                 )}
               </div>
+              {uploadProgress?.active && uploadProgress?.statusNote && (
+                <div style={{ fontSize: '0.69rem', color: '#f59e0b', fontWeight: 500 }}>
+                  {uploadProgress.statusNote}
+                </div>
+              )}
               <div style={{ width: '100%', height: '5px', borderRadius: '999px', background: 'var(--bg-input)', overflow: 'hidden' }}>
                 <div
                   style={{

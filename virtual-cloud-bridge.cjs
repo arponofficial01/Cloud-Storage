@@ -1,4 +1,4 @@
-// StorageBank Native Windows Cloud Drive Engine (v7.2 — Native WinFsp Virtual NTFS Engine + Rclone VFS)
+// StorageBank Native Windows Cloud Drive Engine (v7.3 — Native WinFsp Virtual NTFS Engine + Rclone VFS)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true kernel NTFS drive (Z:) under "This PC > Devices and drives" via WinFsp + Rclone VFS
 // - Auto-prunes removed/inactive ghost Explorer drives locally & across devices via Supabase
@@ -854,6 +854,37 @@ async function uploadSingleChunkViaAppProxy(filename, buffer, caption = '') {
   }
 }
 
+let tgBridgeRateLimitUntil = 0;
+let tgBridgeAdaptiveSpacingMs = 200;
+let tgBridgeLastDispatchAt = 0;
+let tgBridgeGateChain = Promise.resolve();
+
+function recordBridgeTelegramRateLimit(retryAfterSec) {
+  const sec = Math.min(120, Math.max(2, Number(retryAfterSec) || 5));
+  tgBridgeRateLimitUntil = Math.max(tgBridgeRateLimitUntil, Date.now() + (sec + 1) * 1000);
+  tgBridgeAdaptiveSpacingMs = Math.max(tgBridgeAdaptiveSpacingMs, 3100);
+}
+
+function waitForBridgeTelegramUploadSlot() {
+  const run = async () => {
+    while (Date.now() < tgBridgeRateLimitUntil) {
+      const remaining = tgBridgeRateLimitUntil - Date.now();
+      await new Promise(r => setTimeout(r, Math.min(1000, Math.max(50, remaining))));
+    }
+    if (tgBridgeLastDispatchAt > 0 && Date.now() - tgBridgeLastDispatchAt > 90000) {
+      tgBridgeAdaptiveSpacingMs = 200;
+    }
+    const elapsed = Date.now() - tgBridgeLastDispatchAt;
+    if (tgBridgeLastDispatchAt > 0 && elapsed < tgBridgeAdaptiveSpacingMs) {
+      await new Promise(r => setTimeout(r, tgBridgeAdaptiveSpacingMs - elapsed));
+    }
+    tgBridgeLastDispatchAt = Date.now();
+  };
+  const next = tgBridgeGateChain.then(run, run);
+  tgBridgeGateChain = next.catch(() => { });
+  return next;
+}
+
 async function uploadSingleChunkToTelegram(filename, buffer, caption = '') {
   if (!hasDirectTelegramCreds()) {
     return await uploadSingleChunkViaAppProxy(filename, buffer, caption);
@@ -861,12 +892,13 @@ async function uploadSingleChunkToTelegram(filename, buffer, caption = '') {
   const maxRetries = 6;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
+      await waitForBridgeTelegramUploadSlot();
       return await uploadSingleChunkToTelegramOnce(filename, buffer, caption);
     } catch (err) {
       const isRateLimit = err?.statusCode === 429 || err?.retryAfter > 0 || /too many requests/i.test(err?.message || '');
       if (attempt < maxRetries && isRateLimit) {
-        const waitSec = (err?.retryAfter || (attempt + 1) * 2) + Math.random() * 0.75;
-        await new Promise(r => setTimeout(r, waitSec * 1000));
+        const waitSec = err?.retryAfter || (attempt + 1) * 2;
+        recordBridgeTelegramRateLimit(waitSec);
         continue;
       }
       if (attempt < maxRetries && /EPROTO|ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR|fetch failed|socket|timeout|abort/i.test(`${err?.message || ''} ${err?.cause?.code || ''} ${err?.code || ''}`)) {
@@ -878,11 +910,11 @@ async function uploadSingleChunkToTelegram(filename, buffer, caption = '') {
   }
 }
 
-// High-throughput background Telegram upload queue (6 concurrent Keep-Alive streams)
+// High-throughput background Telegram upload queue (3 concurrent streams tuned for Telegram ceiling)
 const telegramUploadQueue = [];
 const pendingBackgroundUploadIds = new Set();
 let activeTelegramUploads = 0;
-const MAX_CONCURRENT_TG_UPLOADS = 6;
+const MAX_CONCURRENT_TG_UPLOADS = 3;
 
 function pumpTelegramUploadQueue() {
   while (activeTelegramUploads < MAX_CONCURRENT_TG_UPLOADS && telegramUploadQueue.length > 0) {
@@ -912,7 +944,7 @@ async function uploadBufferToTelegramCloud(filename, buffer) {
 
   const totalChunks = Math.ceil(buffer.length / CHUNK_SIZE);
   const parts = new Array(totalChunks);
-  await runConcurrentPool(totalChunks, 6, async (i) => {
+  await runConcurrentPool(totalChunks, 3, async (i) => {
     const slice = buffer.subarray(i * CHUNK_SIZE, Math.min(buffer.length, (i + 1) * CHUNK_SIZE));
     const partName = `${filename}.part_${String(i + 1).padStart(3, '0')}_of_${String(totalChunks).padStart(3, '0')}`;
     const res = await uploadSingleChunkToTelegram(partName, slice, `StorageBank Multi-Part (${i + 1}/${totalChunks}): ${filename}`);
@@ -939,7 +971,7 @@ async function uploadSpoolFileToTelegramCloud(filename, spoolPath, totalSize) {
       return { ...res, isChunked: false, parts: null };
     }
     const parts = new Array(totalChunks);
-    await runConcurrentPool(totalChunks, 6, async (i) => {
+    await runConcurrentPool(totalChunks, 3, async (i) => {
       const start = i * CHUNK_SIZE;
       const len = Math.min(CHUNK_SIZE, totalSize - start);
       const buf = Buffer.allocUnsafe(len);
@@ -2142,7 +2174,7 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
         });
 
         const logPath = path.join(STORAGEBANK_DATA_DIR, `rclone-${cleanLetter}.log`);
-        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v7.2)\n`, 'utf8'); } catch { }
+        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v7.3)\n`, 'utf8'); } catch { }
         let errText = '';
         let logFlushPending = false;
         proc.stderr.on('data', (d) => {
@@ -2583,7 +2615,7 @@ const server = http.createServer(async (req, res) => {
     cleanUrl = rawUrl.split('?')[0];
   }
 
-  res.setHeader('Server', 'StorageBank-CloudDrive/7.2');
+  res.setHeader('Server', 'StorageBank-CloudDrive/7.3');
   try {
     res.setHeader('DAV', '1, 2');
     res.setHeader('MS-Author-Via', 'DAV');
@@ -2647,6 +2679,7 @@ const server = http.createServer(async (req, res) => {
           webdavLimitBytes,
           winfspInstalled: hasWinFsp,
           rcloneInstalled: hasRclone,
+          directTelegramUpload: hasDirectTelegramCreds(),
           mountEngine: hasWinFsp && hasRclone ? 'winfsp' : 'webdav',
           fileCount: vaultState.files.length,
           folderCount: vaultState.folders.length,
@@ -2792,6 +2825,7 @@ const server = http.createServer(async (req, res) => {
           const cacheKey = fileIdHeader || fileNameHeader;
           if (cacheKey) {
             cacheBufferInRam(cacheKey.toLowerCase(), buf);
+            writeReadCacheAsync(cacheKey.toLowerCase(), buf);
           }
           res.writeHead(200);
           res.end(JSON.stringify({ ok: true, cachedBytes: buf.length }));
@@ -2884,6 +2918,8 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(503);
           return res.end(JSON.stringify({ ok: false, error: 'Cloud upload credentials or app origin not configured' }));
         }
+        const params = new URLSearchParams(rawUrl.split('?')[1] || '');
+        const fastRateLimit = params.get('fastRateLimit') === '1';
         const chunks = [];
         req.on('data', c => chunks.push(c));
         req.on('end', async () => {
@@ -2893,6 +2929,23 @@ const server = http.createServer(async (req, res) => {
             const caption = req.headers['x-caption']
               ? decodeURIComponent(String(req.headers['x-caption']))
               : `StorageBank Cloud Vault\nFile: ${rawName}`;
+            if (fastRateLimit && hasDirectTelegramCreds()) {
+              try {
+                await waitForBridgeTelegramUploadSlot();
+                const upRes = await uploadSingleChunkToTelegramOnce(rawName, buf, caption);
+                res.writeHead(200);
+                return res.end(JSON.stringify({ ok: true, ...upRes }));
+              } catch (fastErr) {
+                const isRl = fastErr?.statusCode === 429 || fastErr?.retryAfter > 0 || /too many requests/i.test(fastErr?.message || '');
+                if (isRl) {
+                  const waitSec = fastErr?.retryAfter || 5;
+                  recordBridgeTelegramRateLimit(waitSec);
+                  res.writeHead(429);
+                  return res.end(JSON.stringify({ ok: false, retryAfter: waitSec, error: fastErr?.message || 'Rate limited' }));
+                }
+                throw fastErr;
+              }
+            }
             const upRes = await uploadSingleChunkToTelegram(rawName, buf, caption);
             res.writeHead(200);
             return res.end(JSON.stringify({ ok: true, ...upRes }));
@@ -4541,11 +4594,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v7.2] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v7.2] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Native Virtual NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v7.2] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
-  console.log(`[StorageBank Cloud Drive v7.2] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v7.2] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v7.3] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v7.3] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Native Virtual NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v7.3] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
+  console.log(`[StorageBank Cloud Drive v7.3] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v7.3] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();
