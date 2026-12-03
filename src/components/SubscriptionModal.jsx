@@ -104,7 +104,7 @@ export function SubscriptionModal({ isOpen, onClose }) {
 
   const currentPlanObj = getPlanQuota(user?.plan);
   const usedBytes = storageStats?.totalBytes || 0;
-  const quotaBytes = currentPlanObj.quotaBytes;
+  const quotaBytes = currentPlanObj.webQuotaBytes;
   const usagePercent = Math.min(100, Math.max(0.01, (usedBytes / quotaBytes) * 100)).toFixed(2);
 
   const handleDowngradeToFree = async () => {
@@ -494,10 +494,10 @@ export function SubscriptionModal({ isOpen, onClose }) {
             }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                 <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-                  Active Vault Storage Usage
+                  Web Vault Storage Usage
                 </span>
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
-                  {formatBytes(usedBytes)} of {formatBytes(quotaBytes)} used ({usagePercent}%)
+                  {formatBytes(usedBytes)} of {formatBytes(quotaBytes)} Web &bull; {currentPlanObj.pcQuotaLabel} PC Drive ({usagePercent}%)
                 </span>
               </div>
               <div style={{
@@ -562,6 +562,9 @@ export function SubscriptionModal({ isOpen, onClose }) {
 
                       <div style={{ fontSize: '1.3rem', fontWeight: 800, color: 'var(--text-primary)', marginBottom: '2px' }}>
                         {plan.quotaGB >= 1024 ? `${plan.quotaGB / 1024} TB` : `${plan.quotaGB} GB`}
+                      </div>
+                      <div style={{ fontSize: '0.72rem', fontWeight: 600, color: 'var(--accent-primary)', marginBottom: '4px' }}>
+                        {plan.splitLabel}
                       </div>
                       <div style={{ fontSize: '0.82rem', fontWeight: 700, color: isFree ? 'var(--accent-emerald)' : 'var(--accent-secondary)', marginBottom: '14px' }}>
                         {plan.price}

@@ -30,9 +30,6 @@ export function WindowsDriveModal() {
     registerDrive,
     disconnectWindowsFolder,
     reconnectBridge,
-    storageStats,
-    files,
-    folders,
     addToast
   } = useStorage();
   const { user } = useAuth();
@@ -46,12 +43,17 @@ export function WindowsDriveModal() {
   const [syncingBridge, setSyncingBridge] = useState(false);
   const [cleaningDrives, setCleaningDrives] = useState(false);
 
+  const localDrives = mountedDrives.filter(
+    d => !d.deviceId || d.deviceId === localDeviceInfo?.deviceId || d.deviceId === 'local'
+  );
+  const activeLocalDrive = localDrives[0] || null;
+
   const planInfo = getPlanQuota(user?.plan);
-  const usedBytes = storageStats?.totalBytes || 0;
-  const quotaBytes = planInfo.quotaBytes;
+  const usedBytes = bridgeStatus?.usedBytes ?? activeLocalDrive?.usedBytes ?? 0;
+  const quotaBytes = planInfo.pcQuotaBytes;
   const freeBytes = Math.max(0, quotaBytes - usedBytes);
-  const activeFilesCount = (files || []).filter(f => !f.inTrash).length;
-  const activeFoldersCount = (folders || []).filter(f => !f.inTrash).length;
+  const activeFilesCount = bridgeStatus?.fileCount ?? activeLocalDrive?.syncedFilesCount ?? 0;
+  const activeFoldersCount = bridgeStatus?.folderCount ?? 0;
 
   const buildBridgeConfig = useCallback(async () => {
     let accessToken = null;
@@ -82,52 +84,32 @@ export function WindowsDriveModal() {
       setBridgeOnline(true);
       if (statusData) setBridgeStatus(statusData);
 
-      const cleanFiles = (files || [])
-        .filter(f => !f.inTrash)
-        .map(f => ({
-          id: f.id,
-          name: f.name,
-          size: f.size || 0,
-          type: f.type || 'application/octet-stream',
-          category: f.category || 'document',
-          folderId: f.folderId || null,
-          telegramFileId: f.telegramFileId || null,
-          parts: f.parts || null,
-          isChunked: Boolean(f.isChunked),
-          createdAt: f.createdAt,
-          updatedAt: f.updatedAt
-        }));
-
-      const cleanFolders = (folders || [])
-        .filter(f => !f.inTrash)
-        .map(f => ({
-          id: f.id,
-          name: f.name,
-          parentId: f.parentId || null,
-          category: f.category || 'all',
-          createdAt: f.createdAt,
-          updatedAt: f.updatedAt
-        }));
-
       const config = await buildBridgeConfig();
 
-      await fetch(`${BRIDGE_API}/api/sync`, {
+      const syncRes = await fetch(`${BRIDGE_API}/api/sync`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           userId: user?.id || null,
           config,
-          files: cleanFiles,
-          folders: cleanFolders,
           quotaBytes,
-          usedBytes,
           planName: planInfo.displayName
         })
       });
+      const syncJson = await syncRes.json().catch(() => null);
+      if (syncJson?.ok) {
+        setBridgeStatus(prev => ({
+          ...(prev || {}),
+          fileCount: syncJson.syncedFiles ?? prev?.fileCount ?? 0,
+          folderCount: syncJson.syncedFolders ?? prev?.folderCount ?? 0,
+          usedBytes: syncJson.usedBytes ?? prev?.usedBytes ?? 0,
+          quotaBytes: syncJson.quotaBytes ?? quotaBytes
+        }));
+      }
     } catch {
       setBridgeOnline(false);
     }
-  }, [files, folders, quotaBytes, usedBytes, planInfo.displayName, user?.id, buildBridgeConfig]);
+  }, [quotaBytes, planInfo.displayName, user?.id, buildBridgeConfig]);
 
   useEffect(() => {
     if (isDriveModalOpen) {
@@ -139,11 +121,9 @@ export function WindowsDriveModal() {
   if (!isDriveModalOpen) return null;
 
   const driveLetters = ['Z:', 'Y:', 'X:', 'W:', 'V:', 'U:', 'T:', 'S:', 'R:', 'P:', 'O:', 'N:', 'M:', 'L:'];
-  const localDrives = mountedDrives.filter(
-    d => !d.deviceId || d.deviceId === localDeviceInfo?.deviceId || d.deviceId === 'local'
-  );
   const usedLetters = localDrives.map(d => d.driveLetter);
   const isSelectedLetterUsed = usedLetters.includes(selectedLetter);
+  const isSwitchingPcLetter = Boolean(activeLocalDrive && activeLocalDrive.driveLetter !== selectedLetter);
 
   const handleLiveMountNow = async () => {
     const cleanName = driveName.trim() || 'StorageBank Cloud';
@@ -152,22 +132,6 @@ export function WindowsDriveModal() {
       const config = await buildBridgeConfig();
       await checkAndSyncBridge();
 
-      const activeWithBlobs = (files || [])
-        .filter(f => !f.inTrash && f.blob instanceof Blob && f.blob.size <= 15 * 1024 * 1024)
-        .slice(0, 15);
-      for (const f of activeWithBlobs) {
-        try {
-          await fetch(`${BRIDGE_API}/api/cache-file`, {
-            method: 'POST',
-            headers: {
-              'X-File-Id': encodeURIComponent(f.id),
-              'X-File-Name': encodeURIComponent(f.name)
-            },
-            body: f.blob
-          });
-        } catch {}
-      }
-
       const res = await fetch(`${BRIDGE_API}/api/mount`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -175,7 +139,6 @@ export function WindowsDriveModal() {
           driveLetter: selectedLetter,
           driveName: cleanName,
           quotaBytes,
-          usedBytes,
           planName: planInfo.displayName,
           config,
           openExplorer: true
@@ -189,6 +152,8 @@ export function WindowsDriveModal() {
       registerDrive(cleanName, selectedLetter, {
         deviceId: mountData?.deviceId || localDeviceInfo?.deviceId,
         deviceName: mountData?.deviceName || localDeviceInfo?.deviceName,
+        usedBytes: mountData?.drive?.usedBytes ?? usedBytes,
+        syncedFilesCount: mountData?.drive?.syncedFilesCount ?? activeFilesCount,
         bridgeOnline: true
       });
       setJustMounted({ name: cleanName, letter: selectedLetter, mode: 'live' });
@@ -563,7 +528,7 @@ export function WindowsDriveModal() {
                 </span>
               </div>
               <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
-                Mounts directly in This PC &gt; Devices and drives as a virtual NTFS disk with your cloud quota
+                Dedicated PC Cloud Drive ({planInfo.pcQuotaLabel}) &bull; Separate from Web Vault ({planInfo.webQuotaLabel}) &bull; 1 Drive per PC
               </p>
             </div>
           </div>
@@ -595,7 +560,7 @@ export function WindowsDriveModal() {
               textTransform: 'uppercase'
             }}>
               <span>This PC &gt; Devices and drives Preview</span>
-              <span style={{ color: 'var(--accent-primary)' }}>{planInfo.displayName}</span>
+              <span style={{ color: 'var(--accent-primary)' }}>PC Drive &bull; {planInfo.pcQuotaLabel}</span>
             </div>
 
             <div style={{
@@ -751,7 +716,7 @@ export function WindowsDriveModal() {
               </div>
             )}
 
-            {isSelectedLetterUsed && (
+            {(isSelectedLetterUsed || isSwitchingPcLetter) && (
               <div style={{
                 background: 'rgba(245, 158, 11, 0.08)',
                 border: '1px solid rgba(245, 158, 11, 0.25)',
@@ -764,7 +729,11 @@ export function WindowsDriveModal() {
                 color: 'var(--accent-amber)'
               }}>
                 <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-                <span>Drive <strong>{selectedLetter}</strong> is already active. Mounting again will refresh its label and quota.</span>
+                <span>
+                  {isSwitchingPcLetter
+                    ? <>Only 1 cloud drive is allowed per PC. Mounting <strong>{selectedLetter}</strong> will replace <strong>{activeLocalDrive.driveLetter}</strong>.</>
+                    : <>Drive <strong>{selectedLetter}</strong> is active on this PC. Mounting again refreshes its label and quota.</>}
+                </span>
               </div>
             )}
 
@@ -788,6 +757,8 @@ export function WindowsDriveModal() {
                 <span>
                   {mountingLive
                     ? `Mounting ${selectedLetter} in This PC...`
+                    : isSwitchingPcLetter
+                    ? `Switch PC Drive to "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})"`
                     : `Mount "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})" in This PC`}
                 </span>
               </button>

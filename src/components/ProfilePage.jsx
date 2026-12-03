@@ -220,7 +220,7 @@ export function ProfilePage() {
 
   const planInfo = getPlanQuota(user.plan);
   const usedBytes = storageStats?.totalBytes || 0;
-  const quotaBytes = planInfo.quotaBytes;
+  const quotaBytes = planInfo.webQuotaBytes;
   const usagePercent = Math.min(100, Math.max(0.01, (usedBytes / quotaBytes) * 100)).toFixed(2);
 
   const handleFileAvatar = (e) => {
@@ -815,7 +815,7 @@ export function ProfilePage() {
             }}>
               {[
                 { label: 'Used Space', value: formatBytes(usedBytes) },
-                { label: 'Plan Allocation', value: formatBytes(quotaBytes) },
+                { label: 'Web Allocation', value: `${formatBytes(quotaBytes)} (${planInfo.pcQuotaLabel} PC)` },
                 { label: 'Stored Files', value: `${storageStats?.totalFiles || 0} items` },
                 { label: 'Cloud Sync', value: 'Active' }
               ].map((m, i) => (
@@ -841,7 +841,7 @@ export function ProfilePage() {
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.76rem', marginBottom: '6px' }}>
                 <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>
-                  {formatBytes(usedBytes)} used of {formatBytes(quotaBytes)}
+                  {formatBytes(usedBytes)} used of {formatBytes(quotaBytes)} Web Vault
                 </span>
                 <span style={{ color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
                   {usagePercent}%

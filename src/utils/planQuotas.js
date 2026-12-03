@@ -16,16 +16,23 @@ export const STORAGE_PLANS = {
     quotaLabel: '10 TB',
     quotaGB: 10240,
     quotaBytes: 10 * 1024 * 1024 * 1024 * 1024,
+    webQuotaLabel: '5 TB',
+    webQuotaGB: 5120,
+    webQuotaBytes: 5 * 1024 * 1024 * 1024 * 1024,
+    pcQuotaLabel: '5 TB',
+    pcQuotaGB: 5120,
+    pcQuotaBytes: 5 * 1024 * 1024 * 1024 * 1024,
+    splitLabel: '5 TB Web + 5 TB PC Drive',
     price: '৳0 / Forever',
     priceBDT: 0,
     badge: 'DEFAULT',
     features: [
-      '10 TB Vault Storage Included',
+      '5 TB Web Vault + 5 TB PC Cloud Drive (10 TB Total)',
       'Client-Side AES-256-GCM Encryption',
       'High-Speed Cloud Vault Sync',
       'Instant Document, PDF & Video Studio',
       'Full Drag & Drop and Category Folders',
-      'Windows Desktop Cloud Drive Mount'
+      '1 Dedicated Native Windows Drive per PC'
     ]
   },
   PRO: {
@@ -36,16 +43,23 @@ export const STORAGE_PLANS = {
     quotaLabel: '20 TB',
     quotaGB: 20480,
     quotaBytes: 20 * 1024 * 1024 * 1024 * 1024,
+    webQuotaLabel: '10 TB',
+    webQuotaGB: 10240,
+    webQuotaBytes: 10 * 1024 * 1024 * 1024 * 1024,
+    pcQuotaLabel: '10 TB',
+    pcQuotaGB: 10240,
+    pcQuotaBytes: 10 * 1024 * 1024 * 1024 * 1024,
+    splitLabel: '10 TB Web + 10 TB PC Drive',
     price: '৳199 / Month',
     priceBDT: 199,
     badge: 'POPULAR',
     features: [
-      '20 TB High-Speed Cloud Vault Storage',
-      'Multi-Device Cloud & PC Drive Sync',
+      '10 TB Web Vault + 10 TB PC Cloud Drive (20 TB Total)',
+      'Multi-Device Web Sync & Isolated PC Drive',
       'Gemini AI Vault Copilot Assistant',
       'Priority Batch Format Conversion',
       'Unlimited Version History & Recovery',
-      '4K Video & Lossless Audio Streaming'
+      '1 Dedicated Native Windows Drive per PC'
     ]
   },
   ULTRA: {
@@ -56,14 +70,21 @@ export const STORAGE_PLANS = {
     quotaLabel: '50 TB',
     quotaGB: 51200,
     quotaBytes: 50 * 1024 * 1024 * 1024 * 1024,
+    webQuotaLabel: '25 TB',
+    webQuotaGB: 25600,
+    webQuotaBytes: 25 * 1024 * 1024 * 1024 * 1024,
+    pcQuotaLabel: '25 TB',
+    pcQuotaGB: 25600,
+    pcQuotaBytes: 25 * 1024 * 1024 * 1024 * 1024,
+    splitLabel: '25 TB Web + 25 TB PC Drive',
     price: '৳499 / Month',
     priceBDT: 499,
     badge: 'MAXIMUM',
     features: [
-      '50 TB Enterprise-Grade Cloud Storage',
+      '25 TB Web Vault + 25 TB PC Cloud Drive (50 TB Total)',
       'Zero-Knowledge End-to-End Encryption',
       'Dedicated High-Bandwidth CDN Stream',
-      'Multi-Drive Windows Explorer Mounts',
+      '1 Dedicated Native Windows Drive per PC',
       '24/7 Priority Support & Audit Logs',
       'Full PDF, Word & Media Production Suite'
     ]

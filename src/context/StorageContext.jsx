@@ -36,7 +36,8 @@ import {
   mapSupabaseFolderRow,
   subscribeToSupabaseRealtime,
   uploadFileBlobToSupabase,
-  downloadFileBlobFromSupabase
+  downloadFileBlobFromSupabase,
+  isPcDriveRecordId
 } from '../services/supabaseService';
 import { supabase, SUPABASE_URL, SUPABASE_ANON_KEY } from '../lib/supabaseClient';
 
@@ -106,14 +107,13 @@ export function StorageProvider({ children }) {
   const bridgeProbeFailedCountRef = React.useRef(0);
   const lastFocusReloadAtRef = React.useRef(0);
   const lastPushedBridgeSigRef = React.useRef('');
-  const lastPushedBridgeRefsRef = React.useRef({ files: null, folders: null, userId: null, plan: null });
+  const lastPushedBridgeRefsRef = React.useRef({ userId: null, plan: null });
   const cardBlobQueueRef = React.useRef([]);
   const activeCardBlobFetchesRef = React.useRef(0);
   const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
   const [cloudSyncCount, setCloudSyncCount] = useState(0);
   const [bridgeConnected, setBridgeConnected] = useState(false);
   const bridgeConnectedRef = React.useRef(false);
-  const triggerBridgeSyncRef = React.useRef(null);
   filesRef.current = files;
   foldersRef.current = folders;
   bridgeConnectedRef.current = bridgeConnected;
@@ -189,7 +189,7 @@ export function StorageProvider({ children }) {
   const [zipExtractPrompt, setZipExtractPrompt] = useState(null);
   const closeZipExtractPrompt = useCallback(() => setZipExtractPrompt(null), []);
 
-  // Instant drive registration & cross-device quota sync
+  // Instant drive registration & strict 1-drive-per-device cross-device sync
   const registerDrive = (driveName, driveLetter, extraInfo = {}) => {
     const cleanLetter = (driveLetter || 'Z:').replace(':', '').trim().toUpperCase();
     const fullLetter = `${cleanLetter}:`;
@@ -198,10 +198,24 @@ export function StorageProvider({ children }) {
     const canonicalId = user?.id
       ? `pc_drive_${user.id}_${effDeviceId}_${cleanLetter}`
       : `drive-${effDeviceId}-${cleanLetter}`;
-    const activeFiles = (filesRef.current || []).filter(f => !f.inTrash);
-    const totalUsed = activeFiles.reduce((a, b) => a + (b.size || 0), 0);
+    const pcUsedBytes = typeof extraInfo.usedBytes === 'number' ? extraInfo.usedBytes : 0;
+    const pcSyncedCount = typeof extraInfo.syncedFilesCount === 'number' ? extraInfo.syncedFilesCount : 0;
     const planObj = getPlanQuota(user?.plan);
     const nowIso = new Date().toISOString();
+
+    const replacedDrives = (mountedDrivesRef.current || []).filter(
+      d => d && (d.deviceId || effDeviceId) === effDeviceId && (d.id !== canonicalId || d.driveLetter !== fullLetter)
+    );
+    if (user?.id && replacedDrives.length > 0) {
+      for (const oldDrive of replacedDrives) {
+        syncDriveStateToSupabase(user.id, {
+          ...oldDrive,
+          status: 'unmounted',
+          bridgeOnline: false,
+          updatedAt: nowIso
+        });
+      }
+    }
 
     const driveRecord = {
       id: canonicalId,
@@ -211,10 +225,10 @@ export function StorageProvider({ children }) {
       platform: 'Windows',
       name: driveName,
       driveLetter: fullLetter,
-      syncedFilesCount: activeFiles.length,
-      syncedBytes: totalUsed,
-      usedBytes: totalUsed,
-      quotaBytes: planObj.quotaBytes,
+      syncedFilesCount: pcSyncedCount,
+      syncedBytes: pcUsedBytes,
+      usedBytes: pcUsedBytes,
+      quotaBytes: planObj.pcQuotaBytes,
       planName: planObj.displayName,
       mountedAt: new Date().toLocaleString(),
       status: 'mounted',
@@ -229,7 +243,7 @@ export function StorageProvider({ children }) {
         ...prev.filter(
           d =>
             d.id !== canonicalId &&
-            !(d.driveLetter === fullLetter && (d.deviceId || effDeviceId) === effDeviceId)
+            (d.deviceId || effDeviceId) !== effDeviceId
         )
       ];
       mountedDrivesRef.current = next;
@@ -572,8 +586,8 @@ export function StorageProvider({ children }) {
         getActivityLogsDB()
       ]);
 
-      const localFiles = allF.filter(f => f.userId === user.id);
-      const localFolders = allFold.filter(f => f.userId === user.id);
+      const localFiles = allF.filter(f => f.userId === user.id && !isPcDriveRecordId(f.id));
+      const localFolders = allFold.filter(f => f.userId === user.id && !isPcDriveRecordId(f.id));
       const localLogs = logs.filter(l => l.userId === user.id);
 
       setFiles(localFiles);
@@ -621,9 +635,12 @@ export function StorageProvider({ children }) {
           }
         }
 
-        const reconciledDrives = Array.from(remoteMap.values()).sort(
-          (a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0)
-        );
+        const byDevice = new Map();
+        for (const d of Array.from(remoteMap.values()).sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0))) {
+          const devKey = d.deviceId || d.id;
+          if (!byDevice.has(devKey)) byDevice.set(devKey, d);
+        }
+        const reconciledDrives = Array.from(byDevice.values());
         mountedDrivesRef.current = reconciledDrives;
         setMountedDrives(reconciledDrives);
         persistLocalDrivesCache(reconciledDrives, user.id);
@@ -883,6 +900,9 @@ export function StorageProvider({ children }) {
 
       if (payload.eventType === 'DELETE' && payload.old?.id) {
         const deletedId = payload.old.id;
+        if ((payload.table === 'vault_files' || payload.table === 'vault_folders') && isPcDriveRecordId(deletedId)) {
+          return;
+        }
         recentlyDeletedIdsRef.current.add(deletedId);
         if (payload.table === 'vault_files') {
           dbDeleteFile(deletedId);
@@ -904,6 +924,7 @@ export function StorageProvider({ children }) {
       }
 
       if (payload.table === 'vault_files' && payload.new) {
+        if (isPcDriveRecordId(payload.new.id)) return;
         const rf = mapSupabaseFileRow(payload.new);
         if (!rf || recentlyDeletedIdsRef.current.has(rf.id)) return;
         const existing = filesRef.current.find(f => f.id === rf.id);
@@ -946,11 +967,11 @@ export function StorageProvider({ children }) {
         filesRef.current = [merged, ...filesRef.current.filter(f => f.id !== merged.id)];
         setFiles(prev => [merged, ...prev.filter(f => f.id !== merged.id)]);
         dbSaveFile(remoteChanged ? { ...merged, invalidateBlob: true } : merged);
-        triggerBridgeSyncRef.current?.();
         return;
       }
 
       if (payload.table === 'vault_folders' && payload.new) {
+        if (isPcDriveRecordId(payload.new.id)) return;
         const rf = mapSupabaseFolderRow(payload.new);
         if (!rf || recentlyDeletedIdsRef.current.has(rf.id)) return;
         const existing = foldersRef.current.find(f => f.id === rf.id);
@@ -963,7 +984,6 @@ export function StorageProvider({ children }) {
         foldersRef.current = [merged, ...foldersRef.current.filter(f => f.id !== merged.id)];
         setFolders(prev => [merged, ...prev.filter(f => f.id !== merged.id)]);
         dbSaveFolder(merged);
-        triggerBridgeSyncRef.current?.();
         return;
       }
 
@@ -1038,10 +1058,8 @@ export function StorageProvider({ children }) {
     };
   }, [user?.id]);
 
-  // Live Bi-Directional Sync with Windows WebDAV Zero-Disk Cloud Drive Bridge (http://127.0.0.1:8080)
-  // Always PULLS Explorer mutations FIRST before pushing Web App state so paste/rename/delete NEVER collide!
-  const lastExplorerPullAtRef = React.useRef(0);
-
+  // Control-plane sync with local Windows Cloud Drive Bridge (http://127.0.0.1:8080)
+  // Web Vault files & PC Cloud Drive files remain completely isolated (50/50 quota split + 1 drive per PC).
   useEffect(() => {
     if (!user) return;
     const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent || '');
@@ -1066,15 +1084,13 @@ export function StorageProvider({ children }) {
       }
     };
 
-    const pushAndPullBridge = async (skipPushIfEvents = true) => {
+    const pushAndPullBridge = async () => {
       if (isSyncing || cancelled || stopped || document.visibilityState === 'hidden') return;
       isSyncing = true;
       try {
-        // 1. PULL FIRST: Drain Windows Explorer mutations (paste, create folder, rename, move, delete)
-        const statusRes = await fetch('http://127.0.0.1:8080/api/status');
+        const statusRes = await fetch('http://127.0.0.1:8080/api/status?peek=1');
         if (!statusRes.ok || cancelled) {
           handleBridgeUnavailable();
-          isSyncing = false;
           return;
         }
         bridgeProbeFailedCountRef.current = 0;
@@ -1100,185 +1116,45 @@ export function StorageProvider({ children }) {
           } catch { }
         }
 
-        // Adopt active drives discovered directly on this PC bridge (when not marked unmounted)
+        // Adopt only the single active drive discovered on this PC (enforce 1 drive per device)
         if (Array.isArray(statusData.mountedDrives) && statusData.mountedDrives.length > 0 && (!statusData.userId || statusData.userId === user.id)) {
-          let changedLocal = false;
-          const nextDrives = [...mountedDrivesRef.current];
-          for (const bd of statusData.mountedDrives) {
-            if (!bd || bd.status === 'unmounted' || !bd.driveLetter) continue;
-            if (pendingRemoteUnmountLettersRef.current.has(bd.driveLetter)) continue;
-            const letterClean = bd.driveLetter.replace(':', '').trim().toUpperCase();
-            const devId = statusData.deviceId || bd.deviceId || localDeviceInfoRef.current.deviceId;
+          const activeBd = statusData.mountedDrives.find(d => d && d.status !== 'unmounted' && d.driveLetter);
+          if (activeBd && !pendingRemoteUnmountLettersRef.current.has(activeBd.driveLetter)) {
+            const letterClean = activeBd.driveLetter.replace(':', '').trim().toUpperCase();
+            const devId = statusData.deviceId || activeBd.deviceId || localDeviceInfoRef.current.deviceId;
             const canonicalId = `pc_drive_${user.id}_${devId}_${letterClean}`;
             const normalized = {
-              ...bd,
+              ...activeBd,
               id: canonicalId,
               userId: user.id,
               deviceId: devId,
-              deviceName: statusData.deviceName || bd.deviceName || localDeviceInfoRef.current.deviceName,
+              deviceName: statusData.deviceName || activeBd.deviceName || localDeviceInfoRef.current.deviceName,
               status: 'mounted',
               bridgeOnline: true
             };
-            const existingIdx = nextDrives.findIndex(d => d.id === canonicalId || (d.driveLetter === bd.driveLetter && d.deviceId === devId));
-            if (existingIdx < 0) {
-              nextDrives.unshift(normalized);
-              changedLocal = true;
-              syncDriveStateToSupabase(user.id, normalized);
-            } else if (
-              nextDrives[existingIdx].statusSubtitle !== normalized.statusSubtitle ||
-              nextDrives[existingIdx].quotaBytes !== normalized.quotaBytes ||
-              !nextDrives[existingIdx].bridgeOnline
+            const prevDrives = mountedDrivesRef.current || [];
+            const prevSame = prevDrives.find(d => d.id === canonicalId);
+            const hasExtraSameDevice = prevDrives.some(d => d.id !== canonicalId && (d.deviceId || devId) === devId);
+            if (
+              !prevSame ||
+              hasExtraSameDevice ||
+              prevSame.statusSubtitle !== normalized.statusSubtitle ||
+              prevSame.quotaBytes !== normalized.quotaBytes ||
+              prevSame.usedBytes !== normalized.usedBytes ||
+              !prevSame.bridgeOnline
             ) {
-              nextDrives[existingIdx] = { ...nextDrives[existingIdx], ...normalized };
-              changedLocal = true;
+              const nextDrives = [
+                normalized,
+                ...prevDrives.filter(d => d.id !== canonicalId && (d.deviceId || devId) !== devId)
+              ];
+              mountedDrivesRef.current = nextDrives;
+              setMountedDrives(nextDrives);
+              persistLocalDrivesCacheRef.current(nextDrives, user.id);
+              if (!prevSame || hasExtraSameDevice) {
+                syncDriveStateToSupabase(user.id, normalized);
+              }
             }
           }
-          if (changedLocal) {
-            mountedDrivesRef.current = nextDrives;
-            setMountedDrives(nextDrives);
-            persistLocalDrivesCacheRef.current(nextDrives, user.id);
-          }
-        }
-
-        const events = Array.isArray(statusData.explorerEvents) ? statusData.explorerEvents : [];
-
-        if (events.length > 0) {
-          lastExplorerPullAtRef.current = Date.now();
-          lastPushedBridgeSigRef.current = '';
-          const nowIso = new Date().toISOString();
-
-          const foldMap = new Map(foldersRef.current.map(fd => [fd.id, fd]));
-          const fileMap = new Map(filesRef.current.map(f => [f.id, f]));
-          const dirtyFolderRecords = new Map();
-          const dirtyFileRecords = new Map();
-          const hardDeletedFolderIds = new Set();
-          const hardDeletedFileIds = new Set();
-
-          for (const evt of events) {
-            if (evt.type === 'UPSERT_FILE' && evt.file) {
-              const existingLocal = fileMap.get(evt.file.id);
-              const blob = existingLocal?.blob instanceof Blob && (!evt.file.size || existingLocal.blob.size === evt.file.size)
-                ? existingLocal.blob
-                : null;
-              const cat = getCategoryFromMime(evt.file.type || '', evt.file.name || '');
-              const newRec = {
-                ...(existingLocal || {}),
-                ...evt.file,
-                userId: user.id,
-                type: inferMimeType(evt.file.name, evt.file.type),
-                category: cat,
-                blob
-              };
-              delete newRec.base64Content;
-              fileMap.set(newRec.id, newRec);
-              dirtyFileRecords.set(newRec.id, newRec);
-            } else if ((evt.type === 'CREATE_FOLDER' || evt.type === 'UPDATE_FOLDER') && evt.folder) {
-              const existingFold = foldMap.get(evt.folder.id);
-              const newFold = {
-                ...(existingFold || {}),
-                ...evt.folder,
-                userId: user.id
-              };
-              foldMap.set(newFold.id, newFold);
-              dirtyFolderRecords.set(newFold.id, newFold);
-            } else if (evt.type === 'TRASH_FILE' && evt.id) {
-              const target = fileMap.get(evt.id);
-              if (target) {
-                const trashed = { ...target, inTrash: true, updatedAt: nowIso };
-                fileMap.set(trashed.id, trashed);
-                dirtyFileRecords.set(trashed.id, trashed);
-              }
-            } else if (evt.type === 'TRASH_FOLDER' && evt.id) {
-              const { folderIds, fileIds } = collectFolderSubtree(
-                [evt.id],
-                Array.from(foldMap.values()),
-                Array.from(fileMap.values())
-              );
-              for (const fid of folderIds) {
-                const fd = foldMap.get(fid);
-                if (fd) {
-                  const u = { ...fd, inTrash: true, updatedAt: nowIso };
-                  foldMap.set(fid, u);
-                  dirtyFolderRecords.set(fid, u);
-                }
-              }
-              for (const fid of fileIds) {
-                const f = fileMap.get(fid);
-                if (f) {
-                  const u = { ...f, inTrash: true, updatedAt: nowIso };
-                  fileMap.set(fid, u);
-                  dirtyFileRecords.set(fid, u);
-                }
-              }
-            } else if (evt.type === 'DELETE_FILE' && evt.id) {
-              recentlyDeletedIdsRef.current.add(evt.id);
-              fileMap.delete(evt.id);
-              dirtyFileRecords.delete(evt.id);
-              hardDeletedFileIds.add(evt.id);
-            } else if (evt.type === 'DELETE_FOLDER' && evt.id) {
-              recentlyDeletedIdsRef.current.add(evt.id);
-              foldMap.delete(evt.id);
-              dirtyFolderRecords.delete(evt.id);
-              hardDeletedFolderIds.add(evt.id);
-            }
-          }
-
-          const nextFolders = Array.from(foldMap.values());
-          const nextFiles = Array.from(fileMap.values());
-          foldersRef.current = nextFolders;
-          filesRef.current = nextFiles;
-          setFolders(nextFolders);
-          setFiles(nextFiles);
-
-          const foldersToSave = Array.from(dirtyFolderRecords.values());
-          const filesToSave = Array.from(dirtyFileRecords.values()).map(r =>
-            (r.size || 0) > IDB_BLOB_LIMIT ? { ...r, blob: null } : r
-          );
-
-          await Promise.all([
-            foldersToSave.length > 0 ? saveFoldersBulk(foldersToSave) : Promise.resolve(),
-            filesToSave.length > 0 ? saveFilesBulk(filesToSave) : Promise.resolve(),
-            ...Array.from(hardDeletedFileIds).map(id => dbDeleteFile(id)),
-            ...Array.from(hardDeletedFolderIds).map(id => dbDeleteFolder(id))
-          ]);
-
-          // Batch cloud mirror without blocking Web UI responsiveness
-          if (foldersToSave.length > 0) {
-            syncFoldersBulkToSupabase(foldersToSave).then(ok => {
-              if (!ok) return;
-              const syncedFolders = foldersToSave.map(fd => ({ ...fd, syncedToCloud: true }));
-              const syncedIds = new Set(syncedFolders.map(fd => fd.id));
-              foldersRef.current = foldersRef.current.map(fd => syncedIds.has(fd.id) ? { ...fd, syncedToCloud: true } : fd);
-              setFolders(prev => prev.map(fd => syncedIds.has(fd.id) ? { ...fd, syncedToCloud: true } : fd));
-              saveFoldersBulk(syncedFolders);
-            });
-          }
-          const syncableExplorerFiles = filesToSave.filter(
-            f => (f.size || 0) === 0 || Boolean(f.telegramFileId || f.storagePath || f.inTrash)
-          );
-          if (syncableExplorerFiles.length > 0) {
-            syncFilesBulkToSupabase(syncableExplorerFiles).then(ok => {
-              if (!ok) return;
-              const syncedFiles = syncableExplorerFiles.map(f => ({ ...f, syncedToCloud: true }));
-              const syncedIds = new Set(syncedFiles.map(f => f.id));
-              filesRef.current = filesRef.current.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f);
-              setFiles(prev => prev.map(f => syncedIds.has(f.id) ? { ...f, syncedToCloud: true } : f));
-              saveFilesBulk(syncedFiles);
-            });
-          }
-          for (const id of hardDeletedFileIds) deleteFileFromSupabase(id);
-          for (const id of hardDeletedFolderIds) deleteFolderFromSupabase(id);
-
-          if (skipPushIfEvents) {
-            isSyncing = false;
-            return;
-          }
-        }
-
-        // 2. PUSH: O(1) reference check first so idle ticks cost ~0ms even with 5,000+ files
-        if (Date.now() - lastExplorerPullAtRef.current < 3000) {
-          isSyncing = false;
-          return;
         }
 
         const unmountLetters = Array.from(pendingRemoteUnmountLettersRef.current);
@@ -1286,37 +1162,18 @@ export function StorageProvider({ children }) {
         if (
           unmountLetters.length === 0 &&
           lastPushedBridgeSigRef.current &&
-          refState.files === filesRef.current &&
-          refState.folders === foldersRef.current &&
           refState.userId === user.id &&
           refState.plan === user?.plan
         ) {
-          isSyncing = false;
           return;
         }
 
         const planObj = getPlanQuota(user?.plan);
-        const activeF = (filesRef.current || []).filter(f => !f.inTrash);
-        const activeFold = (foldersRef.current || []).filter(fd => !fd.inTrash);
-        const totalB = activeF.reduce((acc, f) => acc + (f.size || 0), 0);
-
-        let syncSig = `${user.id}|${planObj.quotaBytes}|${totalB}|${planObj.displayName}|${activeFold.length}:${activeF.length}|u:${unmountLetters.join(',')}`;
-        for (let i = 0; i < activeFold.length; i++) {
-          const fd = activeFold[i];
-          syncSig += `|d:${fd.id}:${fd.name}:${fd.parentId || ''}:${fd.updatedAt || ''}`;
-        }
-        for (let i = 0; i < activeF.length; i++) {
-          const f = activeF[i];
-          syncSig += `|f:${f.id}:${f.name}:${f.folderId || ''}:${f.updatedAt || ''}:${f.telegramFileId ? 1 : 0}`;
-        }
-
-        refState.files = filesRef.current;
-        refState.folders = foldersRef.current;
+        const syncSig = `${user.id}|${planObj.pcQuotaBytes}|${planObj.displayName}|u:${unmountLetters.join(',')}`;
         refState.userId = user.id;
         refState.plan = user?.plan;
 
         if (syncSig === lastPushedBridgeSigRef.current && unmountLetters.length === 0) {
-          isSyncing = false;
           return;
         }
 
@@ -1345,29 +1202,7 @@ export function StorageProvider({ children }) {
               userEmail: user.email || null,
               ...sessionTokens
             },
-            files: activeF.map(f => ({
-              id: f.id,
-              name: f.name,
-              size: f.size || 0,
-              type: f.type || 'application/octet-stream',
-              category: f.category || 'document',
-              folderId: f.folderId || null,
-              telegramFileId: f.telegramFileId || null,
-              parts: f.parts || null,
-              isChunked: Boolean(f.isChunked),
-              createdAt: f.createdAt,
-              updatedAt: f.updatedAt
-            })),
-            folders: activeFold.map(fd => ({
-              id: fd.id,
-              name: fd.name,
-              parentId: fd.parentId || null,
-              category: fd.category || 'all',
-              createdAt: fd.createdAt,
-              updatedAt: fd.updatedAt
-            })),
-            quotaBytes: planObj.quotaBytes,
-            usedBytes: totalB,
+            quotaBytes: planObj.pcQuotaBytes,
             planName: planObj.displayName
           })
         });
@@ -1390,14 +1225,12 @@ export function StorageProvider({ children }) {
         pushAndPullBridge();
       }
     };
-    triggerBridgeSyncRef.current = () => pushAndPullBridge(false);
     document.addEventListener('visibilitychange', handleBridgeWake);
-    interval = setInterval(pushAndPullBridge, 1500);
+    interval = setInterval(pushAndPullBridge, 4000);
     pushAndPullBridge();
     return () => {
       cancelled = true;
       stopped = true;
-      triggerBridgeSyncRef.current = null;
       document.removeEventListener('visibilitychange', handleBridgeWake);
       if (interval) clearInterval(interval);
     };
@@ -1580,7 +1413,6 @@ export function StorageProvider({ children }) {
       filesRef.current = filesRef.current.map(f => patchLookup.has(f.id) ? { ...f, ...patchLookup.get(f.id) } : f);
       await saveFilesBulk(idbRecords);
       setFiles(prev => prev.map(f => patchLookup.has(f.id) ? { ...f, ...patchLookup.get(f.id) } : f));
-      triggerBridgeSyncRef.current?.();
     };
 
     const queueFinalPatch = (r, cloudPatch) => {
@@ -1643,17 +1475,6 @@ export function StorageProvider({ children }) {
                     parts: tgResult.parts || null,
                     isChunked: tgResult.isChunked || false
                   });
-                  if (bridgeConnectedRef.current && r.blob && (r.size || 0) > 0 && (r.size || 0) <= 16 * 1024 * 1024) {
-                    fetch('http://127.0.0.1:8080/api/cache-file', {
-                      method: 'POST',
-                      headers: {
-                        'Content-Type': 'application/octet-stream',
-                        'X-File-Id': encodeURIComponent(r.id),
-                        'X-File-Name': encodeURIComponent(r.name)
-                      },
-                      body: r.blob
-                    }).catch(() => { });
-                  }
                 }
               } else if (r.blob) {
                 const storagePath = await uploadFileBlobToSupabase(user.id, r.id, r.name, r.blob);
@@ -3028,7 +2849,7 @@ export function StorageProvider({ children }) {
       categories[catKey].bytes += sz;
     });
 
-    const quotaBytes = currentPlanObj.quotaBytes;
+    const quotaBytes = currentPlanObj.webQuotaBytes;
     const usagePercent = Math.min(100, Math.max(0.01, (totalBytes / quotaBytes) * 100)).toFixed(2);
 
     return {
@@ -3038,7 +2859,10 @@ export function StorageProvider({ children }) {
       plan: currentPlanObj,
       tier: currentPlanObj.displayName,
       quotaBytes,
-      quotaGB: currentPlanObj.quotaGB,
+      webQuotaBytes: currentPlanObj.webQuotaBytes,
+      pcQuotaBytes: currentPlanObj.pcQuotaBytes,
+      totalPlanQuotaBytes: currentPlanObj.quotaBytes,
+      quotaGB: currentPlanObj.webQuotaGB,
       usagePercent,
       diskUsage: totalBytes,
       diskQuota: quotaBytes,

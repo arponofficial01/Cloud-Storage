@@ -49,7 +49,7 @@ export function Sidebar({ isOpen, isCollapsed, onToggleCollapse, onCloseMobile }
   const { user } = useAuth();
   const planInfo = getPlanQuota(user?.plan);
   const usedBytes = storageStats?.totalBytes || 0;
-  const quotaBytes = planInfo.quotaBytes;
+  const quotaBytes = planInfo.webQuotaBytes;
   const usagePercentage = Math.min(100, Math.max(0.01, (usedBytes / quotaBytes) * 100)).toFixed(1);
 
   const sidebarWidth = isCollapsed ? '64px' : '240px';
@@ -356,7 +356,7 @@ export function Sidebar({ isOpen, isCollapsed, onToggleCollapse, onCloseMobile }
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-              <span>{formatBytes(usedBytes)} of {formatBytes(quotaBytes)}</span>
+              <span>{formatBytes(usedBytes)} of {formatBytes(quotaBytes)} Web</span>
               <span style={{ color: 'var(--accent-emerald)', fontWeight: 600 }}>Cloud Active</span>
             </div>
 

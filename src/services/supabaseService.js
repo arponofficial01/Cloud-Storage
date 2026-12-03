@@ -211,7 +211,9 @@ export async function deleteFolderFromSupabase(id) {
   }
 }
 
-// ── O(1) Row Mappers (Shared across Paginated Fetches & Realtime Patches) ────
+// ── O(1) Row Mappers & PC Drive Namespace Isolation ──────────────────────────
+export const isPcDriveRecordId = (id) => typeof id === 'string' && id.startsWith('pcdrv_');
+
 export function mapSupabaseFileRow(item) {
   if (!item) return null;
   const rawPath = item.storage_path || null;
@@ -310,6 +312,7 @@ export async function fetchFilesFromSupabaseWithStatus(userId) {
           .from('vault_files')
           .select('*')
           .eq('user_id', userId)
+          .not('id', 'like', 'pcdrv_%')
           .order('id', { ascending: true })
           .range(offset, offset + PAGE_SIZE - 1),
         15000
@@ -323,7 +326,10 @@ export async function fetchFilesFromSupabaseWithStatus(userId) {
       if (data.length < PAGE_SIZE) break;
     }
 
-    return { ok: true, items: allRows.map(mapSupabaseFileRow) };
+    return {
+      ok: true,
+      items: allRows.filter(row => row && !isPcDriveRecordId(row.id)).map(mapSupabaseFileRow)
+    };
   } catch {
     return { ok: false, items: [] };
   }
@@ -347,6 +353,7 @@ export async function fetchFoldersFromSupabaseWithStatus(userId) {
           .from('vault_folders')
           .select('*')
           .eq('user_id', userId)
+          .not('id', 'like', 'pcdrv_%')
           .order('id', { ascending: true })
           .range(offset, offset + PAGE_SIZE - 1),
         15000
@@ -360,7 +367,10 @@ export async function fetchFoldersFromSupabaseWithStatus(userId) {
       if (data.length < PAGE_SIZE) break;
     }
 
-    return { ok: true, items: allRows.map(mapSupabaseFolderRow) };
+    return {
+      ok: true,
+      items: allRows.filter(row => row && !isPcDriveRecordId(row.id)).map(mapSupabaseFolderRow)
+    };
   } catch {
     return { ok: false, items: [] };
   }

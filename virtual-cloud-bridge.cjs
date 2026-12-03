@@ -1,4 +1,4 @@
-// StorageBank Native Windows Cloud Drive Engine (v7.4 — Native WinFsp Virtual NTFS Engine + Rclone VFS)
+// StorageBank Native Windows Cloud Drive Engine (v7.5 — Isolated Per-PC NTFS Cloud Drive, 50/50 Split Quota)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true kernel NTFS drive (Z:) under "This PC > Devices and drives" via WinFsp + Rclone VFS
 // - Auto-prunes removed/inactive ghost Explorer drives locally & across devices via Supabase
@@ -70,6 +70,11 @@ function getOrCreateDeviceId() {
 
 const DEVICE_ID = getOrCreateDeviceId();
 const DEVICE_NAME = os.hostname() || 'Windows PC';
+const PC_DRIVE_ID_PREFIX = `pcdrv_${DEVICE_ID}_`;
+
+function isThisPcDriveId(id) {
+  return typeof id === 'string' && id.startsWith(PC_DRIVE_ID_PREFIX);
+}
 
 let bridgeConfig = {
   apiOrigin: '',
@@ -116,7 +121,7 @@ function saveBridgeConfig(patch = {}) {
 
 loadBridgeConfig();
 
-const MIN_DEFAULT_QUOTA_BYTES = 10 * 1024 * 1024 * 1024 * 1024; // 10 TB default for all users
+const MIN_DEFAULT_QUOTA_BYTES = 5 * 1024 * 1024 * 1024 * 1024; // 5 TB PC Drive half of Free Tier (10 TB total)
 
 function normalizeBridgePlanName(planName = '') {
   if (!planName) return 'Free Tier (10 TB)';
@@ -357,14 +362,20 @@ function loadPersistedState() {
       if (s.driveName) vaultState.driveName = s.driveName;
       if (s.driveLetter) vaultState.driveLetter = s.driveLetter;
       if (s.planName) vaultState.planName = normalizeBridgePlanName(s.planName);
-      if (s.quotaBytes) vaultState.quotaBytes = Math.max(Number(s.quotaBytes) || 0, getPlanQuotaBytes(vaultState.planName));
-      if (s.usedBytes !== undefined) vaultState.usedBytes = Number(s.usedBytes);
-      if (Array.isArray(s.folders)) vaultState.folders = s.folders;
-      if (Array.isArray(s.files)) vaultState.files = s.files;
-      if (Array.isArray(s.mountedDrives)) vaultState.mountedDrives = s.mountedDrives;
-      if (Array.isArray(parsed.pendingExplorerEvents) && parsed.pendingExplorerEvents.length > 0) {
-        pendingExplorerEvents.push(...parsed.pendingExplorerEvents);
+      vaultState.quotaBytes = getPlanQuotaBytes(vaultState.planName);
+      if (Array.isArray(s.folders)) {
+        vaultState.folders = s.folders.filter(fd => fd && isThisPcDriveId(fd.id));
       }
+      if (Array.isArray(s.files)) {
+        vaultState.files = s.files.filter(f => f && isThisPcDriveId(f.id));
+      }
+      vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
+      if (Array.isArray(s.mountedDrives)) {
+        vaultState.mountedDrives = s.mountedDrives
+          .filter(d => d && d.status !== 'unmounted' && d.driveLetter)
+          .slice(0, 1);
+      }
+      pendingExplorerEvents.length = 0;
     }
   } catch (err) {
     console.warn('[Cloud Drive] Could not load vault-cache.json:', err.message);
@@ -379,7 +390,7 @@ function writePersistedStateSync() {
     const snapshot = JSON.stringify({
       savedAt: new Date().toISOString(),
       vaultState,
-      pendingExplorerEvents
+      pendingExplorerEvents: []
     });
     const tmpFile = `${VAULT_CACHE_FILE}.tmp`;
     fs.writeFileSync(tmpFile, snapshot, 'utf8');
@@ -403,7 +414,7 @@ async function writePersistedStateAsync() {
     const snapshot = JSON.stringify({
       savedAt: new Date().toISOString(),
       vaultState,
-      pendingExplorerEvents
+      pendingExplorerEvents: []
     });
     const tmpFile = `${VAULT_CACHE_FILE}.tmp`;
     await fs.promises.writeFile(tmpFile, snapshot, 'utf8');
@@ -691,12 +702,12 @@ function getClsidForLetter(letter) {
 function getPlanQuotaBytes(planName = '') {
   const lower = String(planName || '').toLowerCase();
   if (lower.includes('ultra') || lower.includes('50 tb') || lower.includes('enterprise')) {
-    return 50 * 1024 * 1024 * 1024 * 1024;
+    return 25 * 1024 * 1024 * 1024 * 1024; // 25 TB PC Drive half of Ultra (50 TB total)
   }
   if (lower.includes('pro') || lower.includes('20 tb') || lower.includes('2 tb') || lower.includes('lifetime')) {
-    return 20 * 1024 * 1024 * 1024 * 1024;
+    return 10 * 1024 * 1024 * 1024 * 1024; // 10 TB PC Drive half of Pro (20 TB total)
   }
-  return MIN_DEFAULT_QUOTA_BYTES; // Free Tier (10 TB) for all users
+  return MIN_DEFAULT_QUOTA_BYTES; // 5 TB PC Drive half of Free Tier (10 TB total)
 }
 
 function getEffectiveAppOrigin() {
@@ -2105,7 +2116,7 @@ function stopWinFspMount(letterClean, callback, { wipeCache = false } = {}) {
   );
 }
 
-function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, planName, openExplorer = true, config = null }, callback) {
+function executeWindowsMount({ driveLetter, driveName, planName, openExplorer = true, config = null }, callback) {
   if (config && typeof config === 'object') {
     saveBridgeConfig(config);
     if (config.userId) switchUserVaultIfNeeded(config.userId);
@@ -2116,10 +2127,41 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
   const safeName = (driveName || 'StorageBank Cloud').replace(/["'`]/g, '').trim();
 
   if (planName) vaultState.planName = normalizeBridgePlanName(planName);
-  if (quotaBytes) vaultState.quotaBytes = Math.max(Number(quotaBytes) || 0, getPlanQuotaBytes(vaultState.planName));
-  if (usedBytes !== undefined) vaultState.usedBytes = Number(usedBytes);
+  vaultState.quotaBytes = getPlanQuotaBytes(vaultState.planName);
+  vaultState.usedBytes = (vaultState.files || []).filter(f => !f.inTrash).reduce((acc, f) => acc + (f.size || 0), 0);
   vaultState.driveName = safeName;
   vaultState.driveLetter = fullLetter;
+
+  // Enforce strict 1 drive per PC: unmount & unpublish any other active drive letters on this device
+  const replacedDrives = (vaultState.mountedDrives || []).filter(
+    d => d && d.driveLetter && d.driveLetter.replace(':', '').trim().toUpperCase() !== cleanLetter && d.status !== 'unmounted'
+  );
+  const otherLettersToStop = new Set(
+    replacedDrives.map(d => d.driveLetter.replace(':', '').trim().toUpperCase())
+  );
+  for (const activeLtr of activeWinFspMounts.keys()) {
+    if (activeLtr !== cleanLetter) otherLettersToStop.add(activeLtr);
+  }
+  for (const oldDrive of replacedDrives) {
+    publishDriveStateToSupabase({
+      ...oldDrive,
+      status: 'unmounted',
+      bridgeOnline: false,
+      updatedAt: new Date().toISOString()
+    });
+  }
+  for (const otherClean of otherLettersToStop) {
+    const otherClsid = getClsidForLetter(otherClean);
+    const otherFull = `${otherClean}:`;
+    stopWinFspMount(otherClean);
+    runBridgePsScript([
+      `$ErrorActionPreference = 'SilentlyContinue'`,
+      `cmd /c "net use ${otherFull} /delete /y >nul 2>&1"`,
+      `cmd /c "subst ${otherFull} /d >nul 2>&1"`,
+      `Remove-Item -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace\\${otherClsid}" -Recurse -Force -ErrorAction SilentlyContinue`,
+      `Remove-Item -Path "HKCU:\\Software\\Classes\\CLSID\\${otherClsid}" -Recurse -Force -ErrorAction SilentlyContinue`
+    ].join('\r\n'));
+  }
 
   const icoPath = ensurePersistentLogoIco();
   const clsid = getClsidForLetter(cleanLetter);
@@ -2133,10 +2175,6 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
   if (winfspDll && rcloneExe) {
     const rcPort = getRcPortForLetter(cleanLetter);
     const vfsCacheDir = path.join(LOCAL_APPDATA_DIR, 'StorageBank', `VfsCache-${cleanLetter}`);
-    const allowedLetters = Array.from(new Set([
-      cleanLetter,
-      ...vaultState.mountedDrives.map(d => (d.driveLetter || '').replace(':', '').trim().toUpperCase()).filter(Boolean)
-    ]));
 
     stopWinFspMount(cleanLetter, () => {
       // Clear any legacy WebDAV mapping or ghost CLSIDs so only the real WinFsp NTFS disk displays in This PC
@@ -2197,7 +2235,7 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
         });
 
         const logPath = path.join(STORAGEBANK_DATA_DIR, `rclone-${cleanLetter}.log`);
-        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v7.4)\n`, 'utf8'); } catch { }
+        try { fs.writeFileSync(logPath, `[${new Date().toISOString()}] rclone vfs mount starting on ${fullLetter} (v7.5)\n`, 'utf8'); } catch { }
         let errText = '';
         let logFlushPending = false;
         proc.stderr.on('data', (d) => {
@@ -2223,7 +2261,7 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
           rcPort,
           vfsCacheDir,
           label: volLabel,
-          allowedLetters
+          allowedLetters: [cleanLetter]
         });
 
         // Wait up to 6s for native WinFsp NTFS volume to register with Windows kernel
@@ -2258,10 +2296,7 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
               lastHeartbeat: nowIso,
               updatedAt: nowIso
             };
-            vaultState.mountedDrives = [
-              driveRecord,
-              ...vaultState.mountedDrives.filter(d => d.driveLetter !== fullLetter)
-            ];
+            vaultState.mountedDrives = [driveRecord];
             schedulePersistState();
             publishDriveStateToSupabase(driveRecord);
             runSbNotifyArgs([`--drive:${fullLetter}`, `${fullLetter}\\`]);
@@ -2289,10 +2324,7 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
     ? `wscript.exe "${openVaultVbs}"`
     : `explorer.exe "${uncTarget}"`;
 
-  const allowedLetters = Array.from(new Set([
-    cleanLetter,
-    ...vaultState.mountedDrives.map(d => (d.driveLetter || '').replace(':', '').trim().toUpperCase()).filter(Boolean)
-  ]));
+  const allowedLetters = [cleanLetter];
 
   const psScript = [
     `$ErrorActionPreference = 'SilentlyContinue'`,
@@ -2359,10 +2391,7 @@ function executeWindowsMount({ driveLetter, driveName, quotaBytes, usedBytes, pl
       lastHeartbeat: nowIso,
       updatedAt: nowIso
     };
-    vaultState.mountedDrives = [
-      driveRecord,
-      ...vaultState.mountedDrives.filter(d => d.driveLetter !== fullLetter)
-    ];
+    vaultState.mountedDrives = [driveRecord];
     schedulePersistState();
     publishDriveStateToSupabase(driveRecord);
     if (openExplorer && !is4gbEnabled) {
@@ -2638,7 +2667,7 @@ const server = http.createServer(async (req, res) => {
     cleanUrl = rawUrl.split('?')[0];
   }
 
-  res.setHeader('Server', 'StorageBank-CloudDrive/7.4');
+  res.setHeader('Server', 'StorageBank-CloudDrive/7.5');
   try {
     res.setHeader('DAV', '1, 2');
     res.setHeader('MS-Author-Via', 'DAV');
@@ -2666,10 +2695,6 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
       if (method === 'GET' && cleanUrl === '/api/status') {
-        const params = new URLSearchParams(rawUrl.split('?')[1] || '');
-        const isPeek = params.get('peek') === '1' || params.get('peek') === 'true';
-        const events = isPeek ? [] : pendingExplorerEvents.splice(0, pendingExplorerEvents.length);
-        if (events.length > 0) schedulePersistState();
         const freeBytes = Math.max(0, vaultState.quotaBytes - vaultState.usedBytes);
         const liveSubtitle = `${formatBytesClean(freeBytes)} free of ${formatBytesClean(vaultState.quotaBytes)}`;
         const liveDrives = (vaultState.mountedDrives || []).map(d => ({
@@ -2707,7 +2732,7 @@ const server = http.createServer(async (req, res) => {
           fileCount: vaultState.files.length,
           folderCount: vaultState.folders.length,
           mountedDrives: liveDrives,
-          explorerEvents: events
+          explorerEvents: []
         }));
       }
 
@@ -2753,76 +2778,18 @@ const server = http.createServer(async (req, res) => {
               }
             }
 
-            // Do NOT overwrite vaultState while Windows Explorer has pending undrained mutations (< 5s ago)
-            const hasPending = pendingExplorerEvents.length > 0 || (Date.now() - lastExplorerMutationAt < 5000);
-
-            const inFiles = Array.isArray(payload.files) ? payload.files : [];
-            const inFolders = Array.isArray(payload.folders) ? payload.folders : [];
-            const incomingQuota = payload.quotaBytes || vaultState.quotaBytes || getPlanQuotaBytes(payload.planName);
-            let incomingSig = `${payload.userId || ''}|${incomingQuota}|${payload.usedBytes ?? vaultState.usedBytes}|${payload.planName || vaultState.planName}|${inFolders.length}:${inFiles.length}`;
-            for (let i = 0; i < inFolders.length; i++) {
-              const fd = inFolders[i];
-              incomingSig += `|d:${fd.id}:${fd.name}:${fd.parentId || ''}:${fd.updatedAt || ''}`;
-            }
-            for (let i = 0; i < inFiles.length; i++) {
-              const f = inFiles[i];
-              incomingSig += `|f:${f.id}:${f.name}:${f.folderId || ''}:${f.updatedAt || ''}:${f.telegramFileId ? 1 : 0}`;
-            }
-
-            if (!hasPending && incomingSig === lastSyncPayloadSig) {
-              res.writeHead(200);
-              return res.end(JSON.stringify({
-                ok: true,
-                unchanged: true,
-                skippedOverwrite: false,
-                deviceId: DEVICE_ID,
-                deviceName: DEVICE_NAME,
-                syncedFiles: vaultState.files.length,
-                syncedFolders: vaultState.folders.length,
-                quotaBytes: vaultState.quotaBytes,
-                usedBytes: vaultState.usedBytes
-              }));
-            }
-
-            if (!hasPending) {
-              const prevFileIds = new Set(vaultState.files.map(f => `${f.id}:${f.folderId || ''}:${f.name}:${f.updatedAt || ''}`));
-              const prevFolderIds = new Set(vaultState.folders.map(fd => `${fd.id}:${fd.parentId || ''}:${fd.name}:${fd.updatedAt || ''}`));
-              const merged = mergeIncomingWithExplorerGrace(inFiles, inFolders);
-              if (Array.isArray(payload.files)) vaultState.files = merged.files;
-              if (Array.isArray(payload.folders)) vaultState.folders = merged.folders;
-              if (merged.files.length !== inFiles.length || payload.usedBytes === undefined) {
-                vaultState.usedBytes = vaultState.files.reduce((acc, f) => acc + (f.size || 0), 0);
-              } else {
-                vaultState.usedBytes = Number(payload.usedBytes);
-              }
-              lastSyncPayloadSig = incomingSig;
-              markVaultIndexDirty();
-
-              const dirtyFolders = [];
-              for (const f of vaultState.files) {
-                const key = `${f.id}:${f.folderId || ''}:${f.name}:${f.updatedAt || ''}`;
-                if (!prevFileIds.has(key)) dirtyFolders.push(f.folderId || '__ROOT__');
-              }
-              for (const fd of vaultState.folders) {
-                const key = `${fd.id}:${fd.parentId || ''}:${fd.name}:${fd.updatedAt || ''}`;
-                if (!prevFolderIds.has(key)) dirtyFolders.push(fd.parentId || '__ROOT__');
-              }
-              if (dirtyFolders.length > 0 || prevFileIds.size !== vaultState.files.length || prevFolderIds.size !== vaultState.folders.length) {
-                scheduleExplorerDirRefresh(dirtyFolders);
-                notifyWinFspVfsForget(dirtyFolders);
-              }
-            }
             if (payload.planName) vaultState.planName = normalizeBridgePlanName(payload.planName);
-            if (payload.quotaBytes) vaultState.quotaBytes = Math.max(Number(payload.quotaBytes) || 0, getPlanQuotaBytes(vaultState.planName));
+            vaultState.quotaBytes = getPlanQuotaBytes(vaultState.planName);
+            vaultState.usedBytes = (vaultState.files || []).filter(f => !f.inTrash).reduce((acc, f) => acc + (f.size || 0), 0);
 
             updateMountedDrivesStorageSubtitle();
-            if (!hasPending) schedulePersistState();
+            schedulePersistState();
 
             res.writeHead(200);
             res.end(JSON.stringify({
               ok: true,
               unchanged: false,
-              skippedOverwrite: hasPending,
+              skippedOverwrite: false,
               deviceId: DEVICE_ID,
               deviceName: DEVICE_NAME,
               syncedFiles: vaultState.files.length,
@@ -3673,7 +3640,7 @@ const server = http.createServer(async (req, res) => {
       const isUpdate = existingIdx >= 0;
       const fileId = isUpdate
         ? vaultState.files[existingIdx].id
-        : `file-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        : `${PC_DRIVE_ID_PREFIX}file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
       let mode = 'ram'; // 'ram' | 'spool' | 'direct'
       let chunks = [];
@@ -4113,7 +4080,7 @@ const server = http.createServer(async (req, res) => {
         lastExplorerMutationAt = Date.now();
         const now = new Date().toISOString();
         const folderRecord = {
-          id: `fold-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: `${PC_DRIVE_ID_PREFIX}fold-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           name: folderName,
           parentId: resolved.parentId || null,
           category: 'all',
@@ -4198,7 +4165,7 @@ const server = http.createServer(async (req, res) => {
           mirrorFileUpsertToSupabase(updatedFile);
         } else {
           // COPY file
-          const copyId = `file-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const copyId = `${PC_DRIVE_ID_PREFIX}file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           const cached = memoryBlobCache.get(resolved.file.id.toLowerCase());
           if (cached) {
             cacheBufferInRam(copyId.toLowerCase(), cached);
@@ -4283,7 +4250,7 @@ const server = http.createServer(async (req, res) => {
           const newFoldersToAdd = [];
           const newFilesToAdd = [];
 
-          const rootCopyId = `fold-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const rootCopyId = `${PC_DRIVE_ID_PREFIX}fold-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           const copyRootFolder = {
             ...resolved.folder,
             id: rootCopyId,
@@ -4300,7 +4267,7 @@ const server = http.createServer(async (req, res) => {
 
             const childFiles = snapshotFiles.filter(f => !f.inTrash && String(f.folderId || '') === srcId);
             for (const cf of childFiles) {
-              const copyFileId = `file-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+              const copyFileId = `${PC_DRIVE_ID_PREFIX}file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
               const cached = memoryBlobCache.get(cf.id.toLowerCase());
               if (cached) cacheBufferInRam(copyFileId.toLowerCase(), cached);
               const copiedChildFile = {
@@ -4315,7 +4282,7 @@ const server = http.createServer(async (req, res) => {
 
             const childFolders = snapshotFolders.filter(fd => !fd.inTrash && String(fd.parentId || '') === srcId);
             for (const cfd of childFolders) {
-              const copySubId = `fold-pc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+              const copySubId = `${PC_DRIVE_ID_PREFIX}fold-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
               const copiedSub = {
                 ...cfd,
                 id: copySubId,
@@ -4544,13 +4511,18 @@ async function runHeadlessSupabaseReconcile() {
       }
     }
 
-    // 2. Keep local vault & cloud quota live straight from Supabase regardless of browser poll state
-    const hasPending = pendingExplorerEvents.length > 0 || (Date.now() - lastExplorerMutationAt < 5000);
+    // 2. Keep THIS PC's isolated cloud drive state live straight from Supabase (strictly pcdrv_<deviceId>_* rows)
+    const hasPending =
+      pendingMirrorFiles.size > 0 ||
+      pendingMirrorFolders.size > 0 ||
+      activeTelegramUploads > 0 ||
+      (Date.now() - lastExplorerMutationAt < 5000);
     if (!hasPending) {
+      const pcIdFilter = encodeURIComponent(`${PC_DRIVE_ID_PREFIX}*`);
       const [profRes, filesRes, foldersRes] = await Promise.all([
         supabaseRest('GET', `profiles?id=eq.${encodeURIComponent(bridgeConfig.userId)}&select=plan&limit=1`),
-        supabaseRestPaginated(`vault_files?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&select=*&order=id.asc`),
-        supabaseRestPaginated(`vault_folders?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&select=*&order=id.asc`)
+        supabaseRestPaginated(`vault_files?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&id=like.${pcIdFilter}&select=*&order=id.asc`),
+        supabaseRestPaginated(`vault_folders?user_id=eq.${encodeURIComponent(bridgeConfig.userId)}&in_trash=eq.false&id=like.${pcIdFilter}&select=*&order=id.asc`)
       ]);
 
       if (profRes.ok && Array.isArray(profRes.data) && profRes.data[0]?.plan) {
@@ -4558,13 +4530,15 @@ async function runHeadlessSupabaseReconcile() {
         vaultState.quotaBytes = getPlanQuotaBytes(vaultState.planName);
       }
       if (filesRes.ok && Array.isArray(filesRes.data) && foldersRes.ok && Array.isArray(foldersRes.data)) {
-        let remoteSig = `${vaultState.planName}:${filesRes.data.length}:${foldersRes.data.length}`;
-        for (let i = 0; i < filesRes.data.length; i++) {
-          const rf = filesRes.data[i];
+        const pcFilesOnly = filesRes.data.filter(item => item && isThisPcDriveId(item.id));
+        const pcFoldersOnly = foldersRes.data.filter(item => item && isThisPcDriveId(item.id));
+        let remoteSig = `${vaultState.planName}:${pcFilesOnly.length}:${pcFoldersOnly.length}`;
+        for (let i = 0; i < pcFilesOnly.length; i++) {
+          const rf = pcFilesOnly[i];
           remoteSig += `|f:${rf.id}:${rf.updated_at || ''}:${rf.size || 0}:${rf.storage_path ? 1 : 0}`;
         }
-        for (let i = 0; i < foldersRes.data.length; i++) {
-          const rd = foldersRes.data[i];
+        for (let i = 0; i < pcFoldersOnly.length; i++) {
+          const rd = pcFoldersOnly[i];
           remoteSig += `|d:${rd.id}:${rd.updated_at || ''}:${rd.name || ''}`;
         }
         if (remoteSig === lastHeadlessRemoteSig && lastHeadlessRemoteSig) {
@@ -4572,7 +4546,7 @@ async function runHeadlessSupabaseReconcile() {
         }
         lastHeadlessRemoteSig = remoteSig;
 
-        const mappedFiles = filesRes.data.map(item => {
+        const mappedFiles = pcFilesOnly.map(item => {
           const sp = parseSupabaseStoragePath(item.storage_path);
           return {
             id: item.id,
@@ -4594,7 +4568,7 @@ async function runHeadlessSupabaseReconcile() {
             updatedAt: item.updated_at
           };
         });
-        const mappedFolders = foldersRes.data.map(item => {
+        const mappedFolders = pcFoldersOnly.map(item => {
           const rawColor = item.color || '#6366f1';
           const [cleanColor, decodedCat] = rawColor.includes('|') ? rawColor.split('|') : [rawColor, 'all'];
           return {
@@ -4650,26 +4624,23 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v7.4] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v7.4] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Native Virtual NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v7.4] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
-  console.log(`[StorageBank Cloud Drive v7.4] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v7.4] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v7.5] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v7.5] Engine: ${(findWinFspDll() && findRcloneExe()) ? 'WinFsp Native Virtual NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v7.5] Device: ${DEVICE_NAME} (${DEVICE_ID})`);
+  console.log(`[StorageBank Cloud Drive v7.5] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v7.5] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();
-  const activeDrives = (vaultState.mountedDrives || []).filter(d => d && d.status !== 'unmounted' && d.driveLetter);
+  const activeDrives = (vaultState.mountedDrives || []).filter(d => d && d.status !== 'unmounted' && d.driveLetter).slice(0, 1);
   if (activeDrives.length > 0) {
-    for (const d of activeDrives) {
-      executeWindowsMount({
-        driveLetter: d.driveLetter,
-        driveName: d.name || vaultState.driveName || 'StorageBank Cloud',
-        quotaBytes: vaultState.quotaBytes,
-        usedBytes: vaultState.usedBytes,
-        planName: vaultState.planName,
-        openExplorer: false
-      });
-    }
+    const d = activeDrives[0];
+    executeWindowsMount({
+      driveLetter: d.driveLetter,
+      driveName: d.name || vaultState.driveName || 'StorageBank Cloud',
+      planName: vaultState.planName,
+      openExplorer: false
+    });
   } else {
     // Clean any leftover/inactive ghost CLSIDs in Explorer while respecting empty unmounted state
     pruneStaleExplorerDrives([], () => { });
