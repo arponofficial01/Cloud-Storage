@@ -1,5 +1,5 @@
-# StorageBank - Native Windows WinFsp Virtual NTFS Cloud Drive Mounter (v7.0)
-# Mounts directly under "This PC > Devices and drives" as a real kernel NTFS disk (Z:)
+# StorageBank - Native Windows WinFsp Global NTFS Cloud Drive Mounter (v8.0)
+# Mounts directly under "This PC > Devices and drives" as a real kernel NTFS disk (Z:) with full installer support
 
 $ErrorActionPreference = "SilentlyContinue"
 $ProgressPreference = "SilentlyContinue"
@@ -176,7 +176,7 @@ if (-not (Find-RcloneExe)) {
     }
 }
 
-# 3. Ensure StorageBank Cloud Drive v7.0 daemon is running
+# 3. Ensure StorageBank Cloud Drive v8.0 daemon is running
 $bridgeActive = Test-NetConnection -ComputerName 127.0.0.1 -Port 8080 -InformationLevel Quiet -WarningAction SilentlyContinue
 if (-not $bridgeActive) {
     $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -213,5 +213,5 @@ elseif ([System.IO.Directory]::Exists($UncTarget)) {
     Write-Host "Mounted via WebDAV fallback. Approve WinFsp install for native NTFS speed." -ForegroundColor Yellow
 }
 else {
-    Write-Host "Drive registered. Ensure StorageBank Bridge v7.0 & WinFsp are active." -ForegroundColor Yellow
+    Write-Host "Drive registered. Ensure StorageBank Bridge v8.0 & WinFsp are active." -ForegroundColor Yellow
 }
