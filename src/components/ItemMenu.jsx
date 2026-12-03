@@ -117,7 +117,7 @@ export function ItemMenu({
       : Math.max(8, Math.min(window.innerHeight - menuHeight - 8, rect.bottom + 4));
 
     setCoords({ top, left });
-  }, [item?.id, isFolder, flipUp]);
+  }, [item, isFolder, flipUp]);
 
   useEffect(() => {
     const handleGlobalClick = (e) => {
