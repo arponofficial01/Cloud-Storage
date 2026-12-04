@@ -1,4 +1,4 @@
-// StorageBank Native Windows Cloud Drive Engine (v8.3 - Auto-Clean + Cap + Global NTFS + Clipboard)
+// StorageBank Native Windows Cloud Drive Engine (v8.4 - Zero-Disk Direct Streaming + Auto-Clean + Cap + Global NTFS)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true global kernel NTFS drive (Z:) visible to Explorer, UAC installers (BlueStacks/MSI), and SYSTEM services
 // - Automatic zero-data-loss local cache cleaner + strict MB cap linked live with Web Vault for all users
@@ -540,7 +540,7 @@ async function queryLiveCacheStats() {
     readCacheBytes,
     spoolBytes: spoolStats.bytes,
     clipboardBytes: clipStats.bytes,
-    activeUploadsCount: activeTelegramUploads + telegramUploadQueue.length + activeSpoolFiles.size + pendingBackgroundUploadIds.size + vfsUploadsQueued,
+    activeUploadsCount: activeTelegramUploads + telegramUploadQueue.length + activeSpoolFiles.size + pendingBackgroundUploadIds.size + vfsUploadsQueued + activeWebDavWrites,
     cDriveFreeBytes,
     maxPcCacheBytes: cp.maxPcCacheMb * 1024 * 1024,
     lastCleanedAt: lastAutoCleanAt,
@@ -2739,7 +2739,7 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
             fullLetter,
             '--config', 'NUL',
             '--webdav-url', `http://127.0.0.1:${PORT}/vault`,
-            '--webdav-vendor', 'other',
+            '--webdav-vendor', 'rclone',
             '--volname', volLabel,
             '--fuse-flag', '--ExactFileSystemName=NTFS',
             '-o', 'FileSecurity=D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)',
@@ -2748,7 +2748,7 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
             '--file-perms', '0777',
             '--dir-perms', '0777',
             '--vfs-links',
-            '--vfs-cache-mode', 'full',
+            '--vfs-cache-mode', 'minimal',
             '--vfs-cache-max-size', `${effCp.maxPcCacheMb}M`,
             '--vfs-cache-min-free-space', `${effCp.minFreeGb}G`,
             '--vfs-cache-max-age', `${effCp.vfsMaxAgeMin}m`,
@@ -2764,10 +2764,10 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
             '--attr-timeout', '30s',
             '--low-level-retries', '3',
             '--retries', '3',
-            '--transfers', '6',
+            '--transfers', '4',
             '--checkers', '12',
             '--contimeout', '15s',
-            '--timeout', '5m',
+            '--timeout', '30m',
             '--no-modtime',
             '--rc',
             '--rc-addr', `127.0.0.1:${rcPort}`,
@@ -2843,6 +2843,7 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
         const rcAlive = letterAlive ? await postRcloneRc(rcPort, '/rc/noop', 1200) : false;
         const capMatches = Boolean(
           curSpec &&
+          curSpec.cacheMode === 'minimal' &&
           curSpec.vfsMaxSize === `${sysCp.maxPcCacheMb}M` &&
           curSpec.vfsMaxAge === `${sysCp.vfsMaxAgeMin}m` &&
           curSpec.vfsMinFree === `${sysCp.minFreeGb}G`
@@ -2866,6 +2867,7 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
           letter: cleanLetter,
           volName: volLabel,
           rcPort,
+          cacheMode: 'minimal',
           vfsMaxSize: `${sysCp.maxPcCacheMb}M`,
           vfsMaxAge: `${sysCp.vfsMaxAgeMin}m`,
           vfsMinFree: `${sysCp.minFreeGb}G`,
@@ -3324,7 +3326,7 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200);
           res.end(JSON.stringify({
             online: true,
-            bridgeVersion: '8.3',
+            bridgeVersion: '8.4',
             isElevated: IS_BRIDGE_ELEVATED,
             globalMountInstalled: isGlobalSystemMountInstalled(),
             globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -3358,7 +3360,7 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200);
           res.end(JSON.stringify({
             online: true,
-            bridgeVersion: '8.3',
+            bridgeVersion: '8.4',
             isElevated: IS_BRIDGE_ELEVATED,
             globalMountInstalled: isGlobalSystemMountInstalled(),
             globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -4605,9 +4607,9 @@ const server = http.createServer(async (req, res) => {
 
       const ROLLING_CHUNK = getUploadChunkSizeBytes();
       const canStreamCloud = canUploadToCloud();
-      const expectedLength = parseInt(req.headers['content-length'] || '0', 10) || 0;
-      const canUseSpool = expectedLength <= MAX_FILE_SPOOL_BYTES &&
-        (activeSpoolBytes + Math.min(expectedLength || RAM_STAGE_LIMIT, MAX_FILE_SPOOL_BYTES)) <= MAX_TOTAL_SPOOL_BYTES;
+      // Zero-disk streaming: NEVER dump multi-GB uploads into C:\...\StorageBank-Spool;
+      // stream directly from HTTP PUT into rolling RAM chunks straight to Telegram Cloud.
+      const canUseSpool = false;
       ensureVaultIndex();
       const parentId = resolved.parentId || null;
       const mimeType = inferMimeFromName(baseName);
@@ -4990,21 +4992,25 @@ const server = http.createServer(async (req, res) => {
         };
 
         const skipPlaceholderRefresh = buffer.length === 0 && isPlaceholderExplorerName(baseName);
-        let spilledPath = null;
         if (buffer.length > 0 && canStreamCloud) {
-          pendingBackgroundUploadIds.add(fileId);
-          if (telegramUploadQueue.length + activeTelegramUploads >= 6 && (activeSpoolBytes + buffer.length) <= MAX_TOTAL_SPOOL_BYTES) {
+          // If background upload queue is busy, upload synchronously in RAM (backpressure)
+          // instead of spilling temporary .spool files onto the user's C: drive.
+          if (telegramUploadQueue.length + activeTelegramUploads >= 4) {
             try {
-              if (!fs.existsSync(SPOOL_DIR)) fs.mkdirSync(SPOOL_DIR, { recursive: true });
-              spilledPath = path.join(SPOOL_DIR, `${fileId}-${Date.now()}.spool`);
-              fs.writeFileSync(spilledPath, buffer);
-              releaseSpoolFile(fileId);
-              activeSpoolFiles.set(fileId, { spoolPath: spilledPath, size: buffer.length, ready: true });
-              activeSpoolBytes += buffer.length;
-            } catch {
-              spilledPath = null;
+              const tgInfo = await uploadBufferToTelegramCloud(baseName, buffer);
+              fileRecord.storageProvider = 'telegram';
+              fileRecord.telegramFileId = tgInfo.fileId || null;
+              fileRecord.telegramMessageId = tgInfo.messageId || null;
+              fileRecord.parts = tgInfo.parts || null;
+              fileRecord.isChunked = Boolean(tgInfo.isChunked);
+              commitPutResponseAndState(fileRecord, skipPlaceholderRefresh);
+              return;
+            } catch (err) {
+              res.writeHead(500);
+              return res.end(err?.message || 'Direct cloud upload failed');
             }
           }
+          pendingBackgroundUploadIds.add(fileId);
         }
         commitPutResponseAndState(fileRecord, skipPlaceholderRefresh);
         if (buffer.length > 0 && canStreamCloud && targetFileId !== fileId) {
@@ -5013,24 +5019,20 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (buffer.length > 0 && canStreamCloud) {
-          const uploadSize = buffer.length;
-          const uploadBuf = spilledPath ? null : buffer;
+          const uploadBuf = buffer;
           const queuedFileId = targetFileId;
           const queuedGen = targetUploadGen;
           enqueueTelegramUpload(async () => {
             try {
               if (latestUploadGenByFileId.get(queuedFileId) !== queuedGen) return;
               if (!vaultState.files.some(f => f.id === queuedFileId && !f.inTrash)) return;
-              const tgInfo = spilledPath
-                ? await uploadSpoolFileToTelegramCloud(baseName, spilledPath, uploadSize)
-                : await uploadBufferToTelegramCloud(baseName, uploadBuf);
+              const tgInfo = await uploadBufferToTelegramCloud(baseName, uploadBuf);
               commitUploadedCloudMeta(tgInfo, queuedGen);
             } catch (err) {
               console.warn('[Cloud Drive] Async cloud upload warning:', err.message);
             } finally {
               pendingBackgroundUploadIds.delete(queuedFileId);
               markVaultIndexDirty();
-              if (spilledPath) releaseSpoolFile(queuedFileId);
             }
           });
         }
@@ -5628,11 +5630,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v8.3] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v8.3] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v8.3] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
-  console.log(`[StorageBank Cloud Drive v8.3] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v8.3] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v8.4] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v8.4] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS (Zero-Disk Direct Stream)' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v8.4] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
+  console.log(`[StorageBank Cloud Drive v8.4] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v8.4] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();

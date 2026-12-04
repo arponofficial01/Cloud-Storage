@@ -71,7 +71,7 @@ export function WindowsDriveModal() {
       const { data } = await supabase.auth.getSession();
       accessToken = data?.session?.access_token || null;
       refreshToken = data?.session?.refresh_token || null;
-    } catch {}
+    } catch { }
     return {
       apiOrigin: typeof window !== 'undefined' ? window.location.origin : '',
       supabaseUrl: SUPABASE_URL,
@@ -87,7 +87,7 @@ export function WindowsDriveModal() {
   }, [user?.id, user?.email, planInfo.displayName, quotaBytes, cachePolicy]);
 
   const checkAndSyncBridge = useCallback(async () => {
-    refreshWebCacheStats?.().catch(() => {});
+    refreshWebCacheStats?.().catch(() => { });
     try {
       const res = await fetch(`${BRIDGE_API}/api/status?peek=1`);
       if (!res.ok) throw new Error('Offline');
@@ -210,7 +210,7 @@ export function WindowsDriveModal() {
     setUpdatingPolicy(true);
     try {
       await updateCachePolicy(patch);
-      setTimeout(() => { checkAndSyncBridge().catch(() => {}); }, 350);
+      setTimeout(() => { checkAndSyncBridge().catch(() => { }); }, 350);
     } finally {
       setUpdatingPolicy(false);
     }
@@ -226,7 +226,7 @@ export function WindowsDriveModal() {
       await disconnectWindowsFolder();
       try {
         await fetch(`${BRIDGE_API}/api/cleanup`, { method: 'POST' });
-      } catch {}
+      } catch { }
     } finally {
       setCleaningDrives(false);
     }
@@ -460,16 +460,16 @@ export function WindowsDriveModal() {
       `}`,
       `Write-Host "[OK] Node.js ready: $nodeExe" -ForegroundColor Green`,
       ``,
-      `# [3/6] Install or update standalone virtual-cloud-bridge.cjs (v8.3 Global Native NTFS + Auto-Cleaner) from StorageBank web app`,
+      `# [3/6] Install or update standalone virtual-cloud-bridge.cjs (v8.4 Zero-Disk Direct Streaming + Global NTFS) from StorageBank web app`,
       `$installedBridge = Join-Path $appDir "virtual-cloud-bridge.cjs"`,
       `$scriptFolder = if ($env:SB_SCRIPT_DIR) { $env:SB_SCRIPT_DIR.TrimEnd('\\') } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }`,
       `$localBridge = Join-Path $scriptFolder "virtual-cloud-bridge.cjs"`,
       `if (Test-Path $localBridge) {`,
       `    Copy-Item -Path $localBridge -Destination $installedBridge -Force`,
       `} elseif ($AppOrigin) {`,
-      `    Write-Host "[3/6] Downloading StorageBank Cloud Bridge v8.3 engine..." -ForegroundColor Cyan`,
+      `    Write-Host "[3/6] Downloading StorageBank Cloud Bridge v8.4 engine..." -ForegroundColor Cyan`,
       `    try {`,
-      `        Download-FastFile -Url "$AppOrigin/storagebank-bridge.cjs?v=8.3" -OutFile $installedBridge -TimeoutSec 60 | Out-Null`,
+      `        Download-FastFile -Url "$AppOrigin/storagebank-bridge.cjs?v=8.4" -OutFile $installedBridge -TimeoutSec 60 | Out-Null`,
       `    } catch {`,
       `        Write-Host "Could not download bridge from $AppOrigin/storagebank-bridge.cjs : $($_.Exception.Message)" -ForegroundColor Red`,
       `    }`,
@@ -478,7 +478,7 @@ export function WindowsDriveModal() {
       `    Write-Host "ERROR: Cloud Bridge engine file missing or incomplete. Check internet access and retry." -ForegroundColor Red`,
       `    return`,
       `}`,
-      `Write-Host "[OK] Cloud Bridge v8.3 ready" -ForegroundColor Green`,
+      `Write-Host "[OK] Cloud Bridge v8.4 ready" -ForegroundColor Green`,
       ``,
       `# [4/6] Ensure WinFsp native kernel NTFS driver is installed (direct MSI download + UAC)`,
       `function Find-WinFspDll {`,
@@ -592,7 +592,7 @@ export function WindowsDriveModal() {
       `        if ((Test-Path $sysScriptPath) -and (Test-Path $sysRcloneExe) -and (Test-Path $sysStateDir)) {`,
       `            $curSysTxt = Get-Content $sysScriptPath -Raw -ErrorAction SilentlyContinue`,
       `            & schtasks.exe /Query /TN $gmTaskName 2>&1 | Out-Null`,
-      `            if (($LASTEXITCODE -eq 0) -and $curSysTxt -and ($curSysTxt -match 'SB_GLOBAL_MOUNT_V83')) {`,
+      `            if (($LASTEXITCODE -eq 0) -and $curSysTxt -and ($curSysTxt -match 'SB_GLOBAL_MOUNT_V84')) {`,
       `                $gmInstalledOk = $true`,
       `            }`,
       `        }`,
@@ -600,7 +600,7 @@ export function WindowsDriveModal() {
       `    if (-not $gmInstalledOk) {`,
       `        Write-Host "[5b] Configuring Global NTFS Driver Service for Software Installers (1-time UAC prompt)..." -ForegroundColor Cyan`,
       `        $sysLines = @(`,
-      `            '# SB_GLOBAL_MOUNT_V83 - StorageBank Global Native NTFS Mount Service (NT AUTHORITY\\SYSTEM)',`,
+      `            '# SB_GLOBAL_MOUNT_V84 - StorageBank Global Native NTFS Mount Service (NT AUTHORITY\\SYSTEM)',`,
       `            '$ErrorActionPreference = "SilentlyContinue"',`,
       `            '$sysRoot = Join-Path $env:ProgramData "StorageBank"',`,
       `            '$sysBin = Join-Path $sysRoot "bin"',`,
@@ -659,13 +659,13 @@ export function WindowsDriveModal() {
       `            '            "mount", ":webdav:", ($ltr + ":"),',`,
       `            '            "--config", "NUL",',`,
       `            '            "--webdav-url", "http://127.0.0.1:8080/vault",',`,
-      `            '            "--webdav-vendor", "other",',`,
+      `            '            "--webdav-vendor", "rclone",',`,
       `            '            "--volname", (''"'' + $vn + ''"''),',`,
       `            '            "--fuse-flag", "--ExactFileSystemName=NTFS",',`,
       `            '            "-o", "FileSecurity=D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)",',`,
       `            '            "-o", "uid=-1", "-o", "gid=-1",',`,
       `            '            "--file-perms", "0777", "--dir-perms", "0777", "--vfs-links",',`,
-      `            '            "--vfs-cache-mode", "full", "--vfs-cache-max-size", $vMaxSz,',`,
+      `            '            "--vfs-cache-mode", "minimal", "--vfs-cache-max-size", $vMaxSz,',`,
       `            '            "--vfs-cache-min-free-space", $vMinFree, "--vfs-cache-max-age", $vMaxAge,',`,
       `            '            "--vfs-cache-poll-interval", "30s",',`,
       `            '            "--cache-dir", (''"'' + $cDir + ''"''),',`,
@@ -673,8 +673,8 @@ export function WindowsDriveModal() {
       `            '            "--vfs-read-ahead", "512K", "--vfs-fast-fingerprint", "--buffer-size", "32M",',`,
       `            '            "--vfs-write-back", "5s", "--dir-cache-time", "5m", "--attr-timeout", "30s",',`,
       `            '            "--low-level-retries", "3", "--retries", "3",',`,
-      `            '            "--transfers", "6", "--checkers", "12",',`,
-      `            '            "--contimeout", "15s", "--timeout", "5m", "--no-modtime",',`,
+      `            '            "--transfers", "4", "--checkers", "12",',`,
+      `            '            "--contimeout", "15s", "--timeout", "30m", "--no-modtime",',`,
       `            '            "--rc", "--rc-addr", ("127.0.0.1:" + $rcP), "--rc-no-auth"',`,
       `            '        )',`,
       `            '        Start-Process -FilePath $rcPath -ArgumentList $rcArgs -RedirectStandardError $logF -Wait -WindowStyle Hidden',`,
@@ -768,7 +768,7 @@ export function WindowsDriveModal() {
       `    Start-Process -FilePath "wscript.exe" -ArgumentList "\`"$vbsStart\`""`,
       `}`,
       ``,
-      `Write-Host "[6/6] Starting StorageBank Cloud Bridge v8.3 on 127.0.0.1:8080..." -ForegroundColor Cyan`,
+      `Write-Host "[6/6] Starting StorageBank Cloud Bridge v8.4 on 127.0.0.1:8080..." -ForegroundColor Cyan`,
       `$bridgeUp = $false`,
       `for ($t = 0; $t -lt 12; $t++) {`,
       `    try {`,
@@ -1210,8 +1210,8 @@ export function WindowsDriveModal() {
                   {mountingLive
                     ? `Mounting ${selectedLetter} in This PC...`
                     : isSwitchingPcLetter
-                    ? `Switch PC Drive to "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})"`
-                    : `Mount "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})" in This PC`}
+                      ? `Switch PC Drive to "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})"`
+                      : `Mount "${(driveName || 'StorageBank Cloud').trim()} (${selectedLetter})" in This PC`}
                 </span>
               </button>
 
@@ -1299,7 +1299,7 @@ export function WindowsDriveModal() {
                         Auto-Cleaner &amp; C: Storage Cap
                       </div>
                       <div style={{ fontSize: '0.71rem', color: 'var(--text-muted)', marginTop: '1px' }}>
-                        Keeps C: &amp; browser storage capped automatically across your account
+                        Direct cloud streaming (0 B upload dump on C:) &bull; Auto-clears temp cache
                       </div>
                     </div>
                   </div>
