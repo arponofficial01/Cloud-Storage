@@ -50,7 +50,7 @@ async function readRawBody(req) {
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, X-Caption');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-File-Name, X-Caption');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
 
@@ -61,6 +61,44 @@ export default async function handler(req, res) {
 
   if (req.method === 'GET') {
     res.setHeader('Cache-Control', 'no-store');
+    const urlObj = new URL(req.url || '/api/telegram-upload', 'https://localhost');
+    if (urlObj.searchParams.get('mode') === 'direct') {
+      const authHeader = String(req.headers.authorization || '');
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!bearer) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized' });
+      }
+      const sbUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || 'https://nshouyvazixvyvxdbvwc.supabase.co').replace(/\/+$/, '');
+      const sbKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '';
+      try {
+        const userRes = await fetch(`${sbUrl}/auth/v1/user`, {
+          headers: {
+            Authorization: `Bearer ${bearer}`,
+            ...(sbKey ? { apikey: sbKey } : {})
+          },
+          signal: AbortSignal.timeout(8000)
+        });
+        if (!userRes.ok) {
+          return res.status(401).json({ ok: false, error: 'Invalid session' });
+        }
+        const userJson = await userRes.json().catch(() => null);
+        if (!userJson?.id) {
+          return res.status(401).json({ ok: false, error: 'Invalid user' });
+        }
+      } catch {
+        return res.status(502).json({ ok: false, error: 'Auth verification failed' });
+      }
+      if (!botToken || channelCount === 0) {
+        return res.status(503).json({ ok: false, error: 'Server Telegram storage credentials not configured' });
+      }
+      return res.status(200).json({
+        ok: true,
+        botToken,
+        chatIds: chatPool,
+        channelCount,
+        maxPerMinute
+      });
+    }
     return res.status(200).json({
       ok: Boolean(botToken && channelCount > 0),
       channelCount,

@@ -1,4 +1,4 @@
-// StorageBank Native Windows Cloud Drive Engine (v8.5 - True 0-Byte C: Direct Cloud Streaming + Global NTFS)
+// StorageBank Native Windows Cloud Drive Engine (v8.6 - Direct 19MB Multi-Channel Streaming + 0-Byte C: + Global NTFS)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true global kernel NTFS drive (Z:) visible to Explorer, UAC installers (BlueStacks/MSI), and SYSTEM services
 // - Automatic zero-data-loss local cache cleaner + strict MB cap linked live with Web Vault for all users
@@ -55,8 +55,26 @@ const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 48
 })();
 
 const PORT = 8080;
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || process.env.VITE_TELEGRAM_BOT_TOKEN || '';
-const CHAT_ID = process.env.TELEGRAM_CHAT_ID || process.env.VITE_TELEGRAM_CHAT_ID || '';
+let BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || process.env.VITE_TELEGRAM_BOT_TOKEN || '';
+let CHAT_ID = process.env.TELEGRAM_CHAT_ID || process.env.VITE_TELEGRAM_CHAT_ID || '';
+let CHAT_IDS = (() => {
+  const raw = [
+    process.env.TELEGRAM_CHAT_IDS || '',
+    process.env.VITE_TELEGRAM_CHAT_IDS || '',
+    CHAT_ID || ''
+  ].join(',');
+  const out = [];
+  for (const t of raw.split(/[\s,;]+/)) {
+    const c = t.trim();
+    if (c && !out.includes(c)) out.push(c);
+  }
+  return out;
+})();
+if (!CHAT_ID && CHAT_IDS.length > 0) CHAT_ID = CHAT_IDS[0];
+let directCfgLastFetchedAt = 0;
+let directCfgInFlight = null;
+const directChannelCooldownUntil = new Map();
+let directShardCursor = 0;
 
 const STORAGEBANK_DATA_DIR = path.join(process.env.APPDATA || os.tmpdir(), 'StorageBank');
 const VAULT_CACHE_FILE = path.join(STORAGEBANK_DATA_DIR, 'vault-cache.json');
@@ -1165,29 +1183,77 @@ async function runConcurrentPool(totalCount, concurrency, workerFn) {
 }
 
 function hasDirectTelegramCreds() {
-  return Boolean(BOT_TOKEN && CHAT_ID);
+  return Boolean(BOT_TOKEN && (CHAT_IDS.length > 0 || CHAT_ID));
+}
+
+async function refreshDirectTelegramConfigFromCloud(force = false) {
+  if (!force && hasDirectTelegramCreds() && (Date.now() - directCfgLastFetchedAt) < 10 * 60 * 1000) {
+    return true;
+  }
+  const origin = getEffectiveAppOrigin();
+  const token = bridgeConfig.accessToken;
+  if (!origin || !/^https:\/\//i.test(origin) || !token) return hasDirectTelegramCreds();
+  if (directCfgInFlight) return directCfgInFlight;
+  directCfgInFlight = (async () => {
+    try {
+      const res = await fetch(`${origin}/api/telegram-upload?mode=direct`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!res.ok) return hasDirectTelegramCreds();
+      const json = await res.json().catch(() => null);
+      if (json?.ok && json.botToken && Array.isArray(json.chatIds) && json.chatIds.length > 0) {
+        BOT_TOKEN = String(json.botToken).trim();
+        CHAT_IDS = json.chatIds.map(c => String(c).trim()).filter(Boolean);
+        CHAT_ID = CHAT_IDS[0] || '';
+        directCfgLastFetchedAt = Date.now();
+        return true;
+      }
+    } catch { }
+    finally {
+      directCfgInFlight = null;
+    }
+    return hasDirectTelegramCreds();
+  })();
+  return directCfgInFlight;
 }
 
 function getUploadChunkSizeBytes() {
-  if (hasRemoteHttpsProxyOrigin()) return Math.floor(4.2 * 1024 * 1024);
-  return hasDirectTelegramCreds() ? 19 * 1024 * 1024 : Math.floor(4.2 * 1024 * 1024);
+  // Prefer direct 19 MB chunks to Telegram (4.5x larger than Vercel's 4.2 MB limit, zero double-hop)
+  if (hasDirectTelegramCreds()) return 19 * 1024 * 1024;
+  return Math.floor(4.2 * 1024 * 1024);
 }
 
 function canUploadToCloud() {
   return hasDirectTelegramCreds() || Boolean(getEffectiveAppOrigin());
 }
 
+function pickDirectChatId() {
+  const pool = CHAT_IDS.length > 0 ? CHAT_IDS : (CHAT_ID ? [CHAT_ID] : []);
+  if (pool.length === 0) return '';
+  const now = Date.now();
+  const startIdx = directShardCursor % pool.length;
+  directShardCursor = (directShardCursor + 1) % 1000000;
+  for (let offset = 0; offset < pool.length; offset++) {
+    const cid = pool[(startIdx + offset) % pool.length];
+    if ((directChannelCooldownUntil.get(cid) || 0) <= now) return cid;
+  }
+  return pool[startIdx];
+}
+
 async function uploadSingleChunkToTelegramOnce(filename, buffer, caption = '') {
   const safeName = filename || 'vault_file.bin';
+  const targetChatId = pickDirectChatId();
   const form = new FormData();
-  form.append('chat_id', CHAT_ID);
+  form.append('chat_id', targetChatId);
   form.append('caption', caption || `StorageBank Cloud Drive: ${safeName}`);
   form.append('document', new Blob([buffer], { type: 'application/octet-stream' }), safeName);
 
   const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`, {
     method: 'POST',
     body: form,
-    signal: AbortSignal.timeout(60000)
+    signal: AbortSignal.timeout(120000)
   });
 
   const text = await res.text();
@@ -1202,6 +1268,11 @@ async function uploadSingleChunkToTelegramOnce(filename, buffer, caption = '') {
     const err = new Error(json?.description || `HTTP ${res.status} Upload error`);
     err.statusCode = res.status;
     err.retryAfter = json?.parameters?.retry_after || 0;
+    err.chatId = targetChatId;
+    if (res.status === 429 || err.retryAfter > 0) {
+      const waitMs = Math.min(120, Math.max(2, Number(err.retryAfter) || 5)) * 1000;
+      directChannelCooldownUntil.set(targetChatId, Date.now() + waitMs);
+    }
     throw err;
   }
 
@@ -1292,25 +1363,27 @@ function waitForBridgeTelegramUploadSlot() {
 }
 
 async function uploadSingleChunkToTelegram(filename, buffer, caption = '') {
-  if (hasRemoteHttpsProxyOrigin() && buffer.length <= Math.floor(4.3 * 1024 * 1024)) {
-    try {
-      return await uploadSingleChunkViaAppProxy(filename, buffer, caption);
-    } catch (proxyErr) {
-      if (!hasDirectTelegramCreds()) throw proxyErr;
-      console.warn('[Cloud Upload] Vercel edge proxy fallback to direct:', proxyErr?.message || proxyErr);
-    }
+  if (!hasDirectTelegramCreds()) {
+    await refreshDirectTelegramConfigFromCloud(false);
   }
   if (!hasDirectTelegramCreds()) {
     return await uploadSingleChunkViaAppProxy(filename, buffer, caption);
   }
-  const maxRetries = 6;
+  const maxRetries = 8;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      await waitForBridgeTelegramUploadSlot();
+      // Only gate globally when using a single channel; multi-channel uses per-channel cooldown failover
+      if (CHAT_IDS.length <= 1) {
+        await waitForBridgeTelegramUploadSlot();
+      }
       return await uploadSingleChunkToTelegramOnce(filename, buffer, caption);
     } catch (err) {
       const isRateLimit = err?.statusCode === 429 || err?.retryAfter > 0 || /too many requests/i.test(err?.message || '');
       if (attempt < maxRetries && isRateLimit) {
+        const hasHealthyAlternate = CHAT_IDS.length > 1 && CHAT_IDS.some(cid => (directChannelCooldownUntil.get(cid) || 0) <= Date.now());
+        if (hasHealthyAlternate) {
+          continue;
+        }
         const waitSec = err?.retryAfter || (attempt + 1) * 2;
         recordBridgeTelegramRateLimit(waitSec);
         continue;
@@ -1318,6 +1391,11 @@ async function uploadSingleChunkToTelegram(filename, buffer, caption = '') {
       if (attempt < maxRetries && /EPROTO|ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR|fetch failed|socket|timeout|abort/i.test(`${err?.message || ''} ${err?.cause?.code || ''} ${err?.code || ''}`)) {
         await new Promise(r => setTimeout(r, (attempt + 1) * 1200 + Math.random() * 400));
         continue;
+      }
+      if (hasRemoteHttpsProxyOrigin() && buffer.length <= Math.floor(4.3 * 1024 * 1024)) {
+        try {
+          return await uploadSingleChunkViaAppProxy(filename, buffer, caption);
+        } catch { }
       }
       throw err;
     }
@@ -3326,7 +3404,7 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200);
           res.end(JSON.stringify({
             online: true,
-            bridgeVersion: '8.5',
+            bridgeVersion: '8.6',
             isElevated: IS_BRIDGE_ELEVATED,
             globalMountInstalled: isGlobalSystemMountInstalled(),
             globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -3360,7 +3438,7 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200);
           res.end(JSON.stringify({
             online: true,
-            bridgeVersion: '8.5',
+            bridgeVersion: '8.6',
             isElevated: IS_BRIDGE_ELEVATED,
             globalMountInstalled: isGlobalSystemMountInstalled(),
             globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -3482,6 +3560,7 @@ const server = http.createServer(async (req, res) => {
 
             updateMountedDrivesStorageSubtitle();
             schedulePersistState();
+            refreshDirectTelegramConfigFromCloud(false).catch(() => { });
 
             res.writeHead(200);
             res.end(JSON.stringify({
@@ -5630,11 +5709,12 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v8.5] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v8.5] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS (True 0-Byte C: Direct Stream)' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v8.5] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
-  console.log(`[StorageBank Cloud Drive v8.5] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v8.5] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v8.6] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v8.6] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS (Direct 19MB Multi-Channel + 0-Byte C:)' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v8.6] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
+  console.log(`[StorageBank Cloud Drive v8.6] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v8.6] Cache File: ${VAULT_CACHE_FILE}`);
+  refreshDirectTelegramConfigFromCloud(true).catch(() => { });
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();
