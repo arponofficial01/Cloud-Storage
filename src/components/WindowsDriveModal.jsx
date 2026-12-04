@@ -1253,228 +1253,360 @@ export function WindowsDriveModal() {
             </div>
           </div>
 
-          <div style={{
-            padding: '13px 15px',
-            borderRadius: '11px',
-            background: 'rgba(15, 23, 42, 0.45)',
-            border: '1px solid rgba(56, 189, 248, 0.2)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '10px'
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <ShieldCheck size={16} style={{ color: '#38bdf8' }} />
-                <div>
-                  <div style={{ fontSize: '0.84rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                    Automated Cache Cleaner &amp; C: Storage Cap
+          {(() => {
+            const pcUsed = bridgeStatus?.cacheStats?.totalDiskCacheBytes || 0;
+            const pcCapBytes = (cachePolicy?.maxPcCacheMb || 512) * 1024 * 1024;
+            const pcPct = pcCapBytes > 0 ? Math.min(100, Math.round((pcUsed / pcCapBytes) * 100)) : 0;
+            const pcCapLabel = cachePolicy.maxPcCacheMb >= 1024
+              ? `${cachePolicy.maxPcCacheMb / 1024} GB`
+              : `${cachePolicy.maxPcCacheMb} MB`;
+            const cFree = bridgeStatus?.cacheStats?.cDriveFreeBytes || 0;
+            const activeUploads = bridgeStatus?.cacheStats?.activeUploadsCount || 0;
+
+            const webUsed = webCacheStats?.syncedBytes || 0;
+            const webCapBytes = (cachePolicy?.maxWebCacheMb || 150) * 1024 * 1024;
+            const webPct = webCapBytes > 0 ? Math.min(100, Math.round((webUsed / webCapBytes) * 100)) : 0;
+
+            return (
+              <div style={{
+                background: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '9px',
+                padding: '15px 16px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '13px'
+              }}>
+                {/* Header + Toggle Switch */}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                    <div style={{
+                      width: '30px',
+                      height: '30px',
+                      borderRadius: '7px',
+                      background: 'rgba(16, 185, 129, 0.12)',
+                      border: '1px solid rgba(16, 185, 129, 0.25)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      color: 'var(--accent-emerald)',
+                      flexShrink: 0
+                    }}>
+                      <ShieldCheck size={15} />
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                        Auto-Cleaner &amp; C: Storage Cap
+                      </div>
+                      <div style={{ fontSize: '0.71rem', color: 'var(--text-muted)', marginTop: '1px' }}>
+                        Keeps C: &amp; browser storage capped automatically across your account
+                      </div>
+                    </div>
                   </div>
-                  <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
-                    Hard limits keep C: &amp; browser storage low automatically across your account
+
+                  <button
+                    type="button"
+                    disabled={updatingPolicy}
+                    onClick={() => handleChangeCachePolicy({ autoCleanEnabled: !cachePolicy.autoCleanEnabled })}
+                    aria-label="Toggle automated cache cleaner"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '7px',
+                      padding: '4px 9px 4px 6px',
+                      borderRadius: '999px',
+                      background: 'var(--bg-input)',
+                      border: '1px solid var(--border-subtle)',
+                      cursor: 'pointer',
+                      flexShrink: 0
+                    }}
+                  >
+                    <span style={{
+                      width: '28px',
+                      height: '16px',
+                      borderRadius: '999px',
+                      background: cachePolicy.autoCleanEnabled ? 'var(--accent-emerald)' : 'var(--border-strong)',
+                      position: 'relative',
+                      transition: 'background 0.18s ease',
+                      display: 'inline-block'
+                    }}>
+                      <span style={{
+                        position: 'absolute',
+                        top: '2px',
+                        left: cachePolicy.autoCleanEnabled ? '14px' : '2px',
+                        width: '12px',
+                        height: '12px',
+                        borderRadius: '50%',
+                        background: '#ffffff',
+                        transition: 'left 0.18s ease'
+                      }} />
+                    </span>
+                    <span style={{
+                      fontSize: '0.71rem',
+                      fontWeight: 600,
+                      color: cachePolicy.autoCleanEnabled ? 'var(--accent-emerald)' : 'var(--text-muted)'
+                    }}>
+                      {cachePolicy.autoCleanEnabled ? 'Auto ON' : 'Paused'}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Live Cache Usage Meters */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px' }}>
+                  <div style={{
+                    background: 'var(--bg-input)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: '8px',
+                    padding: '10px 12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px'
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.7rem' }}>
+                      <span style={{ fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                        <HardDrive size={11} /> PC Temp Cache
+                      </span>
+                      <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                        {bridgeOnline ? `${formatBytes(pcUsed)} / ${pcCapLabel}` : `Cap: ${pcCapLabel}`}
+                      </span>
+                    </div>
+                    <div style={{
+                      width: '100%',
+                      height: '5px',
+                      borderRadius: '3px',
+                      background: 'var(--bg-surface)',
+                      overflow: 'hidden'
+                    }}>
+                      <div style={{
+                        width: `${bridgeOnline ? Math.max(pcUsed > 0 ? 4 : 0, pcPct) : 0}%`,
+                        height: '100%',
+                        borderRadius: '3px',
+                        background: pcPct > 85 ? 'var(--accent-amber)' : 'var(--accent-primary)',
+                        transition: 'width 0.25s ease'
+                      }} />
+                    </div>
+                    <div style={{ fontSize: '0.69rem', color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between', gap: '6px' }}>
+                      <span>
+                        {bridgeOnline
+                          ? (cFree > 0 ? `C: Free ${formatBytes(cFree)}` : 'Engine connected')
+                          : 'PC offline — syncs on connect'}
+                      </span>
+                      {bridgeOnline && (
+                        <span style={{ color: activeUploads > 0 ? 'var(--accent-amber)' : 'var(--accent-emerald)' }}>
+                          {activeUploads > 0 ? `${activeUploads} uploading` : 'All synced'}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div style={{
+                    background: 'var(--bg-input)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: '8px',
+                    padding: '10px 12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px'
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.7rem' }}>
+                      <span style={{ fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
+                        Web Cache
+                      </span>
+                      <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                        {formatBytes(webUsed)} / {cachePolicy.maxWebCacheMb} MB
+                      </span>
+                    </div>
+                    <div style={{
+                      width: '100%',
+                      height: '5px',
+                      borderRadius: '3px',
+                      background: 'var(--bg-surface)',
+                      overflow: 'hidden'
+                    }}>
+                      <div style={{
+                        width: `${Math.max(webUsed > 0 ? 4 : 0, webPct)}%`,
+                        height: '100%',
+                        borderRadius: '3px',
+                        background: webPct > 85 ? 'var(--accent-amber)' : 'var(--accent-emerald)',
+                        transition: 'width 0.25s ease'
+                      }} />
+                    </div>
+                    <div style={{ fontSize: '0.69rem', color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between', gap: '6px' }}>
+                      <span>Browser IndexedDB</span>
+                      <span>
+                        {(webCacheStats?.unsyncedBytes || 0) > 0
+                          ? `${formatBytes(webCacheStats.unsyncedBytes)} protected`
+                          : 'Auto-trimmed'}
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </div>
-              <button
-                type="button"
-                disabled={updatingPolicy}
-                onClick={() => handleChangeCachePolicy({ autoCleanEnabled: !cachePolicy.autoCleanEnabled })}
-                style={{
-                  padding: '5px 11px',
-                  borderRadius: '999px',
-                  fontSize: '0.73rem',
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  border: cachePolicy.autoCleanEnabled
-                    ? '1px solid rgba(16, 185, 129, 0.5)'
-                    : '1px solid rgba(148, 163, 184, 0.35)',
-                  background: cachePolicy.autoCleanEnabled
-                    ? 'rgba(16, 185, 129, 0.16)'
-                    : 'rgba(148, 163, 184, 0.12)',
-                  color: cachePolicy.autoCleanEnabled ? '#34d399' : 'var(--text-secondary)'
-                }}
-              >
-                {cachePolicy.autoCleanEnabled ? 'Auto-Clean ON' : 'Auto-Clean PAUSED'}
-              </button>
-            </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px' }}>
-              <div style={{
-                padding: '9px 10px',
-                borderRadius: '8px',
-                background: 'rgba(255,255,255,0.025)',
-                border: '1px solid rgba(255,255,255,0.06)'
-              }}>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                  <HardDrive size={12} />
-                  <span>Max PC Cache Cap</span>
-                </div>
-                <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                  {[
-                    { mb: 256, label: '256 MB' },
-                    { mb: 512, label: '512 MB' },
-                    { mb: 1024, label: '1 GB' },
-                    { mb: 2048, label: '2 GB' }
-                  ].map(opt => {
-                    const active = cachePolicy.maxPcCacheMb === opt.mb;
-                    return (
-                      <button
-                        key={opt.mb}
-                        type="button"
-                        disabled={updatingPolicy}
-                        onClick={() => handleChangeCachePolicy({ maxPcCacheMb: opt.mb })}
-                        style={{
-                          padding: '4px 8px',
-                          borderRadius: '6px',
-                          fontSize: '0.72rem',
-                          fontWeight: active ? 700 : 500,
-                          cursor: 'pointer',
-                          border: active ? '1px solid rgba(56, 189, 248, 0.65)' : '1px solid var(--border-color)',
-                          background: active ? 'rgba(56, 189, 248, 0.18)' : 'transparent',
-                          color: active ? '#7dd3fc' : 'var(--text-secondary)'
-                        }}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+                {/* Compact Segmented Policy Controls */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '10px' }}>
+                  <div>
+                    <div style={{ fontSize: '0.67rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '5px' }}>
+                      PC Cache Limit
+                    </div>
+                    <div style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(4, 1fr)',
+                      gap: '3px',
+                      padding: '3px',
+                      borderRadius: '7px',
+                      background: 'var(--bg-input)',
+                      border: '1px solid var(--border-subtle)'
+                    }}>
+                      {[
+                        { mb: 256, label: '256M' },
+                        { mb: 512, label: '512M' },
+                        { mb: 1024, label: '1 GB' },
+                        { mb: 2048, label: '2 GB' }
+                      ].map(opt => {
+                        const active = cachePolicy.maxPcCacheMb === opt.mb;
+                        return (
+                          <button
+                            key={opt.mb}
+                            type="button"
+                            disabled={updatingPolicy}
+                            onClick={() => handleChangeCachePolicy({ maxPcCacheMb: opt.mb })}
+                            style={{
+                              padding: '4px 2px',
+                              borderRadius: '5px',
+                              fontSize: '0.7rem',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                              border: 'none',
+                              background: active ? 'var(--accent-primary)' : 'transparent',
+                              color: active ? '#ffffff' : 'var(--text-secondary)',
+                              transition: 'all 0.15s ease'
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-              <div style={{
-                padding: '9px 10px',
-                borderRadius: '8px',
-                background: 'rgba(255,255,255,0.025)',
-                border: '1px solid rgba(255,255,255,0.06)'
-              }}>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                  Auto-Clear Idle Files After
-                </div>
-                <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                  {[
-                    { min: 2, label: '2 min' },
-                    { min: 5, label: '5 min' },
-                    { min: 15, label: '15 min' }
-                  ].map(opt => {
-                    const active = cachePolicy.vfsMaxAgeMin === opt.min;
-                    return (
-                      <button
-                        key={opt.min}
-                        type="button"
-                        disabled={updatingPolicy}
-                        onClick={() => handleChangeCachePolicy({ vfsMaxAgeMin: opt.min })}
-                        style={{
-                          padding: '4px 8px',
-                          borderRadius: '6px',
-                          fontSize: '0.72rem',
-                          fontWeight: active ? 700 : 500,
-                          cursor: 'pointer',
-                          border: active ? '1px solid rgba(56, 189, 248, 0.65)' : '1px solid var(--border-color)',
-                          background: active ? 'rgba(56, 189, 248, 0.18)' : 'transparent',
-                          color: active ? '#7dd3fc' : 'var(--text-secondary)'
-                        }}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+                  <div>
+                    <div style={{ fontSize: '0.67rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '5px' }}>
+                      Auto-Clear Idle
+                    </div>
+                    <div style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(3, 1fr)',
+                      gap: '3px',
+                      padding: '3px',
+                      borderRadius: '7px',
+                      background: 'var(--bg-input)',
+                      border: '1px solid var(--border-subtle)'
+                    }}>
+                      {[
+                        { min: 2, label: '2m' },
+                        { min: 5, label: '5m' },
+                        { min: 15, label: '15m' }
+                      ].map(opt => {
+                        const active = cachePolicy.vfsMaxAgeMin === opt.min;
+                        return (
+                          <button
+                            key={opt.min}
+                            type="button"
+                            disabled={updatingPolicy}
+                            onClick={() => handleChangeCachePolicy({ vfsMaxAgeMin: opt.min })}
+                            style={{
+                              padding: '4px 2px',
+                              borderRadius: '5px',
+                              fontSize: '0.7rem',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                              border: 'none',
+                              background: active ? 'var(--accent-primary)' : 'transparent',
+                              color: active ? '#ffffff' : 'var(--text-secondary)',
+                              transition: 'all 0.15s ease'
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-              <div style={{
-                padding: '9px 10px',
-                borderRadius: '8px',
-                background: 'rgba(255,255,255,0.025)',
-                border: '1px solid rgba(255,255,255,0.06)'
-              }}>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                  Browser Web Cache Cap
+                  <div>
+                    <div style={{ fontSize: '0.67rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '5px' }}>
+                      Web Cache Limit
+                    </div>
+                    <div style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(3, 1fr)',
+                      gap: '3px',
+                      padding: '3px',
+                      borderRadius: '7px',
+                      background: 'var(--bg-input)',
+                      border: '1px solid var(--border-subtle)'
+                    }}>
+                      {[
+                        { mb: 50, label: '50M' },
+                        { mb: 150, label: '150M' },
+                        { mb: 300, label: '300M' }
+                      ].map(opt => {
+                        const active = cachePolicy.maxWebCacheMb === opt.mb;
+                        return (
+                          <button
+                            key={opt.mb}
+                            type="button"
+                            disabled={updatingPolicy}
+                            onClick={() => handleChangeCachePolicy({ maxWebCacheMb: opt.mb })}
+                            style={{
+                              padding: '4px 2px',
+                              borderRadius: '5px',
+                              fontSize: '0.7rem',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                              border: 'none',
+                              background: active ? 'var(--accent-primary)' : 'transparent',
+                              color: active ? '#ffffff' : 'var(--text-secondary)',
+                              transition: 'all 0.15s ease'
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
-                <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                  {[
-                    { mb: 50, label: '50 MB' },
-                    { mb: 150, label: '150 MB' },
-                    { mb: 300, label: '300 MB' }
-                  ].map(opt => {
-                    const active = cachePolicy.maxWebCacheMb === opt.mb;
-                    return (
-                      <button
-                        key={opt.mb}
-                        type="button"
-                        disabled={updatingPolicy}
-                        onClick={() => handleChangeCachePolicy({ maxWebCacheMb: opt.mb })}
-                        style={{
-                          padding: '4px 8px',
-                          borderRadius: '6px',
-                          fontSize: '0.72rem',
-                          fontWeight: active ? 700 : 500,
-                          cursor: 'pointer',
-                          border: active ? '1px solid rgba(56, 189, 248, 0.65)' : '1px solid var(--border-color)',
-                          background: active ? 'rgba(56, 189, 248, 0.18)' : 'transparent',
-                          color: active ? '#7dd3fc' : 'var(--text-secondary)'
-                        }}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
 
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px',
-              flexWrap: 'wrap',
-              paddingTop: '2px'
-            }}>
-              <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-                <div>
-                  {bridgeOnline && bridgeStatus?.cacheStats ? (
-                    <>
-                      <strong style={{ color: 'var(--text-primary)' }}>
-                        PC Temp Cache: {formatBytes(bridgeStatus.cacheStats.totalCacheBytes || 0)}
-                      </strong>
-                      {' / '}
-                      {cachePolicy.maxPcCacheMb >= 1024 ? `${cachePolicy.maxPcCacheMb / 1024} GB` : `${cachePolicy.maxPcCacheMb} MB`} cap
-                      {bridgeStatus.cacheStats.cDriveFreeBytes > 0 ? ` · C: Free: ${formatBytes(bridgeStatus.cacheStats.cDriveFreeBytes)}` : ''}
-                      {(bridgeStatus.cacheStats.uploadsActiveOrQueued || 0) > 0
-                        ? ` · Queued safe: ${bridgeStatus.cacheStats.uploadsActiveOrQueued}`
-                        : ''}
-                    </>
-                  ) : (
-                    <span>PC engine offline — your cap settings auto-apply when connected.</span>
-                  )}
-                </div>
-                <div>
-                  <strong style={{ color: 'var(--text-primary)' }}>
-                    Web Cache: {formatBytes(webCacheStats?.syncedBytes || 0)}
-                  </strong>
-                  {` / ${cachePolicy.maxWebCacheMb} MB cap`}
-                  {(webCacheStats?.unsyncedBytes || 0) > 0
-                    ? ` (${formatBytes(webCacheStats.unsyncedBytes)} pending upload protected)`
-                    : ''}
+                {/* Footer Safety Guarantee + Clean Now Button */}
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  flexWrap: 'wrap',
+                  paddingTop: '10px',
+                  borderTop: '1px solid var(--border-subtle)'
+                }}>
+                  <div style={{ fontSize: '0.71rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <CheckCircle2 size={13} color="var(--accent-emerald)" style={{ flexShrink: 0 }} />
+                    <span>Main cloud files &amp; active uploads are never deleted.</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={cleaningCache}
+                    onClick={handleCleanSafeCachesNow}
+                    style={{ padding: '6px 12px', fontSize: '0.75rem', fontWeight: 600, borderRadius: '7px', gap: '6px' }}
+                  >
+                    {cleaningCache ? <Loader2 size={13} className="spin" /> : <Trash2 size={13} />}
+                    <span>{cleaningCache ? 'Cleaning...' : 'Clean Now'}</span>
+                  </button>
                 </div>
               </div>
-
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={cleaningCache}
-                onClick={handleCleanSafeCachesNow}
-                style={{ padding: '7px 12px', fontSize: '0.76rem', borderRadius: '8px', gap: '6px' }}
-              >
-                {cleaningCache ? <Loader2 size={13} className="spin" /> : <Trash2 size={13} />}
-                <span>{cleaningCache ? 'Cleaning...' : 'Clean Safe Caches Now'}</span>
-              </button>
-            </div>
-
-            <div style={{ fontSize: '0.71rem', color: '#34d399', display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <CheckCircle2 size={12} style={{ flexShrink: 0 }} />
-              <span>Protected: Your cloud files, folder metadata, and unsynced uploads are never deleted.</span>
-            </div>
-          </div>
+            );
+          })()}
 
           {(mountedDrives.length > 0 || bridgeOnline) && (
             <div>

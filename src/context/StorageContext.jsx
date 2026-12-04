@@ -193,6 +193,75 @@ export function StorageProvider({ children }) {
   localDeviceInfoRef.current = localDeviceInfo;
   const pendingRemoteUnmountLettersRef = React.useRef(new Set());
 
+  const APPLIED_UNMOUNTS_KEY = 'storagebank_applied_unmounts_v1';
+  const LOCAL_MOUNT_TS_KEY = 'storagebank_local_mount_ts_v1';
+
+  const readTsMap = (key) => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(key) || '{}');
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const markUnmountApplied = (driveId, updatedAtIso) => {
+    if (!driveId) return;
+    try {
+      const ts = new Date(updatedAtIso || Date.now()).getTime() || Date.now();
+      const map = readTsMap(APPLIED_UNMOUNTS_KEY);
+      if (ts > (map[driveId] || 0)) {
+        map[driveId] = ts;
+        localStorage.setItem(APPLIED_UNMOUNTS_KEY, JSON.stringify(map));
+      }
+    } catch { }
+  };
+
+  const recordLocalMountTs = (letter, tsMs = Date.now()) => {
+    const clean = String(letter || '').replace(':', '').trim().toUpperCase();
+    if (!clean) return;
+    const full = `${clean}:`;
+    pendingRemoteUnmountLettersRef.current.delete(full);
+    pendingRemoteUnmountLettersRef.current.delete(clean);
+    try {
+      const map = readTsMap(LOCAL_MOUNT_TS_KEY);
+      if (tsMs > (map[clean] || 0)) {
+        map[clean] = tsMs;
+        localStorage.setItem(LOCAL_MOUNT_TS_KEY, JSON.stringify(map));
+      }
+    } catch { }
+  };
+
+  const shouldTriggerLocalUnmount = (rd, activeMountedTsByLetter = {}, isRealtime = false) => {
+    if (!rd || rd.status !== 'unmounted' || !rd.driveLetter) return false;
+    const myDevId = localDeviceInfoRef.current.deviceId;
+    const myDevName = localDeviceInfoRef.current.deviceName;
+    const belongsHere = rd.deviceId
+      ? rd.deviceId === myDevId
+      : Boolean(rd.deviceName && rd.deviceName === myDevName);
+    if (!belongsHere) return false;
+
+    const unmountTs = new Date(rd.updatedAt || rd.timestamp || 0).getTime();
+    if (!Number.isFinite(unmountTs) || unmountTs <= 0) return false;
+
+    // Never re-apply an unmount row that was already handled on this PC
+    const appliedMap = readTsMap(APPLIED_UNMOUNTS_KEY);
+    if (rd.id && unmountTs <= (appliedMap[rd.id] || 0)) return false;
+
+    const cleanLetter = String(rd.driveLetter).replace(':', '').trim().toUpperCase();
+    // Never kill a drive mounted on this PC after the unmount timestamp
+    const localMountMap = readTsMap(LOCAL_MOUNT_TS_KEY);
+    if (unmountTs <= (localMountMap[cleanLetter] || 0)) return false;
+
+    // Never kill a drive superseded by a newer mounted row for this device + letter
+    if (unmountTs <= (activeMountedTsByLetter[cleanLetter] || 0)) return false;
+
+    // On full vault reloads, ignore historical unmount rows older than 10 minutes
+    if (!isRealtime && (Date.now() - unmountTs > 10 * 60 * 1000)) return false;
+
+    return true;
+  };
+
   const persistLocalDrivesCache = useCallback((list, targetUserId) => {
     try {
       const uid = targetUserId || user?.id;
@@ -328,12 +397,14 @@ export function StorageProvider({ children }) {
     const pcSyncedCount = typeof extraInfo.syncedFilesCount === 'number' ? extraInfo.syncedFilesCount : 0;
     const planObj = getPlanQuota(user?.plan);
     const nowIso = new Date().toISOString();
+    recordLocalMountTs(cleanLetter, Date.now());
 
     const replacedDrives = (mountedDrivesRef.current || []).filter(
       d => d && (d.deviceId || effDeviceId) === effDeviceId && (d.id !== canonicalId || d.driveLetter !== fullLetter)
     );
     if (user?.id && replacedDrives.length > 0) {
       for (const oldDrive of replacedDrives) {
+        markUnmountApplied(oldDrive.id, nowIso);
         syncDriveStateToSupabase(user.id, {
           ...oldDrive,
           status: 'unmounted',
@@ -533,6 +604,7 @@ export function StorageProvider({ children }) {
     });
 
     if (target && user?.id) {
+      markUnmountApplied(target.id || driveId, nowIso);
       syncDriveStateToSupabase(user.id, {
         ...target,
         id: target.id || driveId,
@@ -583,6 +655,7 @@ export function StorageProvider({ children }) {
 
     if (user?.id) {
       for (const drv of previousDrives) {
+        markUnmountApplied(drv?.id, nowIso);
         if (drv?.driveLetter && (!drv.deviceId || drv.deviceId === localDeviceInfoRef.current.deviceId)) {
           pendingRemoteUnmountLettersRef.current.add(drv.driveLetter);
         }
@@ -732,23 +805,30 @@ export function StorageProvider({ children }) {
       // Reconcile cross-device PC drives across all devices signed into this account
       if (Array.isArray(remoteDriveStates)) {
         const myDevId = localDeviceInfoRef.current.deviceId;
-        const myDevName = localDeviceInfoRef.current.deviceName;
         const remoteMap = new Map();
         const unmountedIds = new Set();
+        const activeMountedTsByLetter = {};
 
         for (const rd of remoteDriveStates) {
           if (!rd?.id) continue;
           if (rd.status === 'unmounted') {
             unmountedIds.add(rd.id);
-            const belongsHere =
-              !rd.deviceId ||
-              rd.deviceId === myDevId ||
-              (rd.deviceName && rd.deviceName === myDevName);
-            if (belongsHere && rd.driveLetter) {
-              pendingRemoteUnmountLettersRef.current.add(rd.driveLetter);
-            }
           } else {
             remoteMap.set(rd.id, rd);
+            if ((!rd.deviceId || rd.deviceId === myDevId) && rd.driveLetter) {
+              const cleanL = String(rd.driveLetter).replace(':', '').trim().toUpperCase();
+              const ts = new Date(rd.updatedAt || rd.timestamp || 0).getTime() || 0;
+              if (ts > (activeMountedTsByLetter[cleanL] || 0)) {
+                activeMountedTsByLetter[cleanL] = ts;
+              }
+            }
+          }
+        }
+
+        for (const rd of remoteDriveStates) {
+          if (shouldTriggerLocalUnmount(rd, activeMountedTsByLetter, false)) {
+            markUnmountApplied(rd.id, rd.updatedAt || rd.timestamp);
+            pendingRemoteUnmountLettersRef.current.add(rd.driveLetter);
           }
         }
 
@@ -1164,7 +1244,6 @@ export function StorageProvider({ children }) {
               status: row.status || parsed.status || 'mounted',
               updatedAt: parsed.updatedAt || row.timestamp
             };
-            const myDevId = localDeviceInfoRef.current.deviceId;
             if (driveRec.status === 'unmounted') {
               setMountedDrives(prev => {
                 const next = prev.filter(d => d.id !== driveRec.id);
@@ -1172,7 +1251,8 @@ export function StorageProvider({ children }) {
                 persistLocalDrivesCacheRef.current(next, user.id);
                 return next;
               });
-              if ((!driveRec.deviceId || driveRec.deviceId === myDevId) && driveRec.driveLetter) {
+              if (shouldTriggerLocalUnmount(driveRec, {}, true)) {
+                markUnmountApplied(driveRec.id, driveRec.updatedAt);
                 pendingRemoteUnmountLettersRef.current.add(driveRec.driveLetter);
                 fetch('http://127.0.0.1:8080/api/unmount', {
                   method: 'POST',
@@ -1301,6 +1381,7 @@ export function StorageProvider({ children }) {
           const activeBd = statusData.mountedDrives.find(d => d && d.status !== 'unmounted' && d.driveLetter);
           if (activeBd && !pendingRemoteUnmountLettersRef.current.has(activeBd.driveLetter)) {
             const letterClean = activeBd.driveLetter.replace(':', '').trim().toUpperCase();
+            recordLocalMountTs(letterClean, Date.now());
             const devId = statusData.deviceId || activeBd.deviceId || localDeviceInfoRef.current.deviceId;
             const canonicalId = `pc_drive_${user.id}_${devId}_${letterClean}`;
             const normalized = {
@@ -1310,6 +1391,7 @@ export function StorageProvider({ children }) {
               deviceId: devId,
               deviceName: statusData.deviceName || activeBd.deviceName || localDeviceInfoRef.current.deviceName,
               status: 'mounted',
+              updatedAt: new Date().toISOString(),
               bridgeOnline: true
             };
             const prevDrives = mountedDrivesRef.current || [];
