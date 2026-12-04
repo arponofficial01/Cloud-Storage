@@ -460,16 +460,16 @@ export function WindowsDriveModal() {
       `}`,
       `Write-Host "[OK] Node.js ready: $nodeExe" -ForegroundColor Green`,
       ``,
-      `# [3/6] Install or update standalone virtual-cloud-bridge.cjs (v8.7 Direct 19MB Multi-Channel + 0-Byte C: + Global NTFS) from StorageBank web app`,
+      `# [3/6] Install or update standalone virtual-cloud-bridge.cjs (v8.8 Smooth Full VFS + Non-C: Cache + 6-Ch Direct) from StorageBank web app`,
       `$installedBridge = Join-Path $appDir "virtual-cloud-bridge.cjs"`,
       `$scriptFolder = if ($env:SB_SCRIPT_DIR) { $env:SB_SCRIPT_DIR.TrimEnd('\\') } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }`,
       `$localBridge = Join-Path $scriptFolder "virtual-cloud-bridge.cjs"`,
       `if (Test-Path $localBridge) {`,
       `    Copy-Item -Path $localBridge -Destination $installedBridge -Force`,
       `} elseif ($AppOrigin) {`,
-      `    Write-Host "[3/6] Downloading StorageBank Cloud Bridge v8.7 engine..." -ForegroundColor Cyan`,
+      `    Write-Host "[3/6] Downloading StorageBank Cloud Bridge v8.8 engine..." -ForegroundColor Cyan`,
       `    try {`,
-      `        Download-FastFile -Url "$AppOrigin/storagebank-bridge.cjs?v=8.7" -OutFile $installedBridge -TimeoutSec 60 | Out-Null`,
+      `        Download-FastFile -Url "$AppOrigin/storagebank-bridge.cjs?v=8.8" -OutFile $installedBridge -TimeoutSec 60 | Out-Null`,
       `    } catch {`,
       `        Write-Host "Could not download bridge from $AppOrigin/storagebank-bridge.cjs : $($_.Exception.Message)" -ForegroundColor Red`,
       `    }`,
@@ -478,7 +478,7 @@ export function WindowsDriveModal() {
       `    Write-Host "ERROR: Cloud Bridge engine file missing or incomplete. Check internet access and retry." -ForegroundColor Red`,
       `    return`,
       `}`,
-      `Write-Host "[OK] Cloud Bridge v8.7 ready" -ForegroundColor Green`,
+      `Write-Host "[OK] Cloud Bridge v8.8 ready" -ForegroundColor Green`,
       ``,
       `# [4/6] Ensure WinFsp native kernel NTFS driver is installed (direct MSI download + UAC)`,
       `function Find-WinFspDll {`,
@@ -592,7 +592,7 @@ export function WindowsDriveModal() {
       `        if ((Test-Path $sysScriptPath) -and (Test-Path $sysRcloneExe) -and (Test-Path $sysStateDir)) {`,
       `            $curSysTxt = Get-Content $sysScriptPath -Raw -ErrorAction SilentlyContinue`,
       `            & schtasks.exe /Query /TN $gmTaskName 2>&1 | Out-Null`,
-      `            if (($LASTEXITCODE -eq 0) -and $curSysTxt -and ($curSysTxt -match 'SB_GLOBAL_MOUNT_V85')) {`,
+      `            if (($LASTEXITCODE -eq 0) -and $curSysTxt -and ($curSysTxt -match 'SB_GLOBAL_MOUNT_V88')) {`,
       `                $gmInstalledOk = $true`,
       `            }`,
       `        }`,
@@ -600,7 +600,7 @@ export function WindowsDriveModal() {
       `    if (-not $gmInstalledOk) {`,
       `        Write-Host "[5b] Configuring Global NTFS Driver Service for Software Installers (1-time UAC prompt)..." -ForegroundColor Cyan`,
       `        $sysLines = @(`,
-      `            '# SB_GLOBAL_MOUNT_V85 - StorageBank Global Native NTFS Mount Service (NT AUTHORITY\\SYSTEM)',`,
+      `            '# SB_GLOBAL_MOUNT_V88 - StorageBank Global Native NTFS Mount Service (NT AUTHORITY\\SYSTEM)',`,
       `            '$ErrorActionPreference = "SilentlyContinue"',`,
       `            '$sysRoot = Join-Path $env:ProgramData "StorageBank"',`,
       `            '$sysBin = Join-Path $sysRoot "bin"',`,
@@ -652,6 +652,17 @@ export function WindowsDriveModal() {
       `            '        }',`,
       `            '        if (!$bridgeReady) { Start-Sleep -Milliseconds 900; continue }',`,
       `            '        $cDir = Join-Path $sysCache ("VfsCache-" + $ltr)',`,
+      `            '        try {',`,
+      `            '            $candDrv = ([string]$spec.cacheDrive).Trim().ToUpper()',`,
+      `            '            if (($candDrv -match "^[D-Z]:$") -and ($candDrv.Substring(0, 1) -ne $ltr)) {',`,
+      `            '                $di = [System.IO.DriveInfo]::new($candDrv)',`,
+      `            '                if ($di.IsReady -and ($di.DriveType -eq "Fixed") -and ($di.AvailableFreeSpace -gt 2GB)) {',`,
+      `            '                    $offRoot = Join-Path ($candDrv + "\\") "StorageBank-Cache"',`,
+      `            '                    if (!(Test-Path $offRoot)) { $dObj = New-Item -ItemType Directory -Path $offRoot -Force; try { $dObj.Attributes = $dObj.Attributes -bor [System.IO.FileAttributes]::Hidden } catch {} }',`,
+      `            '                    $cDir = Join-Path $offRoot ("VfsCache-" + $ltr)',`,
+      `            '                }',`,
+      `            '            }',`,
+      `            '        } catch {}',`,
       `            '        if (!(Test-Path $cDir)) { New-Item -ItemType Directory -Path $cDir -Force | Out-Null }',`,
       `            '        $logF = Join-Path $sysLogs ("rclone-" + $ltr + ".log")',`,
       `            '        try { Start-Service -Name "WinFsp.Launcher" -ErrorAction SilentlyContinue } catch {}',`,
@@ -665,15 +676,15 @@ export function WindowsDriveModal() {
       `            '            "-o", "FileSecurity=D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)",',`,
       `            '            "-o", "uid=-1", "-o", "gid=-1",',`,
       `            '            "--file-perms", "0777", "--dir-perms", "0777", "--vfs-links",',`,
-      `            '            "--vfs-cache-mode", "off", "--vfs-cache-max-size", $vMaxSz,',`,
+      `            '            "--vfs-cache-mode", "full", "--vfs-cache-max-size", $vMaxSz,',`,
       `            '            "--vfs-cache-min-free-space", $vMinFree, "--vfs-cache-max-age", $vMaxAge,',`,
       `            '            "--vfs-cache-poll-interval", "30s",',`,
       `            '            "--cache-dir", (''"'' + $cDir + ''"''),',`,
       `            '            "--vfs-read-chunk-size", "256K", "--vfs-read-chunk-size-limit", "16M",',`,
-      `            '            "--vfs-read-ahead", "512K", "--vfs-fast-fingerprint", "--buffer-size", "32M",',`,
+      `            '            "--vfs-read-ahead", "1M", "--vfs-fast-fingerprint", "--buffer-size", "32M",',`,
       `            '            "--vfs-write-back", "5s", "--dir-cache-time", "5m", "--attr-timeout", "30s",',`,
       `            '            "--low-level-retries", "3", "--retries", "3",',`,
-      `            '            "--transfers", "4", "--checkers", "12",',`,
+      `            '            "--transfers", "12", "--checkers", "16",',`,
       `            '            "--contimeout", "15s", "--timeout", "30m", "--no-modtime",',`,
       `            '            "--rc", "--rc-addr", ("127.0.0.1:" + $rcP), "--rc-no-auth"',`,
       `            '        )',`,
@@ -768,7 +779,7 @@ export function WindowsDriveModal() {
       `    Start-Process -FilePath "wscript.exe" -ArgumentList "\`"$vbsStart\`""`,
       `}`,
       ``,
-      `Write-Host "[6/6] Starting StorageBank Cloud Bridge v8.7 on 127.0.0.1:8080..." -ForegroundColor Cyan`,
+      `Write-Host "[6/6] Starting StorageBank Cloud Bridge v8.8 on 127.0.0.1:8080..." -ForegroundColor Cyan`,
       `$bridgeUp = $false`,
       `for ($t = 0; $t -lt 12; $t++) {`,
       `    try {`,
@@ -1299,7 +1310,7 @@ export function WindowsDriveModal() {
                         Auto-Cleaner &amp; C: Storage Cap
                       </div>
                       <div style={{ fontSize: '0.71rem', color: 'var(--text-muted)', marginTop: '1px' }}>
-                        Direct cloud streaming (0 B upload dump on C:) &bull; Auto-clears temp cache
+                        Smooth Full VFS + 12x parallel upload &bull; Auto-offloads temp cache off C:
                       </div>
                     </div>
                   </div>
@@ -1364,7 +1375,7 @@ export function WindowsDriveModal() {
                   }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.7rem' }}>
                       <span style={{ fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                        <HardDrive size={11} /> PC Temp Cache
+                        <HardDrive size={11} /> PC Temp Cache{bridgeOnline && bridgeStatus?.cacheStats?.cacheDrive ? ` (${bridgeStatus.cacheStats.cacheDrive})` : ''}
                       </span>
                       <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
                         {bridgeOnline ? `${formatBytes(pcUsed)} / ${pcCapLabel}` : `Cap: ${pcCapLabel}`}

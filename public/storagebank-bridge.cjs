@@ -1,4 +1,4 @@
-// StorageBank Native Windows Cloud Drive Engine (v8.7 - Direct 19MB Multi-Channel Streaming + 0-Byte C: + Global NTFS)
+// StorageBank Native Windows Cloud Drive Engine (v8.8 - Smooth Full VFS + Non-C: Cache Offload + 6-Channel 19MB Direct)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true global kernel NTFS drive (Z:) visible to Explorer, UAC installers (BlueStacks/MSI), and SYSTEM services
 // - Automatic zero-data-loss local cache cleaner + strict MB cap linked live with Web Vault for all users
@@ -507,6 +507,40 @@ function getDirSizeAndCountSync(dirPath, maxEntries = 4000) {
   return { bytes, filesCount };
 }
 
+let activeCacheDrive = 'C:';
+
+function pickBestCacheDriveSync(excludeLetterClean = 'Z') {
+  const skip = String(excludeLetterClean || '').replace(':', '').trim().toUpperCase();
+  let bestDrive = 'C:';
+  let bestFree = -1;
+  if (typeof fs.statfsSync === 'function') {
+    for (let code = 68; code <= 90; code++) {
+      const ch = String.fromCharCode(code);
+      if (ch === skip) continue;
+      const root = `${ch}:\\`;
+      try {
+        if (!fs.existsSync(root)) continue;
+        const sfs = fs.statfsSync(root);
+        const bsize = Number(sfs.bsize || 4096);
+        const totalBytes = Number(sfs.blocks || 0) * bsize;
+        const freeBytes = Number(sfs.bavail || 0) * bsize;
+        // Skip tiny partitions (< 4 GB free) and virtual cloud mounts (> 20 TB)
+        if (freeBytes < 4 * 1024 * 1024 * 1024) continue;
+        if (totalBytes > 20 * 1024 * 1024 * 1024 * 1024) continue;
+        // Verify writable
+        const testDir = path.join(root, 'StorageBank-Cache');
+        if (!fs.existsSync(testDir)) fs.mkdirSync(testDir, { recursive: true });
+        if (freeBytes > bestFree) {
+          bestFree = freeBytes;
+          bestDrive = `${ch}:`;
+        }
+      } catch { }
+    }
+  }
+  activeCacheDrive = bestDrive;
+  return bestDrive;
+}
+
 async function queryLiveCacheStats() {
   const cp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
   let vfsCacheBytes = 0;
@@ -559,6 +593,7 @@ async function queryLiveCacheStats() {
     spoolBytes: spoolStats.bytes,
     clipboardBytes: clipStats.bytes,
     activeUploadsCount: activeTelegramUploads + telegramUploadQueue.length + activeSpoolFiles.size + pendingBackgroundUploadIds.size + vfsUploadsQueued + activeWebDavWrites,
+    cacheDrive: activeCacheDrive,
     cDriveFreeBytes,
     maxPcCacheBytes: cp.maxPcCacheMb * 1024 * 1024,
     lastCleanedAt: lastAutoCleanAt,
@@ -1410,7 +1445,7 @@ const pendingBackgroundUploadIds = new Set();
 let fileUploadGenCounter = 0;
 const latestUploadGenByFileId = new Map();
 let activeTelegramUploads = 0;
-const MAX_CONCURRENT_TG_UPLOADS = 4;
+const MAX_CONCURRENT_TG_UPLOADS = 8;
 
 function pumpTelegramUploadQueue() {
   while (activeTelegramUploads < MAX_CONCURRENT_TG_UPLOADS && telegramUploadQueue.length > 0) {
@@ -2811,7 +2846,11 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
     const startUserSessionRclone = () => {
       stopWinFspMount(cleanLetter, () => {
         runBridgePsScript(prepPs, () => {
-          try { fs.mkdirSync(vfsCacheDir, { recursive: true }); } catch { }
+          const pickedDrive = pickBestCacheDriveSync(cleanLetter);
+          const effVfsCacheDir = pickedDrive !== 'C:'
+            ? path.join(`${pickedDrive}\\`, 'StorageBank-Cache', `VfsCache-${cleanLetter}`)
+            : vfsCacheDir;
+          try { fs.mkdirSync(effVfsCacheDir, { recursive: true }); } catch { }
           const effCp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
           const rcArgs = [
             'mount',
@@ -2828,15 +2867,15 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
             '--file-perms', '0777',
             '--dir-perms', '0777',
             '--vfs-links',
-            '--vfs-cache-mode', 'off',
+            '--vfs-cache-mode', 'full',
             '--vfs-cache-max-size', `${effCp.maxPcCacheMb}M`,
             '--vfs-cache-min-free-space', `${effCp.minFreeGb}G`,
             '--vfs-cache-max-age', `${effCp.vfsMaxAgeMin}m`,
             '--vfs-cache-poll-interval', '30s',
-            '--cache-dir', vfsCacheDir,
+            '--cache-dir', effVfsCacheDir,
             '--vfs-read-chunk-size', '256K',
             '--vfs-read-chunk-size-limit', '16M',
-            '--vfs-read-ahead', '512K',
+            '--vfs-read-ahead', '1M',
             '--vfs-fast-fingerprint',
             '--buffer-size', '32M',
             '--vfs-write-back', '5s',
@@ -2844,8 +2883,8 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
             '--attr-timeout', '30s',
             '--low-level-retries', '3',
             '--retries', '3',
-            '--transfers', '4',
-            '--checkers', '12',
+            '--transfers', '12',
+            '--checkers', '16',
             '--contimeout', '15s',
             '--timeout', '30m',
             '--no-modtime',
@@ -2918,12 +2957,17 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
       (async () => {
         const curSpec = readSystemMountSpec();
         const sysCp = normalizeBridgeCachePolicy(bridgeConfig.cachePolicy);
+        const bestCacheDrive = pickBestCacheDriveSync(cleanLetter);
+        const effectiveSysCacheDir = bestCacheDrive !== 'C:'
+          ? path.join(`${bestCacheDrive}\\`, 'StorageBank-Cache', `VfsCache-${cleanLetter}`)
+          : systemVfsCacheDir;
         let letterAlive = false;
         try { letterAlive = fs.existsSync(`${fullLetter}\\`); } catch { }
         const rcAlive = letterAlive ? await postRcloneRc(rcPort, '/rc/noop', 1200) : false;
         const capMatches = Boolean(
           curSpec &&
-          curSpec.cacheMode === 'off' &&
+          curSpec.cacheMode === 'full' &&
+          (curSpec.cacheDrive || 'C:') === bestCacheDrive &&
           curSpec.vfsMaxSize === `${sysCp.maxPcCacheMb}M` &&
           curSpec.vfsMaxAge === `${sysCp.vfsMaxAgeMin}m` &&
           curSpec.vfsMinFree === `${sysCp.minFreeGb}G`
@@ -2933,7 +2977,7 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
             proc: null,
             isSystemGlobal: true,
             rcPort,
-            vfsCacheDir: systemVfsCacheDir,
+            vfsCacheDir: effectiveSysCacheDir,
             label: volLabel,
             allowedLetters: [cleanLetter]
           });
@@ -2947,7 +2991,8 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
           letter: cleanLetter,
           volName: volLabel,
           rcPort,
-          cacheMode: 'off',
+          cacheMode: 'full',
+          cacheDrive: bestCacheDrive,
           vfsMaxSize: `${sysCp.maxPcCacheMb}M`,
           vfsMaxAge: `${sysCp.vfsMaxAgeMin}m`,
           vfsMinFree: `${sysCp.minFreeGb}G`,
@@ -2973,7 +3018,7 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
             proc: null,
             isSystemGlobal: true,
             rcPort,
-            vfsCacheDir: systemVfsCacheDir,
+            vfsCacheDir: effectiveSysCacheDir,
             label: volLabel,
             allowedLetters: [cleanLetter]
           });
@@ -3406,7 +3451,7 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200);
           res.end(JSON.stringify({
             online: true,
-            bridgeVersion: '8.7',
+            bridgeVersion: '8.8',
             isElevated: IS_BRIDGE_ELEVATED,
             globalMountInstalled: isGlobalSystemMountInstalled(),
             globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -3440,7 +3485,7 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200);
           res.end(JSON.stringify({
             online: true,
-            bridgeVersion: '8.7',
+            bridgeVersion: '8.8',
             isElevated: IS_BRIDGE_ELEVATED,
             globalMountInstalled: isGlobalSystemMountInstalled(),
             globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -4711,7 +4756,7 @@ const server = http.createServer(async (req, res) => {
       const streamedParts = [];
       let nextPartIdx = 0;
       let streamError = null;
-      const MAX_PUT_SLICE_WORKERS = 6;
+      const MAX_PUT_SLICE_WORKERS = 8;
       let activeSliceUploads = 0;
       const pendingSliceTasks = [];
       let drainResolvers = [];
@@ -5711,11 +5756,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v8.7] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v8.7] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS (Direct 19MB Multi-Channel + 0-Byte C:)' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v8.7] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
-  console.log(`[StorageBank Cloud Drive v8.7] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v8.7] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v8.8] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v8.8] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS (Smooth Full VFS + Non-C: Cache + 6-Ch 19MB Direct)' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v8.8] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
+  console.log(`[StorageBank Cloud Drive v8.8] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v8.8] Cache File: ${VAULT_CACHE_FILE}`);
   refreshDirectTelegramConfigFromCloud(true).catch(() => { });
 
   writeExplorerHelperScripts();

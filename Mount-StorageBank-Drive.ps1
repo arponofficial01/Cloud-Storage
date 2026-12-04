@@ -1,4 +1,4 @@
-# StorageBank - Native Windows WinFsp Global NTFS Cloud Drive Mounter (v8.7)
+# StorageBank - Native Windows WinFsp Global NTFS Cloud Drive Mounter (v8.8)
 # Mounts directly under "This PC > Devices and drives" as a real kernel NTFS disk (Z:) with full installer support
 
 $ErrorActionPreference = "SilentlyContinue"
