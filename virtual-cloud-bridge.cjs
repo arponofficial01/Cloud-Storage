@@ -1,4 +1,4 @@
-// StorageBank Native Windows Cloud Drive Engine (v8.6 - Direct 19MB Multi-Channel Streaming + 0-Byte C: + Global NTFS)
+// StorageBank Native Windows Cloud Drive Engine (v8.7 - Direct 19MB Multi-Channel Streaming + 0-Byte C: + Global NTFS)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true global kernel NTFS drive (Z:) visible to Explorer, UAC installers (BlueStacks/MSI), and SYSTEM services
 // - Automatic zero-data-loss local cache cleaner + strict MB cap linked live with Web Vault for all users
@@ -1196,9 +1196,11 @@ async function refreshDirectTelegramConfigFromCloud(force = false) {
   if (directCfgInFlight) return directCfgInFlight;
   directCfgInFlight = (async () => {
     try {
+      // Send accessToken in POST JSON body (avoids 8KB-16KB CDN HTTP header limits when user_metadata JWT is large)
       const res = await fetch(`${origin}/api/telegram-upload?mode=direct`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${token}` },
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessToken: token }),
         signal: AbortSignal.timeout(10000)
       });
       if (!res.ok) return hasDirectTelegramCreds();
@@ -3404,7 +3406,7 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200);
           res.end(JSON.stringify({
             online: true,
-            bridgeVersion: '8.6',
+            bridgeVersion: '8.7',
             isElevated: IS_BRIDGE_ELEVATED,
             globalMountInstalled: isGlobalSystemMountInstalled(),
             globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -3438,7 +3440,7 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200);
           res.end(JSON.stringify({
             online: true,
-            bridgeVersion: '8.6',
+            bridgeVersion: '8.7',
             isElevated: IS_BRIDGE_ELEVATED,
             globalMountInstalled: isGlobalSystemMountInstalled(),
             globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -5709,11 +5711,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v8.6] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v8.6] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS (Direct 19MB Multi-Channel + 0-Byte C:)' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v8.6] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
-  console.log(`[StorageBank Cloud Drive v8.6] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v8.6] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v8.7] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v8.7] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS (Direct 19MB Multi-Channel + 0-Byte C:)' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v8.7] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
+  console.log(`[StorageBank Cloud Drive v8.7] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v8.7] Cache File: ${VAULT_CACHE_FILE}`);
   refreshDirectTelegramConfigFromCloud(true).catch(() => { });
 
   writeExplorerHelperScripts();

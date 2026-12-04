@@ -59,12 +59,19 @@ export default async function handler(req, res) {
   const channelCount = chatPool.length;
   const maxPerMinute = estimateMaxPerMinute(chatPool);
 
-  if (req.method === 'GET') {
+  if (req.method === 'GET' || (req.method === 'POST' && new URL(req.url || '/api/telegram-upload', 'https://localhost').searchParams.get('mode') === 'direct')) {
     res.setHeader('Cache-Control', 'no-store');
     const urlObj = new URL(req.url || '/api/telegram-upload', 'https://localhost');
     if (urlObj.searchParams.get('mode') === 'direct') {
       const authHeader = String(req.headers.authorization || '');
-      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      let bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!bearer && req.method === 'POST') {
+        try {
+          const rawBuf = await readRawBody(req);
+          const parsed = rawBuf.length > 0 ? JSON.parse(rawBuf.toString('utf8')) : null;
+          if (parsed?.accessToken) bearer = String(parsed.accessToken).trim();
+        } catch { }
+      }
       if (!bearer) {
         return res.status(401).json({ ok: false, error: 'Unauthorized' });
       }
