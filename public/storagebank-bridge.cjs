@@ -1,4 +1,4 @@
-// StorageBank Native Windows Cloud Drive Engine (v8.4 - Zero-Disk Direct Streaming + Auto-Clean + Cap + Global NTFS)
+// StorageBank Native Windows Cloud Drive Engine (v8.5 - True 0-Byte C: Direct Cloud Streaming + Global NTFS)
 // - Works on ANY Windows PC & ANY user account (local .env OR Vercel /api proxies + Supabase direct sync)
 // - Mounts as a true global kernel NTFS drive (Z:) visible to Explorer, UAC installers (BlueStacks/MSI), and SYSTEM services
 // - Automatic zero-data-loss local cache cleaner + strict MB cap linked live with Web Vault for all users
@@ -2748,7 +2748,7 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
             '--file-perms', '0777',
             '--dir-perms', '0777',
             '--vfs-links',
-            '--vfs-cache-mode', 'minimal',
+            '--vfs-cache-mode', 'off',
             '--vfs-cache-max-size', `${effCp.maxPcCacheMb}M`,
             '--vfs-cache-min-free-space', `${effCp.minFreeGb}G`,
             '--vfs-cache-max-age', `${effCp.vfsMaxAgeMin}m`,
@@ -2843,7 +2843,7 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
         const rcAlive = letterAlive ? await postRcloneRc(rcPort, '/rc/noop', 1200) : false;
         const capMatches = Boolean(
           curSpec &&
-          curSpec.cacheMode === 'minimal' &&
+          curSpec.cacheMode === 'off' &&
           curSpec.vfsMaxSize === `${sysCp.maxPcCacheMb}M` &&
           curSpec.vfsMaxAge === `${sysCp.vfsMaxAgeMin}m` &&
           curSpec.vfsMinFree === `${sysCp.minFreeGb}G`
@@ -2867,7 +2867,7 @@ function executeWindowsMountImpl({ driveLetter, driveName, planName, openExplore
           letter: cleanLetter,
           volName: volLabel,
           rcPort,
-          cacheMode: 'minimal',
+          cacheMode: 'off',
           vfsMaxSize: `${sysCp.maxPcCacheMb}M`,
           vfsMaxAge: `${sysCp.vfsMaxAgeMin}m`,
           vfsMinFree: `${sysCp.minFreeGb}G`,
@@ -3326,7 +3326,7 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200);
           res.end(JSON.stringify({
             online: true,
-            bridgeVersion: '8.4',
+            bridgeVersion: '8.5',
             isElevated: IS_BRIDGE_ELEVATED,
             globalMountInstalled: isGlobalSystemMountInstalled(),
             globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -3360,7 +3360,7 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200);
           res.end(JSON.stringify({
             online: true,
-            bridgeVersion: '8.4',
+            bridgeVersion: '8.5',
             isElevated: IS_BRIDGE_ELEVATED,
             globalMountInstalled: isGlobalSystemMountInstalled(),
             globalMountActive: Array.from(activeWinFspMounts.values()).some(m => m.isSystemGlobal),
@@ -5630,11 +5630,11 @@ server.headersTimeout = 70000;
 server.maxRequestsPerSocket = 0;
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[StorageBank Cloud Drive v8.4] Online at http://127.0.0.1:${PORT}/vault`);
-  console.log(`[StorageBank Cloud Drive v8.4] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS (Zero-Disk Direct Stream)' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
-  console.log(`[StorageBank Cloud Drive v8.4] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
-  console.log(`[StorageBank Cloud Drive v8.4] Icon Ready: ${PERSISTENT_ICO_PATH}`);
-  console.log(`[StorageBank Cloud Drive v8.4] Cache File: ${VAULT_CACHE_FILE}`);
+  console.log(`[StorageBank Cloud Drive v8.5] Online at http://127.0.0.1:${PORT}/vault`);
+  console.log(`[StorageBank Cloud Drive v8.5] Engine: ${(findWinFspDll() && (findRcloneExe() || isGlobalSystemMountInstalled())) ? 'WinFsp Global Native NTFS (True 0-Byte C: Direct Stream)' : 'WebDAV Bridge (install WinFsp + Rclone for NTFS)'}`);
+  console.log(`[StorageBank Cloud Drive v8.5] Device: ${DEVICE_NAME} (${DEVICE_ID}) | Elevated=${IS_BRIDGE_ELEVATED} | GlobalMount=${isGlobalSystemMountInstalled()}`);
+  console.log(`[StorageBank Cloud Drive v8.5] Icon Ready: ${PERSISTENT_ICO_PATH}`);
+  console.log(`[StorageBank Cloud Drive v8.5] Cache File: ${VAULT_CACHE_FILE}`);
 
   writeExplorerHelperScripts();
   ensureShellNotifyHelper();
